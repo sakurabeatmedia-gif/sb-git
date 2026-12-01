@@ -25,15 +25,15 @@ export default function NewRepo() {
     setBusy(true);
     try {
       if (isImport) {
-        const r = await api<{ name: string; owner?: string }>('/api/v1/repos/import', {
+        const r = await api<{ repo: { name: string } }>('/api/v1/repos/import', {
           body: { url: importUrl, name },
         });
-        navigate(`#/${encodeURIComponent(user?.username ?? '')}/${encodeURIComponent(r.name)}`);
+        navigate(`#/${encodeURIComponent(user?.username ?? '')}/${encodeURIComponent(r.repo?.name ?? name)}`);
       } else {
-        const r = await api<{ name: string }>('/api/v1/repos', {
+        const r = await api<{ repo: { name: string } }>('/api/v1/repos', {
           body: { name, description, visibility, init_readme: initReadme, gitignore, license },
         });
-        navigate(`#/${encodeURIComponent(user?.username ?? '')}/${encodeURIComponent(r.name)}`);
+        navigate(`#/${encodeURIComponent(user?.username ?? '')}/${encodeURIComponent(r.repo?.name ?? name)}`);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
