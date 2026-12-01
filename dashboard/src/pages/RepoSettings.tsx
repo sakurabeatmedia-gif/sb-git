@@ -404,7 +404,7 @@ function DangerSection({ owner, repo, repoData }: { owner: string; repo: string;
   async function del() {
     if (confirmName !== repo) { setMsg(`Type the repository name (${repo}) to confirm deletion.`); return; }
     try {
-      await api(`/api/v1/repos/${owner}/${repo}`, { method: 'DELETE' });
+      await api(`/api/v1/repos/${owner}/${repo}`, { method: 'DELETE', body: { name: repo } });
       navigate('#/repositories');
     } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
   }
