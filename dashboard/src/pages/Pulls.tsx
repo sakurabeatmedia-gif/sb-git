@@ -1,0 +1,251 @@
+import { useState } from 'react';
+import { api, listOf, type PullRequest } from '../lib/api';
+import { useApi } from '../lib/hooks';
+import { Button, Card, Empty, ErrorBox, Input, Loading, Markdown, PageTitle, Select, StateBadge, Textarea, timeAgo } from '../components/ui';
+import { navigate } from '../lib/router';
+
+export function PullsPage({ owner, repo }: { owner: string; repo: string }) {
+  const [state, setState] = useState('open');
+  const res = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/pulls?state=${state}`), [state]);
+  const pulls = listOf<PullRequest>(res.data);
+  return (
+    <div>
+      <PageTitle
+        title="Pull requests"
+        subtitle={`${owner}/${repo}`}
+        actions={<Button variant="success" onClick={() => navigate(`#/${owner}/${repo}/pulls/new`)}>New pull request</Button>}
+      />
+      <div className="mb-4 flex gap-2">
+        <Select value={state} onChange={(e) => setState(e.target.value)} aria-label="State">
+          <option value="open">Open</option><option value="closed">Closed</option><option value="all">All</option>
+        </Select>
+      </div>
+      {res.loading && <Loading />}
+      {res.error && <ErrorBox err={res.error} onRetry={res.reload} />}
+      {!res.loading && !res.error && pulls.length === 0 && <Empty title="No pull requests" hint="Open a pull request to propose changes from a branch." />}
+      <ul className="space-y-2">
+        {pulls.map((p) => (
+          <Card key={p.number} className="px-4 py-3">
+            <div className="flex items-start gap-3">
+              <StateBadge state={p.draft ? 'draft' : p.state} />
+              <div className="min-w-0 flex-1">
+                <a href={`#/${owner}/${repo}/pulls/${p.number}`} className="text-sm font-semibold">{p.title}</a>
+                <p className="mt-0.5 text-xs text-[#7d8590]">
+                  #{p.number} opened {timeAgo(p.created_at)} by {p.author ?? ''} · {p.base ?? p.base_branch ?? ''} ← {p.head ?? p.head_branch ?? ''}
+                </p>
+              </div>
+            </div>
+          </Card>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+export function NewPullPage({ owner, repo }: { owner: string; repo: string }) {
+  const q = new URLSearchParams(window.location.hash.split('?')[1] ?? '');
+  const [base, setBase] = useState(q.get('base') ?? 'main');
+  const [head, setHead] = useState(q.get('head') ?? '');
+  const [title, setTitle] = useState('');
+  const [body, setBody] = useState('');
+  const [draft, setDraft] = useState(false);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const compare = useApi(
+    () => head ? api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/git/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`) : Promise.resolve(null),
+    [base, head],
+  );
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      const r = await api<PullRequest>(`/api/v1/repos/${owner}/${repo}/pulls`, { body: { base, head, title, body, draft } });
+      navigate(`#/${owner}/${repo}/pulls/${r.number}`);
+    } catch (err) { setError(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); }
+  }
+  return (
+    <div className="max-w-2xl">
+      <PageTitle title="New pull request" subtitle={`${owner}/${repo} — compare base and head, then describe the change`} />
+      <Card className="p-5">
+        <form onSubmit={submit} className="space-y-4">
+          <div className="flex gap-2">
+            <label className="block flex-1 text-sm"><span className="mb-1 block">Base</span><Input value={base} onChange={(e) => setBase(e.target.value)} required /></label>
+            <label className="block flex-1 text-sm"><span className="mb-1 block">Head</span><Input value={head} onChange={(e) => setHead(e.target.value)} required placeholder="feature-branch" /></label>
+          </div>
+          {compare.data && (
+            <Card className="max-h-48 overflow-auto p-3">
+              <pre className="whitespace-pre-wrap text-xs">{JSON.stringify(compare.data, null, 2)}</pre>
+            </Card>
+          )}
+          {compare.error && <p className="text-sm text-[#7d8590]">Compare unavailable: {compare.error instanceof Error ? compare.error.message : ''}</p>}
+          <label className="block text-sm"><span className="mb-1 block">Title *</span><Input value={title} onChange={(e) => setTitle(e.target.value)} required /></label>
+          <label className="block text-sm"><span className="mb-1 block">Body (Markdown)</span><Textarea value={body} onChange={(e) => setBody(e.target.value)} rows={8} /></label>
+          <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={draft} onChange={(e) => setDraft(e.target.checked)} /> Create as draft pull request</label>
+          {error && <p className="text-sm text-[#f85149]">{error}</p>}
+          <Button type="submit" variant="success" disabled={busy || !head}>{busy ? 'Creating…' : 'Create pull request'}</Button>
+        </form>
+      </Card>
+    </div>
+  );
+}
+
+export function PullDetailPage({ owner, repo, number }: { owner: string; repo: string; number: number }) {
+  const [tab, setTab] = useState<'conversation' | 'commits' | 'files'>('conversation');
+  const [reviewBody, setReviewBody] = useState('');
+  const [reviewState, setReviewState] = useState<'approve' | 'request_changes' | 'comment'>('comment');
+  const [lineComment, setLineComment] = useState({ path: '', line: '', body: '' });
+  const [mergeMethod, setMergeMethod] = useState<'merge' | 'squash' | 'rebase'>('merge');
+  const [msg, setMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+  const pr = useApi(() => api<PullRequest>(`/api/v1/repos/${owner}/${repo}/pulls/${number}`));
+  const p = pr.data;
+
+  async function review(e: React.FormEvent) {
+    e.preventDefault();
+    try {
+      await api(`/api/v1/repos/${owner}/${repo}/pulls/${number}/reviews`, { body: { state: reviewState, body: reviewBody } });
+      setReviewBody('');
+      setMsg('Review submitted.');
+    } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
+  }
+  async function commentLine(e: React.FormEvent) {
+    e.preventDefault();
+    try {
+      await api(`/api/v1/repos/${owner}/${repo}/pulls/${number}/comments`, { body: { path: lineComment.path, line: Number(lineComment.line), body: lineComment.body } });
+      setLineComment({ path: '', line: '', body: '' });
+      setMsg('Line comment added.');
+    } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
+  }
+  async function merge() {
+    setBusy(true);
+    setMsg('');
+    try {
+      await api(`/api/v1/repos/${owner}/${repo}/pulls/${number}/merge`, { body: { method: mergeMethod } });
+      setMsg('Pull request merged.');
+      pr.reload();
+    } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); }
+  }
+  async function closeReopen(action: 'close' | 'reopen') {
+    try {
+      await api(`/api/v1/repos/${owner}/${repo}/pulls/${number}/${action}`, { method: 'POST' });
+      pr.reload();
+    } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
+  }
+  async function revert() {
+    try {
+      const r = await api<{ number?: number }>(`/api/v1/repos/${owner}/${repo}/pulls/${number}/revert`, { method: 'POST' });
+      setMsg(r.number ? `Revert pull request #${r.number} created.` : 'Revert created (see new branch / pull request).');
+    } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
+  }
+
+  if (pr.loading) return <Loading />;
+  if (pr.error) return <ErrorBox err={pr.error} onRetry={pr.reload} />;
+  if (!p) return <Empty title="Pull request not found" />;
+
+  const mergeable = p.mergeable;
+  const blocked = p.merge_blocked_reason ?? p.mergeable_state;
+
+  return (
+    <div>
+      <PageTitle
+        title={p.title}
+        subtitle={`#${p.number} · ${p.state} · ${p.base ?? p.base_branch ?? ''} ← ${p.head ?? p.head_branch ?? ''} · opened ${timeAgo(p.created_at)} by ${p.author ?? ''}`}
+        actions={<>{p.state === 'open' ? <Button onClick={() => closeReopen('close')}>Close</Button> : <Button onClick={() => closeReopen('reopen')}>Reopen</Button>}<Button onClick={revert}>Revert</Button></>}
+      />
+      <div className="mb-4 flex gap-1 border-b border-[#30363d]">
+        {(['conversation', 'commits', 'files'] as const).map((t) => (
+          <button key={t} type="button" onClick={() => setTab(t)} className={`px-3 py-2 text-sm capitalize ${tab === t ? 'border-b-2 border-[#f778ba] font-semibold' : 'text-[#7d8590]'}`}>{t === 'files' ? 'Files changed' : t}</button>
+        ))}
+      </div>
+      <div className="grid gap-6 lg:grid-cols-3">
+        <div className="lg:col-span-2">
+          {tab === 'conversation' && (
+            <Card className="p-4">{p.body ? <Markdown source={p.body} /> : <p className="text-sm text-[#7d8590]">No description provided.</p>}</Card>
+          )}
+          {tab !== 'conversation' && (
+            <Card className="p-4">
+              <p className="text-sm text-[#7d8590]">
+                {tab === 'commits' ? 'Commits on this pull request are listed by the backend in the pull request detail.' : 'The file diff is computed by the backend (three-dot diff from merge-base).'}
+              </p>
+              <pre className="mt-2 max-h-96 overflow-auto whitespace-pre-wrap text-xs">{JSON.stringify(p, null, 2)}</pre>
+            </Card>
+          )}
+
+          <Card className="mt-4 p-4">
+            <h3 className="mb-2 text-sm font-semibold">Submit a review</h3>
+            <form onSubmit={review} className="space-y-3">
+              <Select value={reviewState} onChange={(e) => setReviewState(e.target.value as typeof reviewState)}>
+                <option value="comment">Comment</option>
+                <option value="approve">Approve</option>
+                <option value="request_changes">Request changes</option>
+              </Select>
+              <Textarea value={reviewBody} onChange={(e) => setReviewBody(e.target.value)} rows={3} placeholder="Review comment…" />
+              <Button type="submit">Submit review</Button>
+            </form>
+          </Card>
+
+          <Card className="mt-4 p-4">
+            <h3 className="mb-2 text-sm font-semibold">Line comment</h3>
+            <form onSubmit={commentLine} className="space-y-3">
+              <div className="flex gap-2">
+                <Input placeholder="path/to/file.ts" value={lineComment.path} onChange={(e) => setLineComment({ ...lineComment, path: e.target.value })} required />
+                <Input placeholder="Line" value={lineComment.line} onChange={(e) => setLineComment({ ...lineComment, line: e.target.value })} required className="max-w-24" />
+              </div>
+              <Textarea value={lineComment.body} onChange={(e) => setLineComment({ ...lineComment, body: e.target.value })} rows={2} placeholder="Comment on this line…" required />
+              <Button type="submit">Add line comment</Button>
+            </form>
+          </Card>
+          {msg && <p className="mt-3 text-sm text-[#7d8590]">{msg}</p>}
+        </div>
+
+        <div>
+          <Card className="p-4">
+            <h3 className="text-sm font-semibold">Merge</h3>
+            {p.state !== 'open' && <p className="mt-1 text-sm text-[#7d8590]">This pull request is {p.state}.</p>}
+            {p.draft && <p className="mt-1 text-sm text-[#f85149]">Draft pull requests cannot be merged.</p>}
+            {mergeable === false && (
+              <p className="mt-1 text-sm text-[#f85149]">Cannot merge: {blocked ?? 'merge conflicts or failing checks'}. Resolve conflicts first (see below).</p>
+            )}
+            {mergeable === true && <p className="mt-1 text-sm text-[#3fb950]">No conflicts. This branch can be merged.</p>}
+            <div className="mt-3 space-y-2">
+              <Select value={mergeMethod} onChange={(e) => setMergeMethod(e.target.value as typeof mergeMethod)} className="w-full">
+                <option value="merge">Create a merge commit</option>
+                <option value="squash">Squash and merge</option>
+                <option value="rebase">Rebase and merge</option>
+              </Select>
+              <Button variant="success" onClick={merge} disabled={busy || p.state !== 'open' || !!p.draft} className="w-full justify-center">
+                {busy ? 'Merging…' : 'Merge pull request'}
+              </Button>
+            </div>
+            <h4 className="mt-4 text-xs font-semibold uppercase tracking-wide text-[#7d8590]">Resolve simple conflicts</h4>
+            <p className="mt-1 text-xs text-[#7d8590]">
+              For simple competing-line conflicts, edit the conflicting files and submit them below. Complex conflicts must be resolved on the command line.
+            </p>
+            <ResolveForm owner={owner} repo={repo} number={number} onDone={setMsg} />
+          </Card>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ResolveForm({ owner, repo, number, onDone }: { owner: string; repo: string; number: number; onDone: (m: string) => void }) {
+  const [path, setPath] = useState('');
+  const [content, setContent] = useState('');
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    try {
+      await api(`/api/v1/repos/${owner}/${repo}/pulls/${number}/resolve`, { body: { files: { [path]: content } } });
+      onDone('Conflict resolution submitted.');
+    } catch (err) { onDone(err instanceof Error ? err.message : String(err)); }
+  }
+  return (
+    <form onSubmit={submit} className="mt-2 space-y-2">
+      <Input placeholder="path/to/file" value={path} onChange={(e) => setPath(e.target.value)} required />
+      <Textarea placeholder="Resolved file content" value={content} onChange={(e) => setContent(e.target.value)} rows={4} required />
+      <Button type="submit">Mark resolved</Button>
+    </form>
+  );
+}

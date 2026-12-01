@@ -1,0 +1,100 @@
+import * as fs from "fs";
+import * as path from "path";
+
+/** Minimal .env loader (no dotenv dependency). Reads backend/.env if present. */
+export function loadEnv(): void {
+  const candidates = [
+    path.join(__dirname, "..", ".env"),
+    path.join(process.cwd(), ".env"),
+  ];
+  for (const file of candidates) {
+    if (!fs.existsSync(file)) continue;
+    for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+      const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
+      if (!m) continue;
+      const key = m[1];
+      let val = m[2].trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (process.env[key] === undefined) process.env[key] = val;
+    }
+    break;
+  }
+}
+
+// Load .env on import, before `config` is evaluated below.
+loadEnv();
+
+export const config = {
+  port: Number(process.env.PORT || 3001),
+  host: process.env.HOST || "0.0.0.0",
+  httpsPort: Number(process.env.HTTPS_PORT || 3443),
+  databaseUrl:
+    process.env.DATABASE_URL ||
+    "postgres://sbgit@localhost:5432/sbgit",
+  adminJwtSecret: requireAdminJwtSecret(),
+  reposDir: path.resolve(
+    __dirname,
+    "..",
+    process.env.REPOS_DIR || "../data/repos",
+  ),
+  // Release asset storage. Overridable (RELEASES_DIR) so E2E runs can
+  // point it at a throwaway dir instead of the production data dir.
+  releasesDir: path.resolve(
+    __dirname,
+    "..",
+    process.env.RELEASES_DIR || "../data/releases",
+  ),
+  publicUrl: process.env.PUBLIC_URL || "",
+  rateLimitAuth: Number(process.env.RATE_LIMIT_AUTH || 100),
+  rateLimitGlobal: Number(process.env.RATE_LIMIT_GLOBAL || 300),
+  // TLS for the local HTTPS listener (3443). Real deployments terminate
+  // TLS at Caddy (see deploy/Caddyfile) and only need plain HTTP 3001.
+  tlsCert: process.env.TLS_CERT || "",
+  tlsKey: process.env.TLS_KEY || "",
+};
+
+/** Resolve the TLS cert/key pair, if present on disk. */
+export function tlsFiles(): { cert: string; key: string } | null {
+  const candidates: Array<{ cert: string; key: string }> = [];
+  if (config.tlsCert && config.tlsKey) {
+    candidates.push({ cert: config.tlsCert, key: config.tlsKey });
+  }
+  candidates.push({
+    cert: path.resolve(__dirname, "..", "..", "data", "tls", "cert.pem"),
+    key: path.resolve(__dirname, "..", "..", "data", "tls", "key.pem"),
+  });
+  for (const c of candidates) {
+    if (fs.existsSync(c.cert) && fs.existsSync(c.key)) return c;
+  }
+  return null;
+}
+
+/**
+ * Live-site guard: the admin JWT secret must be a real, private secret.
+ * Refuse to start with a missing, placeholder, or short secret unless
+ * local development explicitly opts in with ALLOW_INSECURE_DEFAULTS=true.
+ */
+function requireAdminJwtSecret(): string {
+  const secret = process.env.ADMIN_JWT_SECRET || "";
+  const isPlaceholder =
+    !secret ||
+    secret.length < 32 ||
+    secret.startsWith("change-") ||
+    secret.startsWith("<") ||
+    secret === "change-me-to-a-long-random-secret";
+  if (!isPlaceholder) return secret;
+  if (process.env.ALLOW_INSECURE_DEFAULTS === "true") {
+    // eslint-disable-next-line no-console
+    console.warn(
+      "[sbgit] WARNING: running with an insecure default ADMIN_JWT_SECRET. Local development only — never use this on a live site.",
+    );
+    return "change-me-to-a-long-random-secret";
+  }
+  throw new Error(
+    "ADMIN_JWT_SECRET is missing, a placeholder, or shorter than 32 characters. " +
+      "Set it to a long random value (e.g. `openssl rand -hex 32`) before starting SB Git. " +
+      "For local development only, set ALLOW_INSECURE_DEFAULTS=true.",
+  );
+}

@@ -1,0 +1,470 @@
+import * as fs from "fs";
+import * as path from "path";
+import { config } from "./env";
+import { run, runOk } from "./util";
+
+/* ------------------------------------------------------------------ */
+/* Secret patterns for local-pattern push scanning. These are generic  */
+/* well-known shapes (AWS keys, private-key headers, common token      */
+/* prefixes) — this is local-pattern scanning, NOT GitHub's partner    */
+/* catalogue. The same list is used by the pre-receive hook.           */
+/* ------------------------------------------------------------------ */
+export const SECRET_PATTERNS: Array<{ name: string; source: string }> = [
+  { name: "AWS access key", source: "(?:AKIA|ASIA)[0-9A-Z]{16}" },
+  { name: "AWS secret key assignment", source: "aws_secret_access_key\\s*[=:]\\s*['\"]?[A-Za-z0-9/+=]{40}" },
+  { name: "private key", source: "-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----" },
+  { name: "GitHub personal token", source: "ghp_[A-Za-z0-9]{20,}" },
+  { name: "GitHub fine-grained token", source: "github_pat_[A-Za-z0-9_]{20,}" },
+  { name: "GitHub OAuth token", source: "gho_[A-Za-z0-9]{20,}" },
+  { name: "SB Git personal token", source: "sbgit_pat_[0-9a-f]{32}" },
+  { name: "Slack token", source: "xox[baprs]-[A-Za-z0-9-]{10,}" },
+  { name: "generic API key assignment", source: "(?:api[_-]?key|apikey|access[_-]?token|secret[_-]?key)\\s*[=:]\\s*['\"][A-Za-z0-9_\\-]{16,}['\"]" },
+  { name: "generic bearer token", source: "Bearer\\s+[A-Za-z0-9_\\-\\.]{20,}" },
+  { name: "password assignment", source: "password\\s*[=:]\\s*['\"][^'\"]{8,}['\"]" },
+];
+
+export function scanTextForSecrets(text: string): string[] {
+  const hits: string[] = [];
+  for (const p of SECRET_PATTERNS) {
+    if (new RegExp(p.source).test(text)) hits.push(p.name);
+  }
+  return [...new Set(hits)];
+}
+
+export function repoDiskPath(owner: string, repo: string): string {
+  return path.join(config.reposDir, owner, `${repo}.git`);
+}
+
+export function repoExistsOnDisk(owner: string, repo: string): boolean {
+  return fs.existsSync(repoDiskPath(owner, repo));
+}
+
+/** Absolute path of the compiled (or source) pre-receive hook runner. */
+function hookRunnerPaths(): { js: string | null; tsx: string | null } {
+  const distJs = path.join(__dirname, "git-hook.js");
+  const srcTs = path.join(__dirname, "git-hook.ts");
+  return {
+    js: fs.existsSync(distJs) ? distJs : null,
+    tsx: fs.existsSync(srcTs) ? srcTs : null,
+  };
+}
+
+/**
+ * Directory holding the server-side git hooks, OUTSIDE any repository.
+ * This VM's git wrapper quarantines a repo's own hooks/ directory and
+ * strips non-allowlisted keys from repo config on every git invocation
+ * (see /usr/bin/git), so hooks must live outside the repo and be
+ * selected with caller config: core.hooksPath=<this dir> (passed via
+ * GIT_CONFIG_PARAMETERS when spawning git http-backend, and via -c on
+ * direct git calls that can trigger hooks). The hook itself is a
+ * server-installed script; pushed content can never install a hook.
+ */
+export function sharedHooksDir(): string {
+  return path.resolve(__dirname, "..", "..", "data", "hooks");
+}
+
+/** GIT_CONFIG_PARAMETERS value selecting the shared hooks + HTTP transport. */
+export function gitServerConfigParams(): string {
+  return `'core.hooksPath=${sharedHooksDir()}' 'http.receivepack=true' 'http.uploadpack=true'`;
+}
+
+/**
+ * Install the shared pre-receive hook (idempotent). The hook enforces
+ * branch protection (from the DB, when the table exists) and blocks
+ * pushes that introduce secrets (local-pattern scan). It delegates to
+ * the compiled dist/git-hook.js (or tsx src/git-hook.ts in dev).
+ */
+export function ensureSharedPreReceiveHook(): string {
+  const dir = sharedHooksDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const { js, tsx } = hookRunnerPaths();
+  const backendDir = path.resolve(__dirname, "..");
+  const lines: string[] = ["#!/bin/sh", "# SB Git pre-receive hook: branch protection + local-pattern secret scanning."];
+  if (js) {
+    lines.push(`exec node "${js}"`);
+  } else if (tsx) {
+    lines.push(`exec "${path.join(backendDir, "node_modules", ".bin", "tsx")}" "${tsx}"`);
+  } else {
+    // No hook runner available (should not happen after build); the
+    // hook is a no-op rather than a broken push.
+    lines.push("exit 0");
+  }
+  const hookPath = path.join(dir, "pre-receive");
+  const content = lines.join("\n") + "\n";
+  if (!fs.existsSync(hookPath) || fs.readFileSync(hookPath, "utf8") !== content) {
+    fs.writeFileSync(hookPath, content, { mode: 0o755 });
+  }
+  fs.chmodSync(hookPath, 0o755);
+  return hookPath;
+}
+
+/** Backwards-compatible alias: hooks are shared, not per-repo. */
+export function installPreReceiveHook(_barePath: string): void {
+  ensureSharedPreReceiveHook();
+}
+
+/** Create a bare repo on disk with main as default branch. */
+export async function createBareRepo(owner: string, repo: string): Promise<string> {
+  const barePath = repoDiskPath(owner, repo);
+  fs.mkdirSync(path.dirname(barePath), { recursive: true });
+  if (!fs.existsSync(barePath)) {
+    await run("git", ["init", "--bare", "--initial-branch=main", barePath]);
+  }
+  // NOTE: http.receivepack / http.uploadpack are NOT written to repo
+  // config: this VM's git wrapper strips non-allowlisted keys from repo
+  // config. They are passed per-invocation instead (see
+  // gitServerConfigParams(), used by the git http-backend spawn env).
+  ensureSharedPreReceiveHook();
+  return barePath;
+}
+
+export async function deleteBareRepo(owner: string, repo: string): Promise<void> {
+  const barePath = repoDiskPath(owner, repo);
+  if (fs.existsSync(barePath)) {
+    fs.rmSync(barePath, { recursive: true, force: true });
+  }
+}
+
+/** Resolve a ref (branch/tag/sha, default = default branch) to a full SHA. */
+export async function resolveRef(
+  barePath: string,
+  ref: string | undefined,
+  defaultBranch: string,
+): Promise<string> {
+  const want = ref || defaultBranch || "main";
+  const candidates = [want, `refs/heads/${want}`, `refs/tags/${want}`];
+  for (const c of candidates) {
+    const r = await runOk("git", ["--git-dir", barePath, "rev-parse", "--verify", `${c}^{commit}`]);
+    if (r.code === 0) return r.stdout.trim();
+  }
+  // Maybe it is already a full SHA.
+  const r = await runOk("git", ["--git-dir", barePath, "rev-parse", "--verify", `${want}^{commit}`]);
+  if (r.code === 0) return r.stdout.trim();
+  throw new Error(`Unknown ref: ${want}`);
+}
+
+export async function headSha(barePath: string): Promise<string | null> {
+  const r = await runOk("git", ["--git-dir", barePath, "rev-parse", "HEAD"]);
+  if (r.code !== 0) return null;
+  return r.stdout.trim();
+}
+
+export async function listBranches(barePath: string): Promise<Array<{ name: string; sha: string; is_default: boolean }>> {
+  const r = await runOk("git", ["--git-dir", barePath, "for-each-ref", "--format=%(refname:short)%00%(objectname)", "refs/heads/"]);
+  if (r.code !== 0) return [];
+  const def = await runOk("git", ["--git-dir", barePath, "symbolic-ref", "--short", "HEAD"]);
+  const defaultName = def.code === 0 ? def.stdout.trim() : "main";
+  return r.stdout.trim().split("\n").filter(Boolean).map((line) => {
+    const [name, sha] = line.split("\0");
+    return { name, sha, is_default: name === defaultName };
+  });
+}
+
+export async function listTags(barePath: string): Promise<Array<{ name: string; sha: string; message: string | null }>> {
+  const r = await runOk("git", ["--git-dir", barePath, "for-each-ref", "--format=%(refname:short)%00%(objectname)%00%(subject)", "refs/tags/"]);
+  if (r.code !== 0) return [];
+  return r.stdout.trim().split("\n").filter(Boolean).map((line) => {
+    const [name, sha, subject] = line.split("\0");
+    return { name, sha, message: subject || null };
+  });
+}
+
+export type TreeEntry = {
+  name: string;
+  path: string;
+  type: "blob" | "tree" | "commit";
+  mode: string;
+  sha: string;
+  size: number | null;
+};
+
+export async function listTree(barePath: string, sha: string, subPath: string): Promise<TreeEntry[]> {
+  const treeRef = subPath ? `${sha}:${subPath}` : sha;
+  const r = await runOk("git", ["--git-dir", barePath, "ls-tree", "-l", treeRef]);
+  if (r.code !== 0) throw new Error(`Path not found: ${subPath || "/"}`);
+  const entries: TreeEntry[] = [];
+  for (const line of r.stdout.split("\n").filter(Boolean)) {
+    // "<mode> <type> <sha> <size|->\t<name>"
+    const m = line.match(/^(\d+) (\w+) ([0-9a-f]+)\s+(\S+)\t(.*)$/);
+    if (!m) continue;
+    entries.push({
+      mode: m[1],
+      type: m[2] as TreeEntry["type"],
+      sha: m[3],
+      size: m[4] === "-" ? null : Number(m[4]),
+      name: m[5],
+      path: subPath ? `${subPath}/${m[5]}` : m[5],
+    });
+  }
+  return entries;
+}
+
+export async function readBlob(
+  barePath: string,
+  sha: string,
+  filePath: string,
+): Promise<{ content: Buffer; size: number; isBinary: boolean }> {
+  const sizeR = await runOk("git", ["--git-dir", barePath, "cat-file", "-s", `${sha}:${filePath}`]);
+  if (sizeR.code !== 0) throw new Error(`File not found: ${filePath}`);
+  const size = Number(sizeR.stdout.trim());
+  const content = await runBuffer("git", ["--git-dir", barePath, "show", `${sha}:${filePath}`]);
+  const isBinary = content.includes(0);
+  return { content, size, isBinary };
+}
+
+function runBuffer(cmd: string, args: string[]): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const { execFile } = require("child_process") as typeof import("child_process");
+    execFile(cmd, args, { maxBuffer: 50 * 1024 * 1024, encoding: "buffer" }, (err, stdout) => {
+      if (err) reject(new Error((err as Error).message));
+      else resolve(stdout as unknown as Buffer);
+    });
+  });
+}
+
+export type CommitInfo = {
+  sha: string;
+  message: string;
+  author_name: string;
+  author_email: string;
+  author_date: string;
+  committer_name: string;
+  committer_email: string;
+  committer_date: string;
+  parents: string[];
+};
+
+const LOG_FORMAT = "%H%x00%P%x00%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd%x00%B%x1e";
+
+export async function listCommits(
+  barePath: string,
+  sha: string,
+  opts: { path?: string; author?: string; limit?: number; before?: string } = {},
+): Promise<CommitInfo[]> {
+  const args = ["--git-dir", barePath, "log", `--format=${LOG_FORMAT}`, "--date=iso-strict", `-n`, String(opts.limit || 30), sha];
+  if (opts.path) args.push("--", opts.path);
+  if (opts.author) args.splice(args.indexOf(sha) + 1, 0, `--author=${opts.author}`);
+  if (opts.before) args.push(`--before=${opts.before}`);
+  const r = await runOk("git", args);
+  if (r.code !== 0) return [];
+  return parseLog(r.stdout);
+}
+
+export function parseLog(out: string): CommitInfo[] {
+  const commits: CommitInfo[] = [];
+  for (const rec of out.split("\x1e")) {
+    const t = rec.trim();
+    if (!t) continue;
+    const f = t.split("\x00");
+    if (f.length < 9) continue;
+    commits.push({
+      sha: f[0],
+      parents: f[1] ? f[1].split(" ").filter(Boolean) : [],
+      author_name: f[2],
+      author_email: f[3],
+      author_date: f[4],
+      committer_name: f[5],
+      committer_email: f[6],
+      committer_date: f[7],
+      message: (f[8] || "").trim(),
+    });
+  }
+  return commits;
+}
+
+export async function commitDiff(barePath: string, sha: string): Promise<{ commit: CommitInfo | null; diff: string; stats: string }> {
+  const logR = await runOk("git", ["--git-dir", barePath, "log", "-1", `--format=${LOG_FORMAT}`, "--date=iso-strict", sha]);
+  const commit = logR.code === 0 ? parseLog(logR.stdout)[0] || null : null;
+  const diffR = await runOk("git", ["--git-dir", barePath, "show", "--format=", "--patch", "--no-color", sha]);
+  const statR = await runOk("git", ["--git-dir", barePath, "show", "--format=", "--stat", sha]);
+  return { commit, diff: diffR.stdout, stats: statR.stdout };
+}
+
+export async function blameFile(
+  barePath: string,
+  sha: string,
+  filePath: string,
+): Promise<Array<{ line: number; sha: string; author: string; date: string; content: string }>> {
+  const r = await runOk("git", [
+    "--git-dir", barePath, "blame", "--porcelain", "--line-porcelain", sha, "--", filePath,
+  ]);
+  if (r.code !== 0) throw new Error(`Cannot blame file: ${filePath}`);
+  const lines: Array<{ line: number; sha: string; author: string; date: string; content: string }> = [];
+  const blocks = r.stdout.split("\n");
+  let cur: { sha: string; author: string; date: string } = { sha: "", author: "", date: "" };
+  let lineNo = 0;
+  for (const line of blocks) {
+    if (/^[0-9a-f]{40} \d+ \d+/.test(line)) {
+      cur = { sha: line.split(" ")[0], author: "", date: "" };
+    } else if (line.startsWith("author ")) {
+      cur.author = line.slice(7);
+    } else if (line.startsWith("author-time ")) {
+      cur.date = new Date(Number(line.slice(12)) * 1000).toISOString();
+    } else if (line.startsWith("\t")) {
+      lineNo++;
+      lines.push({ line: lineNo, sha: cur.sha, author: cur.author, date: cur.date, content: line.slice(1) });
+    }
+  }
+  return lines;
+}
+
+export async function compareRefs(
+  barePath: string,
+  base: string,
+  head: string,
+): Promise<{ base_sha: string; head_sha: string; merge_base: string | null; ahead: number; behind: number; diff: string; files: Array<{ path: string; status: string; additions: number; deletions: number }> }> {
+  const baseSha = await resolveRef(barePath, base, "main");
+  const headSha = await resolveRef(barePath, head, "main");
+  const mbR = await runOk("git", ["--git-dir", barePath, "merge-base", baseSha, headSha]);
+  const mergeBase = mbR.code === 0 ? mbR.stdout.trim() : null;
+  const aheadR = await runOk("git", ["--git-dir", barePath, "rev-list", "--count", mergeBase ? `${mergeBase}..${headSha}` : headSha]);
+  const behindR = await runOk("git", ["--git-dir", barePath, "rev-list", "--count", mergeBase ? `${mergeBase}..${baseSha}` : baseSha]);
+  const diffR = await runOk("git", ["--git-dir", barePath, "diff", "--no-color", mergeBase || baseSha, headSha]);
+  const numR = await runOk("git", ["--git-dir", barePath, "diff", "--numstat", mergeBase || baseSha, headSha]);
+  const statusR = await runOk("git", ["--git-dir", barePath, "diff", "--name-status", mergeBase || baseSha, headSha]);
+  const statusMap = new Map<string, string>();
+  for (const l of statusR.stdout.split("\n").filter(Boolean)) {
+    const [st, ...rest] = l.split("\t");
+    statusMap.set(rest.join("\t"), st);
+  }
+  const files = numR.stdout.split("\n").filter(Boolean).map((l) => {
+    const [a, d, p] = l.split("\t");
+    return {
+      path: p,
+      status: statusMap.get(p) || "M",
+      additions: a === "-" ? 0 : Number(a),
+      deletions: d === "-" ? 0 : Number(d),
+    };
+  });
+  return {
+    base_sha: baseSha,
+    head_sha: headSha,
+    merge_base: mergeBase,
+    ahead: Number(aheadR.stdout.trim() || 0),
+    behind: Number(behindR.stdout.trim() || 0),
+    diff: diffR.stdout,
+    files,
+  };
+}
+
+/** Languages by file extension, from the tree of a ref. */
+const EXT_LANG: Record<string, string> = {
+  ts: "TypeScript", tsx: "TypeScript", js: "JavaScript", jsx: "JavaScript",
+  py: "Python", rb: "Ruby", go: "Go", rs: "Rust", java: "Java", kt: "Kotlin",
+  cs: "C#", cpp: "C++", c: "C", h: "C", hpp: "C++", php: "PHP", swift: "Swift",
+  sh: "Shell", html: "HTML", css: "CSS", scss: "SCSS", sql: "SQL", lua: "Lua",
+  md: "Markdown", json: "JSON", yml: "YAML", yaml: "YAML", xml: "XML",
+  dart: "Dart", ex: "Elixir", erl: "Erlang", hs: "Haskell", ml: "OCaml",
+  vue: "Vue", svelte: "Svelte", pl: "Perl", r: "R", scala: "Scala",
+};
+
+export async function languagesForRef(
+  barePath: string,
+  sha: string,
+): Promise<Record<string, number>> {
+  const r = await runOk("git", ["--git-dir", barePath, "ls-tree", "-r", "--name-only", sha]);
+  if (r.code !== 0) return {};
+  const counts: Record<string, number> = {};
+  for (const f of r.stdout.split("\n").filter(Boolean)) {
+    const ext = f.split(".").pop()?.toLowerCase() || "";
+    const lang = EXT_LANG[ext];
+    if (lang) counts[lang] = (counts[lang] || 0) + 1;
+  }
+  return counts;
+}
+
+/* ------------------------------------------------------------------ */
+/* Plumbing commits (initial commit, web file edits)                   */
+/* ------------------------------------------------------------------ */
+
+export type FileOp = { path: string; content: string | null; mode: "create" | "update" | "delete" };
+
+/**
+ * Apply file operations as one commit on top of `baseSha` (or an empty
+ * tree when baseSha is null) using git plumbing in a temp index, then
+ * move the branch ref. Returns the new commit SHA.
+ */
+export async function commitFilesPlumbing(
+  barePath: string,
+  opts: {
+    baseSha: string | null;
+    branch: string;
+    files: FileOp[];
+    message: string;
+    authorName: string;
+    authorEmail: string;
+  },
+): Promise<string> {
+  const gitDir = barePath;
+  const tmpIndex = path.join(
+    require("os").tmpdir(),
+    `sbgit-index-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+  );
+  const env = { ...process.env, GIT_INDEX_FILE: tmpIndex, GIT_DIR: gitDir };
+  try {
+    if (opts.baseSha) {
+      await run("git", ["read-tree", opts.baseSha], { env });
+    } else {
+      await run("git", ["read-tree", "--empty"], { env });
+    }
+    for (const f of opts.files) {
+      if (f.mode === "delete" || f.content === null) {
+        await runOk("git", ["rm", "--cached", "--ignore-unmatch", "--", f.path], { env });
+      } else {
+        const hash = (await run("git", ["hash-object", "-w", "--stdin"], { env, input: f.content })).trim();
+        await run("git", ["update-index", "--add", "--cacheinfo", "100644", hash, f.path], { env });
+      }
+    }
+    const tree = (await run("git", ["write-tree"], { env })).trim();
+    // NOTE: git commit-tree has NO --author flag (that is commit-only).
+    // Author/committer come from the environment below.
+    const commitArgs = ["commit-tree", tree, "-m", opts.message];
+    if (opts.baseSha) commitArgs.push("-p", opts.baseSha);
+    const commitSha = (await run("git", commitArgs, {
+      env: {
+        ...env,
+        GIT_AUTHOR_NAME: opts.authorName,
+        GIT_AUTHOR_EMAIL: opts.authorEmail,
+        GIT_COMMITTER_NAME: opts.authorName,
+        GIT_COMMITTER_EMAIL: opts.authorEmail,
+      },
+    })).trim();
+    await run("git", ["update-ref", `refs/heads/${opts.branch}`, commitSha], { env });
+    return commitSha;
+  } finally {
+    try { fs.unlinkSync(tmpIndex); } catch { /* ignore */ }
+  }
+}
+
+/** Create an initial commit (README / .gitignore / LICENSE) on main. */
+export async function initialCommit(
+  barePath: string,
+  files: FileOp[],
+  authorName: string,
+  authorEmail: string,
+): Promise<string> {
+  return commitFilesPlumbing(barePath, {
+    baseSha: null,
+    branch: "main",
+    files,
+    message: "Initial commit",
+    authorName,
+    authorEmail,
+  });
+}
+
+export const GITIGNORE_TEMPLATES: Record<string, string> = {
+  Node: "node_modules/\ndist/\n.env\n*.log\n",
+  Python: "__pycache__/\n*.py[cod]\n.venv/\nvenv/\n.env\n",
+  Go: "bin/\n*.exe\n",
+  Java: "target/\n*.class\n.idea/\n",
+  Rust: "target/\nCargo.lock\n",
+  Generic: ".DS_Store\n*.log\n.env\n",
+};
+
+export const LICENSE_TEXTS: Record<string, (year: string, holder: string) => string> = {
+  MIT: (year: string, holder: string) =>
+    `MIT License\n\nCopyright (c) ${year} ${holder}\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the "Software"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n`,
+  "Apache-2.0": (year: string, holder: string) =>
+    `Apache License\n                           Version 2.0, January 2004\n                        http://www.apache.org/licenses/\n\n   Copyright ${year} ${holder}\n\n   Licensed under the Apache License, Version 2.0 (the "License");\n   you may not use this file except in compliance with the License.\n   You may obtain a copy of the License at\n\n       http://www.apache.org/licenses/LICENSE-2.0\n\n   Unless required by applicable law or agreed to in writing, software\n   distributed under the License is distributed on an "AS IS" BASIS,\n   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n   See the License for the specific language governing permissions and\n   limitations under the License.\n`,
+};

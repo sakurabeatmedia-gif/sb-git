@@ -1,0 +1,931 @@
+import * as dns from "dns";
+import * as fs from "fs";
+import * as net from "net";
+import * as path from "path";
+import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
+import { pool } from "../db";
+import { config } from "../env";
+import {
+  GITIGNORE_TEMPLATES,
+  LICENSE_TEXTS,
+  blameFile,
+  commitDiff,
+  commitFilesPlumbing,
+  compareRefs,
+  createBareRepo,
+  deleteBareRepo,
+  headSha,
+  initialCommit,
+  installPreReceiveHook,
+  languagesForRef,
+  listBranches,
+  listCommits,
+  listTags,
+  listTree,
+  readBlob,
+  repoDiskPath,
+  repoExistsOnDisk,
+  resolveRef,
+} from "../git";
+import {
+  DbRepo,
+  audit,
+  authenticate,
+  canReadRepoAsync,
+  canWriteRepo,
+  contentTypeFor,
+  errMessage,
+  getRepo,
+  isValidRepoName,
+  repoCounts,
+  requireAuth,
+  run,
+  runOk,
+} from "../util";
+
+function repoJson(repo: DbRepo, counts: { stars: number; forks: number; watchers: number }, extra: Record<string, unknown> = {}) {
+  return {
+    id: repo.id,
+    owner: repo.owner_username,
+    name: repo.name,
+    full_name: `${repo.owner_username}/${repo.name}`,
+    description: repo.description,
+    website: repo.website,
+    visibility: repo.visibility,
+    default_branch: repo.default_branch,
+    topics: repo.topics,
+    is_fork: repo.is_fork,
+    forked_from: repo.forked_from,
+    archived: repo.archived,
+    has_issues: repo.has_issues,
+    has_projects: repo.has_projects,
+    has_wiki: repo.has_wiki,
+    has_discussions: repo.has_discussions,
+    has_pages: repo.has_pages,
+    stars: counts.stars,
+    forks: counts.forks,
+    watchers: counts.watchers,
+    clone_url: `${config.publicUrl || `http://127.0.0.1:${config.port}`}/${repo.owner_username}/${repo.name}.git`,
+    created_at: repo.created_at,
+    updated_at: repo.updated_at,
+    ...extra,
+  };
+}
+
+async function loadRepoOr404(
+  req: FastifyRequest,
+  reply: FastifyReply,
+): Promise<{ repo: DbRepo; user: Awaited<ReturnType<typeof authenticate>> } | null> {
+  const { owner, repo: repoName } = req.params as { owner: string; repo: string };
+  const repo = await getRepo(owner, repoName);
+  if (!repo) {
+    reply.code(404).send({ error: "Repository not found" });
+    return null;
+  }
+  const user = await authenticate(req);
+  if (!(await canReadRepoAsync(user, repo))) {
+    reply.code(user ? 403 : 401).send({ error: "You do not have access to this repository" });
+    return null;
+  }
+  return { repo, user };
+}
+
+async function openCounts(repo: DbRepo): Promise<{ issues: number; prs: number }> {
+  // Issues/PRs tables are created by the collab migration (002). Until
+  // then these counts are honestly 0 rather than an error.
+  let issues = 0;
+  let prs = 0;
+  try {
+    const r = await pool.query("SELECT COUNT(*)::int AS n FROM issues WHERE repo_id=$1 AND state='open'", [repo.id]);
+    issues = r.rows[0].n;
+  } catch { /* table not present yet */ }
+  try {
+    const r = await pool.query("SELECT COUNT(*)::int AS n FROM pull_requests WHERE repo_id=$1 AND state='open'", [repo.id]);
+    prs = r.rows[0].n;
+  } catch { /* table not present yet */ }
+  return { issues, prs };
+}
+
+/** Reject private/loopback/link-local hosts (literal or via DNS) for repo import. */
+async function assertPublicUrl(rawUrl: string): Promise<URL> {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    throw new Error("Invalid URL");
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    throw new Error("Only http(s) URLs can be imported");
+  }
+  const host = url.hostname;
+  if (host === "localhost" || host.endsWith(".local") || host.endsWith(".internal")) {
+    throw new Error("Import from a private host is not allowed");
+  }
+  if (net.isIP(host)) {
+    if (net.isIP(host) === 4) {
+      const [a, b] = host.split(".").map(Number);
+      if (a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || a === 0) {
+        throw new Error("Import from a private IP is not allowed");
+      }
+    } else {
+      if (host === "::1" || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe8") || host.startsWith("fe9") || host.startsWith("fea") || host.startsWith("feb")) {
+        throw new Error("Import from a private IP is not allowed");
+      }
+    }
+    return url;
+  }
+  const addrs = await new Promise<dns.LookupAddress[]>((resolve, reject) => {
+    dns.lookup(host, { all: true }, (err, addresses) => {
+      if (err) reject(new Error(`Cannot resolve host: ${host}`));
+      else resolve(addresses);
+    });
+  });
+  for (const a of addrs) {
+    if (net.isIP(a.address) === 4) {
+      const [x, y] = a.address.split(".").map(Number);
+      if (x === 10 || x === 127 || (x === 172 && y >= 16 && y <= 31) || (x === 192 && y === 168)) {
+        throw new Error("Import target resolves to a private IP");
+      }
+    } else if (a.address === "::1" || a.address.startsWith("fc") || a.address.startsWith("fd")) {
+      throw new Error("Import target resolves to a private IP");
+    }
+  }
+  return url;
+}
+
+/** Redact any credentials embedded in a URL before logging or errors. */
+export function redactUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    if (u.username || u.password) {
+      u.username = "***";
+      u.password = "***";
+    }
+    return u.toString();
+  } catch {
+    return "[invalid URL]";
+  }
+}
+
+export function registerRepoRoutes(app: FastifyInstance): void {
+  /* ---------------- create / list / get / patch / delete ---------------- */
+
+  app.post("/api/v1/repos", async (req: FastifyRequest, reply: FastifyReply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const body = (req.body || {}) as {
+      name?: string; description?: string; website?: string;
+      visibility?: string; init_readme?: boolean; gitignore?: string; license?: string;
+    };
+    const name = (body.name || "").trim();
+    if (!isValidRepoName(name)) {
+      return reply.code(400).send({ error: "Invalid repo name: lowercase letters, digits, '.', '_' and '-', max 100 chars" });
+    }
+    const visibility = body.visibility === "private" ? "private" : "public";
+    const dup = await pool.query(
+      "SELECT 1 FROM repos WHERE owner_id=$1 AND name=$2",
+      [user.id, name],
+    );
+    if (dup.rows.length) return reply.code(400).send({ error: "A repository with this name already exists" });
+
+    const barePath = await createBareRepo(user.username, name);
+    try {
+      const r = await pool.query<DbRepo>(
+        `INSERT INTO repos (owner_id, name, description, website, visibility)
+         VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+        [user.id, name, body.description || null, body.website || null, visibility],
+      );
+      const repo = { ...r.rows[0], owner_username: user.username };
+      const files: Array<{ path: string; content: string; mode: "create" }> = [];
+      if (body.init_readme) {
+        files.push({
+          path: "README.md",
+          content: `# ${name}\n\n${body.description || ""}\n`,
+          mode: "create",
+        });
+      }
+      if (body.gitignore && GITIGNORE_TEMPLATES[body.gitignore]) {
+        files.push({ path: ".gitignore", content: GITIGNORE_TEMPLATES[body.gitignore], mode: "create" });
+      }
+      if (body.license && LICENSE_TEXTS[body.license]) {
+        files.push({
+          path: "LICENSE",
+          content: LICENSE_TEXTS[body.license](String(new Date().getFullYear()), user.username),
+          mode: "create",
+        });
+      }
+      if (files.length) {
+        await initialCommit(barePath, files, user.username, user.email);
+      }
+      await audit(user.id, "repo.create", repo.id, { name });
+      return reply.code(201).send({ repo: repoJson(repo, { stars: 0, forks: 0, watchers: 0 }) });
+    } catch (e) {
+      await deleteBareRepo(user.username, name).catch(() => undefined);
+      throw e;
+    }
+  });
+
+  app.get("/api/v1/repos", async (req: FastifyRequest, reply: FastifyReply) => {
+    const q = req.query as { q?: string; sort?: string; visibility?: string; owner?: string; limit?: string; offset?: string };
+    const user = await authenticate(req);
+    const sort = q.sort || "updated";
+    const limit = Math.min(Math.max(Number(q.limit || 30) || 30, 1), 100);
+    const offset = Math.max(Number(q.offset || 0) || 0, 0);
+    const where: string[] = [];
+    const params: unknown[] = [];
+    let i = 1;
+    if (q.q) {
+      where.push(`(r.name ILIKE $${i} OR COALESCE(r.description,'') ILIKE $${i})`);
+      params.push(`%${q.q}%`);
+      i++;
+    }
+    if (q.visibility === "public" || q.visibility === "private") {
+      where.push(`r.visibility = $${i}`);
+      params.push(q.visibility);
+      i++;
+    }
+    if (q.owner) {
+      where.push(`LOWER(u.username) = LOWER($${i})`);
+      params.push(q.owner);
+      i++;
+    }
+    // Private repos are only visible to their owner / collaborators / admins.
+    if (user) {
+      where.push(`(r.visibility='public' OR r.owner_id=$${i} OR EXISTS (SELECT 1 FROM collaborators c WHERE c.repo_id=r.id AND c.user_id=$${i}) OR $${i + 1}::boolean)`);
+      params.push(user.id, user.is_admin);
+      i += 2;
+    } else {
+      where.push(`r.visibility='public'`);
+    }
+    const order =
+      sort === "stars"
+        ? "stars DESC, r.updated_at DESC"
+        : sort === "name"
+          ? "r.name ASC"
+          : "r.updated_at DESC";
+    const rows = await pool.query(
+      `SELECT r.*, u.username AS owner_username,
+              (SELECT COUNT(*)::int FROM stars s WHERE s.repo_id=r.id) AS stars,
+              (SELECT COUNT(*)::int FROM repos f WHERE f.forked_from=r.id) AS forks,
+              (SELECT COUNT(*)::int FROM watches w WHERE w.repo_id=r.id) AS watchers
+       FROM repos r JOIN users u ON u.id=r.owner_id
+       ${where.length ? "WHERE " + where.join(" AND ") : ""}
+       ORDER BY ${order} LIMIT $${i} OFFSET $${i + 1}`,
+      [...params, limit, offset],
+    );
+    return reply.send({
+      repos: rows.rows.map((r) =>
+        repoJson(r as DbRepo, { stars: r.stars, forks: r.forks, watchers: r.watchers }),
+      ),
+      total: rows.rows.length,
+      limit,
+      offset,
+    });
+  });
+
+  app.get("/api/v1/repos/:owner/:repo", async (req: FastifyRequest, reply: FastifyReply) => {
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    const { repo, user } = loaded;
+    const counts = await repoCounts(repo.id);
+    const open = await openCounts(repo);
+    let languages: Record<string, number> = {};
+    const barePath = repoDiskPath(repo.owner_username!, repo.name);
+    if (fs.existsSync(barePath)) {
+      try {
+        const sha = await headSha(barePath);
+        if (sha) languages = await languagesForRef(barePath, sha);
+      } catch { /* empty repo */ }
+    }
+    const starred = user
+      ? (await pool.query("SELECT 1 FROM stars WHERE user_id=$1 AND repo_id=$2", [user.id, repo.id])).rows.length > 0
+      : false;
+    const watched = user
+      ? (await pool.query("SELECT 1 FROM watches WHERE user_id=$1 AND repo_id=$2", [user.id, repo.id])).rows.length > 0
+      : false;
+    const pinned = user
+      ? (await pool.query("SELECT 1 FROM pins WHERE user_id=$1 AND repo_id=$2", [user.id, repo.id])).rows.length > 0
+      : false;
+    return reply.send({
+      repo: repoJson(repo, counts, {
+        languages,
+        issues_open: open.issues,
+        prs_open: open.prs,
+        starred,
+        watched,
+        pinned,
+      }),
+    });
+  });
+
+  app.patch("/api/v1/repos/:owner/:repo", async (req: FastifyRequest, reply: FastifyReply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const { owner, repo: repoName } = req.params as { owner: string; repo: string };
+    const repo = await getRepo(owner, repoName);
+    if (!repo) return reply.code(404).send({ error: "Repository not found" });
+    if (user.id !== repo.owner_id && !user.is_admin) {
+      return reply.code(403).send({ error: "Only the repository owner can change settings" });
+    }
+    const body = (req.body || {}) as {
+      description?: string; website?: string; visibility?: string;
+      default_branch?: string; topics?: string[];
+    };
+    if (body.visibility && body.visibility !== "public" && body.visibility !== "private") {
+      return reply.code(400).send({ error: "visibility must be public or private" });
+    }
+    if (body.default_branch) {
+      const barePath = repoDiskPath(repo.owner_username!, repo.name);
+      const branches = await listBranches(barePath);
+      if (!branches.some((b) => b.name === body.default_branch)) {
+        return reply.code(400).send({ error: `Branch does not exist: ${body.default_branch}` });
+      }
+      await run("git", ["--git-dir", barePath, "symbolic-ref", "HEAD", `refs/heads/${body.default_branch}`]);
+    }
+    const r = await pool.query<DbRepo>(
+      `UPDATE repos SET
+         description = COALESCE($2, description),
+         website = COALESCE($3, website),
+         visibility = COALESCE($4, visibility),
+         default_branch = COALESCE($5, default_branch),
+         topics = COALESCE($6, topics),
+         updated_at = NOW()
+       WHERE id=$1 RETURNING *`,
+      [repo.id, body.description ?? null, body.website ?? null, body.visibility ?? null, body.default_branch ?? null, body.topics ?? null],
+    );
+    const updated = { ...r.rows[0], owner_username: repo.owner_username };
+    const counts = await repoCounts(repo.id);
+    return reply.send({ repo: repoJson(updated, counts) });
+  });
+
+  app.delete("/api/v1/repos/:owner/:repo", async (req: FastifyRequest, reply: FastifyReply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const { owner, repo: repoName } = req.params as { owner: string; repo: string };
+    const repo = await getRepo(owner, repoName);
+    if (!repo) return reply.code(404).send({ error: "Repository not found" });
+    if (user.id !== repo.owner_id && !user.is_admin) {
+      return reply.code(403).send({ error: "Only the repository owner can delete it" });
+    }
+    const body = (req.body || {}) as { name?: string };
+    if (body.name !== repo.name) {
+      return reply.code(400).send({ error: "Confirm deletion by sending {\"name\": \"<repo name>\"}" });
+    }
+    await pool.query("DELETE FROM repos WHERE id=$1", [repo.id]);
+    await deleteBareRepo(repo.owner_username!, repo.name);
+    await audit(user.id, "repo.delete", null, { name: `${repo.owner_username}/${repo.name}` });
+    return reply.send({ ok: true });
+  });
+
+  /* ---------------- import ---------------- */
+
+  app.post("/api/v1/repos/import", async (req: FastifyRequest, reply: FastifyReply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const body = (req.body || {}) as { url?: string; name?: string; visibility?: string; description?: string };
+    if (!body.url) return reply.code(400).send({ error: "url is required" });
+    let url: URL;
+    try {
+      url = await assertPublicUrl(body.url);
+    } catch (e) {
+      return reply.code(400).send({ error: errMessage(e) });
+    }
+    const inferred = path.basename(url.pathname.replace(/\.git$/, "")).replace(/[^a-z0-9._-]/gi, "") || "imported";
+    const name = (body.name || inferred).trim().toLowerCase();
+    if (!isValidRepoName(name)) return reply.code(400).send({ error: "Invalid repo name" });
+    const visibility = body.visibility === "private" ? "private" : "public";
+    const dup = await pool.query("SELECT 1 FROM repos WHERE owner_id=$1 AND name=$2", [user.id, name]);
+    if (dup.rows.length) return reply.code(400).send({ error: "A repository with this name already exists" });
+
+    const barePath = repoDiskPath(user.username, name);
+    if (fs.existsSync(barePath)) return reply.code(400).send({ error: "A repository with this name already exists" });
+    fs.mkdirSync(path.dirname(barePath), { recursive: true });
+    // Clone with the URL as given (it may carry a token for a private
+    // source). The URL is NEVER logged; errors only mention the redacted form.
+    const clone = await runOk("git", ["clone", "--mirror", body.url, barePath], { env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
+    if (clone.code !== 0) {
+      fs.rmSync(barePath, { recursive: true, force: true });
+      const msg = (clone.stderr || "clone failed").replace(body.url, redactUrl(body.url));
+      return reply.code(400).send({ error: `Import failed: ${msg.split("\n").slice(0, 3).join(" ")}` });
+    }
+    await runOk("git", ["--git-dir", barePath, "remote", "remove", "origin"]);
+    installPreReceiveHook(barePath);
+    const headR = await runOk("git", ["--git-dir", barePath, "symbolic-ref", "--short", "HEAD"]);
+    const defaultBranch = headR.code === 0 ? headR.stdout.trim() : "main";
+    const r = await pool.query<DbRepo>(
+      `INSERT INTO repos (owner_id, name, description, visibility, default_branch)
+       VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+      [user.id, name, body.description || `Imported from ${redactUrl(body.url)}`, visibility, defaultBranch],
+    );
+    const repo = { ...r.rows[0], owner_username: user.username };
+    await audit(user.id, "repo.import", repo.id, { source: redactUrl(body.url) });
+    return reply.code(201).send({ repo: repoJson(repo, { stars: 0, forks: 0, watchers: 0 }) });
+  });
+
+  /* ---------------- star / watch / fork ---------------- */
+
+  const MAX_PINS = 6;
+
+  app.post("/api/v1/repos/:owner/:repo/star", async (req, reply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    await pool.query("INSERT INTO stars (user_id, repo_id) VALUES ($1,$2) ON CONFLICT DO NOTHING", [user.id, loaded.repo.id]);
+    const counts = await repoCounts(loaded.repo.id);
+    return reply.send({ ok: true, stars: counts.stars });
+  });
+
+  app.delete("/api/v1/repos/:owner/:repo/star", async (req, reply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    await pool.query("DELETE FROM stars WHERE user_id=$1 AND repo_id=$2", [user.id, loaded.repo.id]);
+    const counts = await repoCounts(loaded.repo.id);
+    return reply.send({ ok: true, stars: counts.stars });
+  });
+
+  app.get("/api/v1/repos/:owner/:repo/stargazers", async (req, reply) => {
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    const r = await pool.query(
+      "SELECT u.username, u.bio, s.created_at FROM stars s JOIN users u ON u.id=s.user_id WHERE s.repo_id=$1 ORDER BY s.created_at DESC",
+      [loaded.repo.id],
+    );
+    return reply.send({ stargazers: r.rows });
+  });
+
+  /* ---------------- pin / unpin (profile pins, max 6) ----------------
+   * Only the repository owner can pin it to their own profile, like
+   * GitHub. Pinning twice is idempotent; unpinning a repo that is not
+   * pinned is idempotent too. Position is the next free slot, so the
+   * pinned list comes back in the order repos were pinned. */
+
+  app.post("/api/v1/repos/:owner/:repo/pin", async (req, reply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    if (loaded.repo.owner_id !== user.id) {
+      return reply.code(403).send({ error: "Only the repository owner can pin it to their profile" });
+    }
+    const existing = await pool.query(
+      "SELECT position FROM pins WHERE user_id=$1 AND repo_id=$2",
+      [user.id, loaded.repo.id],
+    );
+    if (existing.rows[0]) {
+      return reply.send({ ok: true, pinned: true, position: existing.rows[0].position });
+    }
+    const count = await pool.query("SELECT COUNT(*)::int AS n FROM pins WHERE user_id=$1", [user.id]);
+    if (count.rows[0].n >= MAX_PINS) {
+      return reply.code(400).send({ error: `You can pin up to ${MAX_PINS} repositories` });
+    }
+    const pos = await pool.query(
+      "SELECT COALESCE(MAX(position),0)+1 AS p FROM pins WHERE user_id=$1",
+      [user.id],
+    );
+    const position = pos.rows[0].p as number;
+    await pool.query(
+      "INSERT INTO pins (user_id, repo_id, position) VALUES ($1,$2,$3)",
+      [user.id, loaded.repo.id, position],
+    );
+    return reply.send({ ok: true, pinned: true, position });
+  });
+
+  app.delete("/api/v1/repos/:owner/:repo/pin", async (req, reply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    if (loaded.repo.owner_id !== user.id) {
+      return reply.code(403).send({ error: "Only the repository owner can unpin it" });
+    }
+    await pool.query("DELETE FROM pins WHERE user_id=$1 AND repo_id=$2", [user.id, loaded.repo.id]);
+    return reply.send({ ok: true, pinned: false });
+  });
+
+  app.post("/api/v1/repos/:owner/:repo/watch", async (req, reply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    const body = (req.body || {}) as { level?: string };
+    const level = ["all", "participating", "ignore", "releases"].includes(body.level || "") ? body.level! : "all";
+    await pool.query(
+      "INSERT INTO watches (user_id, repo_id, level) VALUES ($1,$2,$3) ON CONFLICT (user_id, repo_id) DO UPDATE SET level=$3",
+      [user.id, loaded.repo.id, level],
+    );
+    const counts = await repoCounts(loaded.repo.id);
+    return reply.send({ ok: true, watchers: counts.watchers });
+  });
+
+  app.delete("/api/v1/repos/:owner/:repo/watch", async (req, reply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    await pool.query("DELETE FROM watches WHERE user_id=$1 AND repo_id=$2", [user.id, loaded.repo.id]);
+    const counts = await repoCounts(loaded.repo.id);
+    return reply.send({ ok: true, watchers: counts.watchers });
+  });
+
+  app.get("/api/v1/repos/:owner/:repo/watchers", async (req, reply) => {
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    const r = await pool.query(
+      "SELECT u.username, w.level, w.created_at FROM watches w JOIN users u ON u.id=w.user_id WHERE w.repo_id=$1 ORDER BY w.created_at DESC",
+      [loaded.repo.id],
+    );
+    return reply.send({ watchers: r.rows });
+  });
+
+  app.post("/api/v1/repos/:owner/:repo/fork", async (req, reply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    const src = loaded.repo;
+    if (src.owner_id === user.id) {
+      return reply.code(400).send({ error: "You cannot fork your own repository" });
+    }
+    const body = (req.body || {}) as { owner?: string };
+    if (body.owner && body.owner.toLowerCase() !== user.username.toLowerCase()) {
+      return reply.code(400).send({ error: "Forking into another account is not supported in v1" });
+    }
+    const dup = await pool.query("SELECT 1 FROM repos WHERE owner_id=$1 AND name=$2", [user.id, src.name]);
+    if (dup.rows.length) return reply.code(400).send({ error: "You already have a fork of this repository" });
+    const srcPath = repoDiskPath(src.owner_username!, src.name);
+    const dstPath = repoDiskPath(user.username, src.name);
+    if (!fs.existsSync(srcPath)) return reply.code(404).send({ error: "Source repository has no git data on disk" });
+    fs.mkdirSync(path.dirname(dstPath), { recursive: true });
+    const clone = await runOk("git", ["clone", "--bare", srcPath, dstPath]);
+    if (clone.code !== 0) return reply.code(500).send({ error: `Fork failed: ${clone.stderr.split("\n")[0]}` });
+    installPreReceiveHook(dstPath);
+    const r = await pool.query<DbRepo>(
+      `INSERT INTO repos (owner_id, name, description, website, visibility, default_branch, is_fork, forked_from)
+       VALUES ($1,$2,$3,$4,$5,$6,TRUE,$7) RETURNING *`,
+      [user.id, src.name, src.description, src.website, src.visibility, src.default_branch, src.id],
+    );
+    const fork = { ...r.rows[0], owner_username: user.username };
+    await pool.query("INSERT INTO forks (source_repo_id, fork_repo_id) VALUES ($1,$2)", [src.id, fork.id]);
+    await audit(user.id, "repo.fork", fork.id, { source: `${src.owner_username}/${src.name}` });
+    const counts = await repoCounts(fork.id);
+    return reply.code(201).send({ repo: repoJson(fork, counts) });
+  });
+
+  app.get("/api/v1/repos/:owner/:repo/forks", async (req, reply) => {
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    const r = await pool.query(
+      `SELECT r.*, u.username AS owner_username FROM repos r JOIN users u ON u.id=r.owner_id
+       WHERE r.forked_from=$1 ORDER BY r.created_at DESC`,
+      [loaded.repo.id],
+    );
+    const forks = await Promise.all(
+      r.rows.map(async (row) => repoJson(row as DbRepo, await repoCounts(row.id))),
+    );
+    return reply.send({ forks });
+  });
+
+  /* ---------------- git browsing ---------------- */
+
+  app.get("/api/v1/repos/:owner/:repo/git/tree", async (req, reply) => {
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    const q = req.query as { ref?: string; path?: string };
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    if (!fs.existsSync(barePath)) return reply.send({ entries: [], ref: null, path: q.path || "" });
+    try {
+      const sha = await resolveRef(barePath, q.ref, loaded.repo.default_branch);
+      const entries = await listTree(barePath, sha, (q.path || "").replace(/^\/+|\/+$/g, ""));
+      return reply.send({ entries, ref: q.ref || loaded.repo.default_branch, sha, path: q.path || "" });
+    } catch (e) {
+      return reply.code(404).send({ error: errMessage(e) });
+    }
+  });
+
+  app.get("/api/v1/repos/:owner/:repo/git/blob", async (req, reply) => {
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    const q = req.query as { ref?: string; path?: string };
+    if (!q.path) return reply.code(400).send({ error: "path is required" });
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    try {
+      const sha = await resolveRef(barePath, q.ref, loaded.repo.default_branch);
+      const blob = await readBlob(barePath, sha, q.path);
+      return reply.send({
+        path: q.path,
+        ref: q.ref || loaded.repo.default_branch,
+        sha,
+        size: blob.size,
+        is_binary: blob.isBinary,
+        content: blob.isBinary ? blob.content.toString("base64") : blob.content.toString("utf8"),
+        encoding: blob.isBinary ? "base64" : "utf8",
+      });
+    } catch (e) {
+      return reply.code(404).send({ error: errMessage(e) });
+    }
+  });
+
+  app.get("/api/v1/repos/:owner/:repo/git/blame", async (req, reply) => {
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    const q = req.query as { ref?: string; path?: string };
+    if (!q.path) return reply.code(400).send({ error: "path is required" });
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    try {
+      const sha = await resolveRef(barePath, q.ref, loaded.repo.default_branch);
+      const lines = await blameFile(barePath, sha, q.path);
+      return reply.send({ path: q.path, ref: q.ref || loaded.repo.default_branch, lines });
+    } catch (e) {
+      return reply.code(404).send({ error: errMessage(e) });
+    }
+  });
+
+  app.get("/api/v1/repos/:owner/:repo/git/commits", async (req, reply) => {
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    const q = req.query as { ref?: string; path?: string; author?: string; limit?: string };
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    if (!fs.existsSync(barePath)) return reply.send({ commits: [] });
+    try {
+      const sha = await resolveRef(barePath, q.ref, loaded.repo.default_branch);
+      const commits = await listCommits(barePath, sha, {
+        path: q.path,
+        author: q.author,
+        limit: Math.min(Math.max(Number(q.limit || 30) || 30, 1), 100),
+      });
+      return reply.send({ commits, ref: q.ref || loaded.repo.default_branch });
+    } catch (e) {
+      return reply.code(404).send({ error: errMessage(e) });
+    }
+  });
+
+  app.get("/api/v1/repos/:owner/:repo/git/commits/:sha", async (req, reply) => {
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    const { sha } = req.params as { sha: string };
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    try {
+      const full = await resolveRef(barePath, sha, loaded.repo.default_branch);
+      const result = await commitDiff(barePath, full);
+      if (!result.commit) return reply.code(404).send({ error: "Commit not found" });
+      return reply.send(result);
+    } catch (e) {
+      return reply.code(404).send({ error: errMessage(e) });
+    }
+  });
+
+  app.get("/api/v1/repos/:owner/:repo/git/compare/:spec", async (req, reply) => {
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    const { spec } = req.params as { spec: string };
+    const m = spec.match(/^(.+)\.\.\.(.+)$/);
+    if (!m) return reply.code(400).send({ error: "Compare spec must be base...head" });
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    try {
+      const result = await compareRefs(barePath, decodeURIComponent(m[1]), decodeURIComponent(m[2]));
+      return reply.send(result);
+    } catch (e) {
+      return reply.code(404).send({ error: errMessage(e) });
+    }
+  });
+
+  app.get("/api/v1/repos/:owner/:repo/git/branches", async (req, reply) => {
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    if (!fs.existsSync(barePath)) return reply.send({ branches: [] });
+    return reply.send({ branches: await listBranches(barePath) });
+  });
+
+  app.post("/api/v1/repos/:owner/:repo/git/branches", async (req, reply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    if (!(await canWriteRepo(user, loaded.repo))) return reply.code(403).send({ error: "Write access required" });
+    const body = (req.body || {}) as { name?: string; from?: string };
+    const name = (body.name || "").trim();
+    if (!/^[A-Za-z0-9._\-\/]+$/.test(name) || name.includes("..")) {
+      return reply.code(400).send({ error: "Invalid branch name" });
+    }
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    try {
+      const fromSha = await resolveRef(barePath, body.from, loaded.repo.default_branch);
+      const exists = await runOk("git", ["--git-dir", barePath, "show-ref", "--verify", `refs/heads/${name}`]);
+      if (exists.code === 0) return reply.code(400).send({ error: "Branch already exists" });
+      await run("git", ["--git-dir", barePath, "update-ref", `refs/heads/${name}`, fromSha]);
+      await audit(user.id, "branch.create", loaded.repo.id, { branch: name, from: fromSha });
+      return reply.code(201).send({ branch: { name, sha: fromSha } });
+    } catch (e) {
+      return reply.code(404).send({ error: errMessage(e) });
+    }
+  });
+
+  app.delete("/api/v1/repos/:owner/:repo/git/branches/:name", async (req, reply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    if (!(await canWriteRepo(user, loaded.repo))) return reply.code(403).send({ error: "Write access required" });
+    const { name } = req.params as { name: string };
+    if (name === loaded.repo.default_branch) {
+      return reply.code(400).send({ error: "Cannot delete the default branch" });
+    }
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    const r = await runOk("git", ["--git-dir", barePath, "update-ref", "-d", `refs/heads/${name}`]);
+    if (r.code !== 0) return reply.code(404).send({ error: "Branch not found" });
+    return reply.send({ ok: true });
+  });
+
+  app.get("/api/v1/repos/:owner/:repo/git/tags", async (req, reply) => {
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    if (!fs.existsSync(barePath)) return reply.send({ tags: [] });
+    return reply.send({ tags: await listTags(barePath) });
+  });
+
+  app.post("/api/v1/repos/:owner/:repo/git/tags", async (req, reply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    if (!(await canWriteRepo(user, loaded.repo))) return reply.code(403).send({ error: "Write access required" });
+    const body = (req.body || {}) as { name?: string; ref?: string; message?: string };
+    const name = (body.name || "").trim();
+    if (!/^[A-Za-z0-9._\-]+$/.test(name)) return reply.code(400).send({ error: "Invalid tag name" });
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    try {
+      const sha = await resolveRef(barePath, body.ref, loaded.repo.default_branch);
+      if (body.message) {
+        await run("git", ["--git-dir", barePath, "tag", "-a", name, sha, "-m", body.message]);
+      } else {
+        await run("git", ["--git-dir", barePath, "update-ref", `refs/tags/${name}`, sha]);
+      }
+      return reply.code(201).send({ tag: { name, sha } });
+    } catch (e) {
+      return reply.code(400).send({ error: errMessage(e) });
+    }
+  });
+
+  /* ---------------- web file edit ---------------- */
+
+  app.post("/api/v1/repos/:owner/:repo/git/files", async (req, reply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    if (!(await canWriteRepo(user, loaded.repo))) return reply.code(403).send({ error: "Write access required" });
+    const body = (req.body || {}) as {
+      path?: string; content?: string; message?: string; branch?: string; mode?: string;
+    };
+    const filePath = (body.path || "").replace(/^\/+/, "");
+    const mode = body.mode || "update";
+    if (!filePath || filePath.includes("..")) return reply.code(400).send({ error: "Invalid path" });
+    if (!["create", "update", "delete"].includes(mode)) return reply.code(400).send({ error: "mode must be create, update or delete" });
+    if (mode !== "delete" && body.content === undefined) return reply.code(400).send({ error: "content is required" });
+    const branch = (body.branch || loaded.repo.default_branch).trim();
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    try {
+      let baseSha: string | null = null;
+      const branchR = await runOk("git", ["--git-dir", barePath, "rev-parse", "--verify", `refs/heads/${branch}^{commit}`]);
+      if (branchR.code === 0) {
+        baseSha = branchR.stdout.trim();
+      } else if (branch !== loaded.repo.default_branch) {
+        baseSha = await resolveRef(barePath, loaded.repo.default_branch, loaded.repo.default_branch);
+      } else {
+        baseSha = await headSha(barePath);
+      }
+      const message = body.message || `${mode === "delete" ? "Delete" : mode === "create" ? "Create" : "Update"} ${filePath} via web`;
+      const sha = await commitFilesPlumbing(barePath, {
+        baseSha,
+        branch,
+        files: [{ path: filePath, content: mode === "delete" ? null : body.content!, mode: mode as "create" | "update" | "delete" }],
+        message,
+        authorName: user.username,
+        authorEmail: user.email,
+      });
+      await pool.query("UPDATE repos SET updated_at=NOW() WHERE id=$1", [loaded.repo.id]);
+      await audit(user.id, "file.edit", loaded.repo.id, { path: filePath, mode, branch, commit: sha });
+      return reply.code(201).send({ commit: sha, branch, path: filePath });
+    } catch (e) {
+      return reply.code(400).send({ error: errMessage(e) });
+    }
+  });
+
+  /* ---------------- archive / raw ---------------- */
+
+  app.get("/api/v1/repos/:owner/:repo/archive/:ref.zip", async (req, reply) => {
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    const { ref } = req.params as { ref: string };
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    try {
+      const sha = await resolveRef(barePath, ref, loaded.repo.default_branch);
+      const { execFile } = await import("child_process");
+      const buf: Buffer = await new Promise((resolve, reject) => {
+        execFile("git", ["--git-dir", barePath, "archive", "--format=zip", `--prefix=${loaded.repo.name}-${ref}/`, sha],
+          { maxBuffer: 200 * 1024 * 1024, encoding: "buffer" },
+          (err, stdout) => (err ? reject(err) : resolve(stdout as unknown as Buffer)));
+      });
+      return reply
+        .header("Content-Type", "application/zip")
+        .header("Content-Disposition", `attachment; filename="${loaded.repo.name}-${ref}.zip"`)
+        .send(buf);
+    } catch (e) {
+      return reply.code(404).send({ error: errMessage(e) });
+    }
+  });
+
+  app.get("/api/v1/repos/:owner/:repo/archive/:ref.tar.gz", async (req, reply) => {
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    const { ref } = req.params as { ref: string };
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    try {
+      const sha = await resolveRef(barePath, ref, loaded.repo.default_branch);
+      const { execFile } = await import("child_process");
+      const buf: Buffer = await new Promise((resolve, reject) => {
+        execFile("git", ["--git-dir", barePath, "archive", "--format=tar.gz", `--prefix=${loaded.repo.name}-${ref}/`, sha],
+          { maxBuffer: 200 * 1024 * 1024, encoding: "buffer" },
+          (err, stdout) => (err ? reject(err) : resolve(stdout as unknown as Buffer)));
+      });
+      return reply
+        .header("Content-Type", "application/gzip")
+        .header("Content-Disposition", `attachment; filename="${loaded.repo.name}-${ref}.tar.gz"`)
+        .send(buf);
+    } catch (e) {
+      return reply.code(404).send({ error: errMessage(e) });
+    }
+  });
+
+  app.get("/api/v1/repos/:owner/:repo/raw/:ref/*", async (req, reply) => {
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    const { ref } = req.params as { ref: string; "*": string };
+    const filePath = (req.params as { "*": string })["*"] || "";
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    try {
+      const sha = await resolveRef(barePath, ref, loaded.repo.default_branch);
+      const blob = await readBlob(barePath, sha, filePath);
+      return reply.type(contentTypeFor(filePath)).send(blob.content);
+    } catch (e) {
+      return reply.code(404).send({ error: errMessage(e) });
+    }
+  });
+
+  /* ---------------- Pages (static site) ---------------- */
+
+  app.get("/pages/:owner/:repo/*", async (req, reply) => {
+    const { owner, repo: repoName } = req.params as { owner: string; repo: string; "*": string };
+    const sub = ((req.params as { "*": string })["*"] || "").replace(/^\/+/, "");
+    const repo = await getRepo(owner, repoName);
+    if (!repo) return reply.code(404).type("text/plain").send("Repository not found");
+    const user = await authenticate(req);
+    if (!(await canReadRepoAsync(user, repo))) {
+      return reply.code(404).type("text/plain").send("Page not found");
+    }
+    const barePath = repoDiskPath(repo.owner_username!, repo.name);
+    if (!fs.existsSync(barePath)) {
+      return reply.code(404).type("text/plain").send("This repository has no Pages site yet (publish a gh-pages branch or a /docs folder on the default branch)");
+    }
+    // Prefer the gh-pages branch; fall back to /docs on the default branch.
+    let baseRef: string | null = null;
+    let prefix = "";
+    const ghPages = await runOk("git", ["--git-dir", barePath, "rev-parse", "--verify", "refs/heads/gh-pages^{commit}"]);
+    if (ghPages.code === 0) {
+      baseRef = ghPages.stdout.trim();
+    } else {
+      try {
+        baseRef = await resolveRef(barePath, repo.default_branch, repo.default_branch);
+        prefix = "docs/";
+      } catch {
+        return reply.code(404).type("text/plain").send("This repository has no Pages site yet (publish a gh-pages branch or a /docs folder on the default branch)");
+      }
+      // /docs must actually exist.
+      const docsCheck = await runOk("git", ["--git-dir", barePath, "cat-file", "-e", `${baseRef}:docs`]);
+      if (docsCheck.code !== 0) {
+        return reply.code(404).type("text/plain").send("This repository has no Pages site yet (publish a gh-pages branch or a /docs folder on the default branch)");
+      }
+    }
+    let filePath = prefix + (sub || "index.html");
+    try {
+      const blob = await readBlob(barePath, baseRef!, filePath);
+      return reply.type(contentTypeFor(filePath)).send(blob.content);
+    } catch {
+      // Directory request without trailing file: try index.html inside it.
+      if (!sub.endsWith(".html")) {
+        try {
+          const blob = await readBlob(barePath, baseRef!, `${filePath.replace(/\/$/, "")}/index.html`);
+          return reply.type("text/html; charset=utf-8").send(blob.content);
+        } catch { /* fall through to 404 */ }
+      }
+      return reply.code(404).type("text/plain").send("Page not found");
+    }
+  });
+}
+
+/* Pages route is registered above inside registerRepoRoutes. */

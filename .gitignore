@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+data/tls/
+data/repos/
+data/releases/
+data/hooks/
+backend/data/
+*.pem
+*.key
+*.log
+.DS_Store

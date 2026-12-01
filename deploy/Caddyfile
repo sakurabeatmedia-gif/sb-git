@@ -1,0 +1,19 @@
+# SB Git — Caddyfile for git.sbmedia.my.id
+# Caddy terminates TLS automatically (Let's Encrypt) and reverse-proxies
+# to the SB Git backend on 127.0.0.1:3001. The backend itself only needs
+# plain HTTP on this host; local HTTPS (port 3443) is for testing only.
+
+git.sbmedia.my.id {
+	reverse_proxy 127.0.0.1:3001
+
+	encode gzip
+
+	# Git smart-HTTP pushes can be large; allow generous request bodies.
+	# (Caddy has no small default request-body limit, this is a reminder
+	# that the limit lives in the backend: bodyLimit 50 MB.)
+
+	log {
+		output file /var/log/caddy/sbgit.log
+		format json
+	}
+}

@@ -1,0 +1,258 @@
+/**
+ * SB Git — Organisations + Teams (collab agent).
+ * Org repos are repos with org_id set; team permissions flow through
+ * team_repos and are enforced by roleFor() in collab-shared.
+ */
+import type { FastifyInstance } from "fastify";
+import { pool } from "../collab-shared";
+import {
+  badRequest, forbidden, notFound, requireAuth, getUserByUsername,
+  auditLog, notify,
+} from "../collab-shared";
+
+const SLUG_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+
+async function requireOrgMember(req: import("fastify").FastifyRequest, slug: string, needOwner = false) {
+  const user = await requireAuth(req);
+  const { rows } = await pool.query("SELECT * FROM orgs WHERE lower(slug)=lower($1)", [slug]);
+  if (!rows.length) throw notFound(`organisation not found: ${slug}`);
+  const org = rows[0];
+  const mem = await pool.query("SELECT role FROM org_members WHERE org_id=$1 AND user_id=$2", [org.id, user.id]);
+  if (!mem.rows.length) throw forbidden("you are not a member of this organisation");
+  if (needOwner && mem.rows[0].role !== "owner") throw forbidden("only organisation owners can do this");
+  return { org, user, role: mem.rows[0].role as string };
+}
+
+export function registerOrgRoutes(app: FastifyInstance): void {
+  app.post("/api/v1/orgs", async (req) => {
+    const user = await requireAuth(req);
+    const b = (req.body || {}) as { slug?: string; name?: string; description?: string };
+    if (!b.slug || !SLUG_RE.test(b.slug)) throw badRequest("slug must be lowercase letters, digits and hyphens");
+    if (!b.name) throw badRequest("name is required");
+    try {
+      const { rows } = await pool.query(
+        "INSERT INTO orgs (slug, name, description, created_by) VALUES ($1,$2,$3,$4) RETURNING *",
+        [b.slug, b.name, b.description || "", user.id],
+      );
+      await pool.query("INSERT INTO org_members (org_id, user_id, role) VALUES ($1,$2,'owner')", [rows[0].id, user.id]);
+      await auditLog(user.id, "org.create", "org", rows[0].id, { slug: b.slug }, rows[0].id, null);
+      return { org: rows[0] };
+    } catch (err) {
+      if ((err as { code?: string }).code === "23505") throw badRequest(`organisation slug already taken: ${b.slug}`);
+      throw err;
+    }
+  });
+
+  app.get("/api/v1/orgs/:slug", async (req) => {
+    const p = req.params as { slug: string };
+    const { rows } = await pool.query("SELECT * FROM orgs WHERE lower(slug)=lower($1)", [p.slug]);
+    if (!rows.length) throw notFound("organisation not found");
+    const members = await pool.query(
+      `SELECT m.role, u.username FROM org_members m JOIN users u ON u.id=m.user_id WHERE m.org_id=$1 ORDER BY u.username`,
+      [rows[0].id],
+    );
+    const repos = await pool.query(
+      "SELECT id, name, description, visibility, created_at FROM repos WHERE org_id=$1 ORDER BY name",
+      [rows[0].id],
+    );
+    return { org: rows[0], members: members.rows, repos: repos.rows };
+  });
+
+  app.patch("/api/v1/orgs/:slug", async (req) => {
+    const { org, user } = await requireOrgMember(req, (req.params as { slug: string }).slug, true);
+    const b = (req.body || {}) as { name?: string; description?: string };
+    const { rows } = await pool.query(
+      "UPDATE orgs SET name=COALESCE($2,name), description=COALESCE($3,description) WHERE id=$1 RETURNING *",
+      [org.id, b.name || null, b.description ?? null],
+    );
+    await auditLog(user.id, "org.update", "org", org.id, { name: b.name }, org.id, null);
+    return { org: rows[0] };
+  });
+
+  app.post("/api/v1/orgs/:slug/repos", async (req) => {
+    const { org, user } = await requireOrgMember(req, (req.params as { slug: string }).slug, true);
+    const b = (req.body || {}) as { name?: string; description?: string; visibility?: string };
+    const { isValidRepoName } = await import("../util");
+    const { createBareRepo } = await import("../git");
+    if (!b.name || !isValidRepoName(b.name)) throw badRequest("invalid repo name");
+    if (b.visibility && !["public", "private"].includes(b.visibility)) throw badRequest("visibility must be public or private");
+    const dup = await pool.query("SELECT 1 FROM repos WHERE org_id=$1 AND lower(name)=lower($2)", [org.id, b.name]);
+    if (dup.rows.length) throw badRequest(`repository already exists in this org: ${b.name}`);
+    await createBareRepo(org.slug, b.name);
+    const { rows } = await pool.query(
+      `INSERT INTO repos (owner_id, org_id, owner_type, name, description, visibility)
+       VALUES ($1,$2,'org',$3,$4,$5) RETURNING id, name, description, visibility, default_branch`,
+      [user.id, org.id, b.name, b.description || "", b.visibility || "public"],
+    );
+    await auditLog(user.id, "org.repo.create", "repo", rows[0].id, { org: org.slug, name: b.name }, org.id, rows[0].id);
+    return { repo: { ...rows[0], owner: org.slug, full_name: `${org.slug}/${b.name}` } };
+  });
+
+  app.get("/api/v1/orgs/:slug/members", async (req) => {
+    const { org } = await requireOrgMember(req, (req.params as { slug: string }).slug);
+    const { rows } = await pool.query(
+      `SELECT m.role, m.created_at, u.username, u.email FROM org_members m JOIN users u ON u.id=m.user_id
+        WHERE m.org_id=$1 ORDER BY u.username`, [org.id],
+    );
+    return { members: rows };
+  });
+
+  app.post("/api/v1/orgs/:slug/members", async (req) => {
+    const { org, user } = await requireOrgMember(req, (req.params as { slug: string }).slug, true);
+    const b = (req.body || {}) as { username?: string; role?: string };
+    if (!b.username) throw badRequest("username is required");
+    if (b.role && !["owner", "member"].includes(b.role)) throw badRequest("role must be owner or member");
+    const target = await getUserByUsername(b.username);
+    if (!target) throw badRequest(`unknown user: ${b.username}`);
+    await pool.query(
+      `INSERT INTO org_members (org_id, user_id, role) VALUES ($1,$2,$3)
+       ON CONFLICT (org_id, user_id) DO UPDATE SET role=EXCLUDED.role`,
+      [org.id, target.id, b.role || "member"],
+    );
+    await notify({ userId: target.id, type: "org", reason: "org_invite", title: `You were added to organisation ${org.slug}`, url: `/api/v1/orgs/${org.slug}`, actorId: user.id });
+    await auditLog(user.id, "org.member.add", "org_member", target.id, { org: org.slug, role: b.role || "member" }, org.id, null);
+    return { ok: true, username: target.username, role: b.role || "member" };
+  });
+
+  app.delete("/api/v1/orgs/:slug/members/:username", async (req) => {
+    const p = req.params as { slug: string; username: string };
+    const { org, user } = await requireOrgMember(req, p.slug, true);
+    const target = await getUserByUsername(p.username);
+    if (!target) throw notFound("user not found");
+    const { rowCount } = await pool.query("DELETE FROM org_members WHERE org_id=$1 AND user_id=$2", [org.id, target.id]);
+    if (!rowCount) throw notFound("member not found");
+    await auditLog(user.id, "org.member.remove", "org_member", target.id, { org: org.slug }, org.id, null);
+    return { ok: true };
+  });
+
+  app.get("/api/v1/orgs/:slug/audit-log", async (req) => {
+    const { org } = await requireOrgMember(req, (req.params as { slug: string }).slug);
+    const q = req.query as { limit?: string };
+    const { rows } = await pool.query(
+      `SELECT a.*, u.username AS actor FROM audit_log_collab a LEFT JOIN users u ON u.id=a.actor_id
+        WHERE a.org_id=$1 ORDER BY a.created_at DESC LIMIT $2`,
+      [org.id, Math.min(Number(q.limit) || 50, 200)],
+    );
+    return { audit_log: rows };
+  });
+
+  // ---- teams ----
+  app.get("/api/v1/orgs/:slug/teams", async (req) => {
+    const { org } = await requireOrgMember(req, (req.params as { slug: string }).slug);
+    const { rows } = await pool.query(
+      `SELECT t.*, (SELECT count(*)::int FROM team_members m WHERE m.team_id=t.id) AS members,
+              (SELECT count(*)::int FROM team_repos r WHERE r.team_id=t.id) AS repos
+         FROM teams t WHERE t.org_id=$1 ORDER BY t.name`,
+      [org.id],
+    );
+    return { teams: rows };
+  });
+
+  app.post("/api/v1/orgs/:slug/teams", async (req) => {
+    const { org, user } = await requireOrgMember(req, (req.params as { slug: string }).slug, true);
+    const b = (req.body || {}) as { name?: string; slug?: string; description?: string; visibility?: string; parent_team_id?: string };
+    if (!b.name) throw badRequest("name is required");
+    const slug = (b.slug || b.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")) || "team";
+    if (!SLUG_RE.test(slug)) throw badRequest("invalid team slug");
+    if (b.visibility && !["visible", "secret"].includes(b.visibility)) throw badRequest("visibility must be visible or secret");
+    try {
+      const { rows } = await pool.query(
+        "INSERT INTO teams (org_id, name, slug, description, visibility, parent_team_id) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *",
+        [org.id, b.name, slug, b.description || "", b.visibility || "visible", b.parent_team_id || null],
+      );
+      await auditLog(user.id, "team.create", "team", rows[0].id, { org: org.slug, name: b.name }, org.id, null);
+      return { team: rows[0] };
+    } catch (err) {
+      if ((err as { code?: string }).code === "23505") throw badRequest(`team slug already exists in this org: ${slug}`);
+      throw err;
+    }
+  });
+
+  app.get("/api/v1/orgs/:slug/teams/:team", async (req) => {
+    const p = req.params as { slug: string; team: string };
+    const { org } = await requireOrgMember(req, p.slug);
+    const { rows } = await pool.query("SELECT * FROM teams WHERE org_id=$1 AND slug=$2", [org.id, p.team]);
+    if (!rows.length) throw notFound("team not found");
+    const members = await pool.query(
+      `SELECT m.role, u.username FROM team_members m JOIN users u ON u.id=m.user_id WHERE m.team_id=$1 ORDER BY u.username`,
+      [rows[0].id],
+    );
+    const repos = await pool.query(
+      `SELECT tr.permission, r.name, COALESCE(u.username, o.slug) AS owner
+         FROM team_repos tr JOIN repos r ON r.id=tr.repo_id
+         LEFT JOIN users u ON u.id=r.owner_id LEFT JOIN orgs o ON o.id=r.org_id
+        WHERE tr.team_id=$1 ORDER BY r.name`,
+      [rows[0].id],
+    );
+    return { team: rows[0], members: members.rows, repos: repos.rows };
+  });
+
+  app.post("/api/v1/orgs/:slug/teams/:team/members", async (req) => {
+    const p = req.params as { slug: string; team: string };
+    const { org, user } = await requireOrgMember(req, p.slug, true);
+    const b = (req.body || {}) as { username?: string; role?: string };
+    if (!b.username) throw badRequest("username is required");
+    const target = await getUserByUsername(b.username);
+    if (!target) throw badRequest(`unknown user: ${b.username}`);
+    const team = await pool.query("SELECT id FROM teams WHERE org_id=$1 AND slug=$2", [org.id, p.team]);
+    if (!team.rows.length) throw notFound("team not found");
+    const isMember = await pool.query("SELECT 1 FROM org_members WHERE org_id=$1 AND user_id=$2", [org.id, target.id]);
+    if (!isMember.rows.length) throw badRequest("user is not an organisation member — invite them to the org first");
+    await pool.query(
+      `INSERT INTO team_members (team_id, user_id, role) VALUES ($1,$2,$3)
+       ON CONFLICT (team_id, user_id) DO UPDATE SET role=EXCLUDED.role`,
+      [team.rows[0].id, target.id, b.role === "maintainer" ? "maintainer" : "member"],
+    );
+    await auditLog(user.id, "team.member.add", "team_member", target.id, { org: org.slug, team: p.team }, org.id, null);
+    return { ok: true, username: target.username };
+  });
+
+  app.delete("/api/v1/orgs/:slug/teams/:team/members/:username", async (req) => {
+    const p = req.params as { slug: string; team: string; username: string };
+    const { org, user } = await requireOrgMember(req, p.slug, true);
+    const target = await getUserByUsername(p.username);
+    if (!target) throw notFound("user not found");
+    const team = await pool.query("SELECT id FROM teams WHERE org_id=$1 AND slug=$2", [org.id, p.team]);
+    if (!team.rows.length) throw notFound("team not found");
+    const { rowCount } = await pool.query("DELETE FROM team_members WHERE team_id=$1 AND user_id=$2", [team.rows[0].id, target.id]);
+    if (!rowCount) throw notFound("team member not found");
+    await auditLog(user.id, "team.member.remove", "team_member", target.id, { org: org.slug, team: p.team }, org.id, null);
+    return { ok: true };
+  });
+
+  app.post("/api/v1/orgs/:slug/teams/:team/repos", async (req) => {
+    const p = req.params as { slug: string; team: string };
+    const { org, user } = await requireOrgMember(req, p.slug, true);
+    const b = (req.body || {}) as { repo?: string; permission?: string };
+    if (!b.repo || !b.permission || !["Read", "Triage", "Write", "Maintain", "Admin"].includes(b.permission)) {
+      throw badRequest("repo (owner/name) and a valid permission are required");
+    }
+    const [o, r] = b.repo.split("/");
+    if (!o || !r) throw badRequest("repo must be owner/name");
+    const { resolveRepo } = await import("../collab-shared");
+    const repo = await resolveRepo(o, r);
+    if (repo.org_id !== org.id) throw badRequest("only repositories owned by this organisation can be added to its teams");
+    const team = await pool.query("SELECT id FROM teams WHERE org_id=$1 AND slug=$2", [org.id, p.team]);
+    if (!team.rows.length) throw notFound("team not found");
+    await pool.query(
+      `INSERT INTO team_repos (team_id, repo_id, permission) VALUES ($1,$2,$3)
+       ON CONFLICT (team_id, repo_id) DO UPDATE SET permission=EXCLUDED.permission`,
+      [team.rows[0].id, repo.id, b.permission],
+    );
+    await auditLog(user.id, "team.repo.add", "team_repo", repo.id, { org: org.slug, team: p.team, permission: b.permission }, org.id, repo.id);
+    return { ok: true, repo: b.repo, permission: b.permission };
+  });
+
+  app.delete("/api/v1/orgs/:slug/teams/:team/repos/:owner/:repo", async (req) => {
+    const p = req.params as { slug: string; team: string; owner: string; repo: string };
+    const { org, user } = await requireOrgMember(req, p.slug, true);
+    const { resolveRepo } = await import("../collab-shared");
+    const repo = await resolveRepo(p.owner, p.repo);
+    const team = await pool.query("SELECT id FROM teams WHERE org_id=$1 AND slug=$2", [org.id, p.team]);
+    if (!team.rows.length) throw notFound("team not found");
+    const { rowCount } = await pool.query("DELETE FROM team_repos WHERE team_id=$1 AND repo_id=$2", [team.rows[0].id, repo.id]);
+    if (!rowCount) throw notFound("team repo not found");
+    await auditLog(user.id, "team.repo.remove", "team_repo", repo.id, { org: org.slug, team: p.team }, org.id, repo.id);
+    return { ok: true };
+  });
+}
