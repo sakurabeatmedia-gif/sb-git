@@ -12,7 +12,7 @@ export type Route =
   | { name: 'newOrg' }
   | { name: 'explore' }
   | { name: 'notifications' }
-  | { name: 'settings' }
+  | { name: 'settings'; section?: string }
   | { name: 'search'; q: string }
   | { name: 'gists' }
   | { name: 'gist'; id: string }
@@ -42,7 +42,7 @@ export function parseRoute(hash: string): Route {
   if (a === 'new') return { name: 'new' };
   if (a === 'explore') return { name: 'explore' };
   if (a === 'notifications') return { name: 'notifications' };
-  if (a === 'settings') return { name: 'settings' };
+  if (a === 'settings') return { name: 'settings', section: b };
   if (a === 'search') return { name: 'search', q: query.get('q') ?? '' };
   if (a === 'gists') return b ? { name: 'gist', id: b } : { name: 'gists' };
   if (a === 'issues') return { name: 'issues' };

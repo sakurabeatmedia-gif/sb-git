@@ -155,7 +155,7 @@ export default function App() {
           case 'newOrg': return <NewOrgPage />;
           case 'explore': return <ExplorePage />;
           case 'notifications': return <NotificationsPage />;
-          case 'settings': return <AccountSettingsPage />;
+          case 'settings': return <AccountSettingsPage section={route.section} />;
           case 'search': return <SearchPage q={route.q} />;
           case 'gists': return <GistsPage />;
           case 'gist': return <GistDetailPage id={route.id} />;
