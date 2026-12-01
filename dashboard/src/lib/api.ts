@@ -62,7 +62,7 @@ export interface RequestOptions {
 
 export async function api<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   const headers: Record<string, string> = { ...(opts.headers ?? {}) };
-  if (!opts.form) headers['Content-Type'] = 'application/json';
+  if (!opts.form && opts.body !== undefined) headers['Content-Type'] = 'application/json';
   if (!opts.public) {
     const token = getToken();
     if (token) headers['Authorization'] = `Bearer ${token}`;
