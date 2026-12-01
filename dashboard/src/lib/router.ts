@@ -26,7 +26,7 @@ export type Route =
 export const REPO_TABS = [
   'code', 'issues', 'pulls', 'actions', 'projects', 'wiki',
   'discussions', 'security', 'insights', 'settings', 'releases',
-  'commits', 'branches', 'tags', 'compare', 'file', 'blob',
+  'commits', 'branches', 'tags', 'compare', 'file', 'blob', 'upload',
 ] as const;
 
 export function parseRoute(hash: string): Route {

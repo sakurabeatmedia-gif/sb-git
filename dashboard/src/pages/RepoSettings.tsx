@@ -26,7 +26,7 @@ export default function RepoSettingsPage({ owner, repo, section }: { owner: stri
       <PageTitle title="Settings" subtitle={`${owner}/${repo}`} />
       <div className="mb-4 flex gap-1 overflow-x-auto border-b border-[#30363d]">
         {tabs.map((t) => (
-          <a key={t.key} href={`#/${owner}/${repo}/settings/${t.key === 'general' ? '' : t.key}`} className={`whitespace-nowrap px-3 py-2 text-sm ${active === t.key ? 'border-b-2 border-[#f778ba] font-semibold text-[#e6edf3]' : 'text-[#7d8590] hover:text-[#e6edf3]'}`}>
+          <a key={t.key} href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/settings/${t.key === 'general' ? '' : t.key}`} className={`whitespace-nowrap px-3 py-2 text-sm ${active === t.key ? 'border-b-2 border-[#f778ba] font-semibold text-[#e6edf3]' : 'text-[#7d8590] hover:text-[#e6edf3]'}`}>
             {t.label}
           </a>
         ))}

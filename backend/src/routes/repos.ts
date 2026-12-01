@@ -65,11 +65,63 @@ function repoJson(repo: DbRepo, counts: { stars: number; forks: number; watchers
     stars: counts.stars,
     forks: counts.forks,
     watchers: counts.watchers,
-    clone_url: `${config.publicUrl || `http://127.0.0.1:${config.port}`}/${repo.owner_username}/${repo.name}.git`,
+    clone_url: `${config.publicUrl || `http://127.0.0.1:${config.port}`}/${encodeURIComponent(repo.owner_username ?? "")}/${encodeURIComponent(repo.name)}.git`,
     created_at: repo.created_at,
     updated_at: repo.updated_at,
     ...extra,
   };
+}
+
+const MAX_UPLOAD_FILES = 100;
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+
+/**
+ * Minimal multi-part multipart/form-data parser. SB Git has no
+ * @fastify/multipart dependency; the body arrives as a raw Buffer (see the
+ * guarded content-type parser in registerRepoRoutes). Returns text fields
+ * plus every file part, in order. Unlike the single-file parser in
+ * releases.ts, this one walks all parts delimited by CRLF + boundary.
+ */
+function parseMultipartMulti(
+  body: Buffer,
+  contentType: string,
+): { fields: Record<string, string>; files: Array<{ filename: string; contentType: string; data: Buffer }> } {
+  const m = contentType.match(/boundary=(?:"([^"]+)"|([^;]+))/);
+  if (!m) throw new Error("multipart boundary missing");
+  const boundary = `--${(m[1] || m[2]).trim()}`;
+  const fields: Record<string, string> = {};
+  const files: Array<{ filename: string; contentType: string; data: Buffer }> = [];
+  let pos = body.indexOf(Buffer.from(boundary));
+  if (pos < 0) return { fields, files };
+  for (;;) {
+    pos += boundary.length;
+    // Closing delimiter "--" ends the body.
+    if (body[pos] === 45 && body[pos + 1] === 45) break;
+    if (body[pos] === 13 && body[pos + 1] === 10) pos += 2;
+    const headerEnd = body.indexOf(Buffer.from("\r\n\r\n"), pos);
+    if (headerEnd < 0) break;
+    const headers = body.subarray(pos, headerEnd).toString("utf8");
+    const dataStart = headerEnd + 4;
+    // Next part starts at CRLF + boundary (the closing delimiter too).
+    let dataEnd = body.indexOf(Buffer.from(`\r\n${boundary}`), dataStart);
+    if (dataEnd < 0) dataEnd = body.length;
+    const data = body.subarray(dataStart, dataEnd);
+    const nameM = headers.match(/name="([^"]+)"/);
+    const fnM = headers.match(/filename="([^"]*)"/) || headers.match(/filename=([^;\r\n]+)/);
+    const ctM = headers.match(/Content-Type:\s*([^\r\n]+)/i);
+    if (nameM && fnM) {
+      files.push({
+        filename: fnM[1],
+        contentType: ctM ? ctM[1].trim() : "application/octet-stream",
+        data: Buffer.from(data),
+      });
+    } else if (nameM) {
+      fields[nameM[1]] = data.toString("utf8");
+    }
+    if (dataEnd >= body.length) break;
+    pos = dataEnd + 2; // skip the CRLF that precedes the next boundary
+  }
+  return { fields, files };
 }
 
 async function loadRepoOr404(
@@ -168,6 +220,15 @@ export function redactUrl(rawUrl: string): string {
 }
 
 export function registerRepoRoutes(app: FastifyInstance): void {
+  // File uploads arrive as raw multipart buffers (parsed manually in
+  // parseMultipartMulti below). Same guarded registration as releases.ts
+  // so the parser exists whichever route module loads first.
+  if (!(app as unknown as { _sbgitRawParser?: boolean })._sbgitRawParser) {
+    (app as unknown as { _sbgitRawParser?: boolean })._sbgitRawParser = true;
+    app.addContentTypeParser("application/octet-stream", { parseAs: "buffer" }, (_req, body, done) => done(null, body));
+    app.addContentTypeParser("multipart/form-data", { parseAs: "buffer" }, (_req, body, done) => done(null, body));
+  }
+
   /* ---------------- create / list / get / patch / delete ---------------- */
 
   app.post("/api/v1/repos", async (req: FastifyRequest, reply: FastifyReply) => {
@@ -179,7 +240,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     };
     const name = (body.name || "").trim();
     if (!isValidRepoName(name)) {
-      return reply.code(400).send({ error: "Invalid repo name: lowercase letters, digits, '.', '_' and '-', max 100 chars" });
+      return reply.code(400).send({ error: "Invalid repo name: 1–100 characters; no / \\ ? # %, no .., no leading or trailing spaces" });
     }
     const visibility = body.visibility === "private" ? "private" : "public";
     const dup = await pool.query(
@@ -390,8 +451,13 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     } catch (e) {
       return reply.code(400).send({ error: errMessage(e) });
     }
-    const inferred = path.basename(url.pathname.replace(/\.git$/, "")).replace(/[^a-z0-9._-]/gi, "") || "imported";
-    const name = (body.name || inferred).trim().toLowerCase();
+    // Infer the name from the source URL, keeping its original casing and
+    // spaces/unicode; only characters that can never be in a repo name are
+    // stripped. An explicit body.name is used exactly as given (trimmed).
+    let rawInferred = path.basename(url.pathname.replace(/\.git$/, ""));
+    try { rawInferred = decodeURIComponent(rawInferred); } catch { /* keep raw */ }
+    const inferred = rawInferred.replace(/[/\\?#%\u0000-\u001F\u007F]/g, "").trim() || "imported";
+    const name = (body.name || inferred).trim();
     if (!isValidRepoName(name)) return reply.code(400).send({ error: "Invalid repo name" });
     const visibility = body.visibility === "private" ? "private" : "public";
     const dup = await pool.query("SELECT 1 FROM repos WHERE owner_id=$1 AND name=$2", [user.id, name]);
@@ -601,6 +667,12 @@ export function registerRepoRoutes(app: FastifyInstance): void {
       const entries = await listTree(barePath, sha, (q.path || "").replace(/^\/+|\/+$/g, ""));
       return reply.send({ entries, ref: q.ref || loaded.repo.default_branch, sha, path: q.path || "" });
     } catch (e) {
+      // A repo with no commits yet has no refs at all: report an empty
+      // tree so the Code tab shows "No commits yet" instead of an error.
+      // Repos with history still 404 on genuinely unknown refs.
+      if ((await headSha(barePath)) === null) {
+        return reply.send({ entries: [], ref: q.ref || loaded.repo.default_branch, sha: null, path: q.path || "" });
+      }
       return reply.code(404).send({ error: errMessage(e) });
     }
   });
@@ -811,6 +883,89 @@ export function registerRepoRoutes(app: FastifyInstance): void {
       await pool.query("UPDATE repos SET updated_at=NOW() WHERE id=$1", [loaded.repo.id]);
       await audit(user.id, "file.edit", loaded.repo.id, { path: filePath, mode, branch, commit: sha });
       return reply.code(201).send({ commit: sha, branch, path: filePath });
+    } catch (e) {
+      return reply.code(400).send({ error: errMessage(e) });
+    }
+  });
+
+  /* ---------------- web file upload (multipart, many files, one commit) ---------------- */
+
+  app.post("/api/v1/repos/:owner/:repo/git/files/upload", async (req, reply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    if (!(await canWriteRepo(user, loaded.repo))) return reply.code(403).send({ error: "Write access required" });
+    const ct = String(req.headers["content-type"] || "");
+    if (!ct.includes("multipart/form-data")) {
+      return reply.code(400).send({ error: "Content-Type must be multipart/form-data" });
+    }
+    const raw = req.body as unknown;
+    if (!Buffer.isBuffer(raw)) {
+      return reply.code(400).send({ error: "Upload body could not be read" });
+    }
+    let parsed: { fields: Record<string, string>; files: Array<{ filename: string; contentType: string; data: Buffer }> };
+    try {
+      parsed = parseMultipartMulti(raw, ct);
+    } catch (e) {
+      return reply.code(400).send({ error: errMessage(e) });
+    }
+    const { fields, files } = parsed;
+    if (files.length === 0) return reply.code(400).send({ error: "At least one file is required" });
+    if (files.length > MAX_UPLOAD_FILES) {
+      return reply.code(400).send({ error: `Too many files: max ${MAX_UPLOAD_FILES} per upload` });
+    }
+    const totalBytes = files.reduce((n, f) => n + f.data.length, 0);
+    if (totalBytes > MAX_UPLOAD_BYTES) {
+      return reply.code(400).send({ error: `Upload too large: max ${MAX_UPLOAD_BYTES / (1024 * 1024)} MB total` });
+    }
+    const dir = (fields.dir || "").replace(/^\/+/, "").replace(/\/+$/, "");
+    if (dir.includes("..") || dir.startsWith("/")) {
+      return reply.code(400).send({ error: "Invalid dir" });
+    }
+    const branch = (fields.branch || loaded.repo.default_branch).trim();
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    const seen = new Set<string>();
+    const ops: Array<{ path: string; content: Buffer; mode: "update" }> = [];
+    for (const f of files) {
+      // Browsers send basenames for multi-file picks; strip any directory
+      // components a client sends so nothing escapes the target folder.
+      const name = path.basename(f.filename.replace(/\\/g, "/"));
+      if (!name || name === "." || name === "..") {
+        return reply.code(400).send({ error: `Invalid filename: ${f.filename}` });
+      }
+      const target = dir ? `${dir}/${name}` : name;
+      if (seen.has(target)) {
+        return reply.code(400).send({ error: `Duplicate file in upload: ${target}` });
+      }
+      seen.add(target);
+      ops.push({ path: target, content: f.data, mode: "update" });
+    }
+    try {
+      let baseSha: string | null = null;
+      const branchR = await runOk("git", ["--git-dir", barePath, "rev-parse", "--verify", `refs/heads/${branch}^{commit}`]);
+      if (branchR.code === 0) {
+        baseSha = branchR.stdout.trim();
+      } else if (branch !== loaded.repo.default_branch) {
+        baseSha = await resolveRef(barePath, loaded.repo.default_branch, loaded.repo.default_branch);
+      } else {
+        baseSha = await headSha(barePath);
+      }
+      const message = fields.message?.trim()
+        || (ops.length === 1 ? `Add ${ops[0].path} via web` : `Upload ${ops.length} files via web`);
+      const sha = await commitFilesPlumbing(barePath, {
+        baseSha,
+        branch,
+        files: ops,
+        message,
+        authorName: user.username,
+        authorEmail: user.email,
+      });
+      await pool.query("UPDATE repos SET updated_at=NOW() WHERE id=$1", [loaded.repo.id]);
+      await audit(user.id, "file.upload", loaded.repo.id, {
+        branch, commit: sha, files: ops.map((o) => o.path), count: ops.length,
+      });
+      return reply.code(201).send({ commit: sha, branch, files: ops.map((o) => o.path) });
     } catch (e) {
       return reply.code(400).send({ error: errMessage(e) });
     }

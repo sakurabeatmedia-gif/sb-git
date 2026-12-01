@@ -2,8 +2,9 @@ import { useState } from 'react';
 import { api, getStoredUser, listOf, setSession, type PatToken, type SshKey, type User } from '../lib/api';
 import { useApi } from '../lib/hooks';
 import { Button, Card, ErrorBox, Input, Loading, PageTitle, Textarea, timeAgo } from '../components/ui';
+import GuideSection from './Guide';
 
-type Section = 'profile' | 'emails' | 'password' | 'twofa' | 'ssh' | 'gpg' | 'tokens' | 'apps' | 'sessions';
+type Section = 'profile' | 'emails' | 'password' | 'twofa' | 'ssh' | 'gpg' | 'tokens' | 'apps' | 'sessions' | 'guide';
 
 export default function AccountSettingsPage({ section }: { section?: string }) {
   const active = (section as Section) || 'profile';
@@ -18,10 +19,12 @@ export default function AccountSettingsPage({ section }: { section?: string }) {
     { key: 'tokens', label: 'Personal access tokens' },
     { key: 'apps', label: 'Authorized applications' },
     { key: 'sessions', label: 'Sessions' },
+    { key: 'guide', label: 'Panduan' },
   ];
   return (
     <div>
       <PageTitle title="Settings" subtitle={`Account settings for ${user?.username ?? ''}`} />
+      <p className="mb-3 text-sm text-[#7d8590]">Butuh bantuan? Baca <a href="#/settings/guide" className="text-[#58a6ff] hover:underline">Panduan</a> — cara memakai semua fitur SB Git, langkah demi langkah.</p>
       <div className="mb-4 flex gap-1 overflow-x-auto border-b border-[#30363d]">
         {tabs.map((t) => (
           <a key={t.key} href={`#/settings/${t.key === 'profile' ? '' : t.key}`} className={`whitespace-nowrap px-3 py-2 text-sm ${active === t.key ? 'border-b-2 border-[#f778ba] font-semibold text-[#e6edf3]' : 'text-[#7d8590] hover:text-[#e6edf3]'}`}>
@@ -38,6 +41,7 @@ export default function AccountSettingsPage({ section }: { section?: string }) {
       {active === 'tokens' && <TokensSection />}
       {active === 'apps' && <AppsSection />}
       {active === 'sessions' && <SessionsSection />}
+      {active === 'guide' && <GuideSection />}
     </div>
   );
 }

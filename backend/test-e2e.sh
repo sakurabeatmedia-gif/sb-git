@@ -209,6 +209,55 @@ expect "list branches" 200 "$BASE/api/v1/repos/$USER/hello/git/branches"
 expect "web file create docs/index.html" 201 -X POST "$BASE/api/v1/repos/$USER/hello/git/files" \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"path":"docs/index.html","content":"<h1>SB Git Pages</h1>","message":"Add Pages index","branch":"main","mode":"create"}'
+
+# --- web file upload (multipart, many files, one commit) ---
+printf 'upload one\n' > "$WORK/up1.txt"
+printf 'upload two\n' > "$WORK/up2.txt"
+python3 -c "open('$WORK/up.bin','wb').write(bytes(range(256)))"
+expect "upload 2 text + 1 binary file" 201 -X POST "$BASE/api/v1/repos/$USER/hello/git/files/upload" \
+  -H "Authorization: Bearer $TOKEN" \
+  -F "files=@$WORK/up1.txt" -F "files=@$WORK/up2.txt" -F "files=@$WORK/up.bin;type=application/octet-stream" \
+  -F "dir=uploads" -F "message=Upload test files"
+UP_COMMIT=$(jget "$WORK/resp.json" '.commit')
+[ -n "$UP_COMMIT" ] && [ "$UP_COMMIT" != "null" ] || { echo "FAIL: no commit from upload"; FAIL=$((FAIL+1)); }
+grep -q 'uploads/up1.txt' "$WORK/resp.json" || { echo "FAIL: upload response missing files"; FAIL=$((FAIL+1)); }
+step "uploaded files visible via API tree" bash -c "curl -s '$BASE/api/v1/repos/$USER/hello/git/tree?ref=main&path=uploads' | grep -q up1.txt"
+step "uploaded text file content intact" bash -c "curl -s '$BASE/api/v1/repos/$USER/hello/raw/main/uploads/up1.txt' | grep -q 'upload one'"
+curl -s "$BASE/api/v1/repos/$USER/hello/raw/main/uploads/up.bin" -o "$WORK/up-back.bin"
+step "uploaded binary file byte-exact" cmp "$WORK/up.bin" "$WORK/up-back.bin"
+step "upload commit message in commit list" bash -c "curl -s '$BASE/api/v1/repos/$USER/hello/git/commits?ref=main' | grep -q 'Upload test files'"
+expect "upload by non-writer is 403" 403 -X POST "$BASE/api/v1/repos/$USER/hello/git/files/upload" \
+  -H "Authorization: Bearer $FIXTURE_TOKEN" -F "files=@$WORK/up1.txt"
+expect "upload with dir traversal is 400" 400 -X POST "$BASE/api/v1/repos/$USER/hello/git/files/upload" \
+  -H "Authorization: Bearer $TOKEN" -F "files=@$WORK/up1.txt" -F "dir=../evil"
+expect "upload with no files is 400" 400 -X POST "$BASE/api/v1/repos/$USER/hello/git/files/upload" \
+  -H "Authorization: Bearer $TOKEN" -F "message=empty"
+
+# --- free repo names + empty repos (README optional) ---
+expect "create digits-only repo 123 (no README)" 201 -X POST "$BASE/api/v1/repos" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"123","visibility":"public","init_readme":false}'
+step "empty repo tree is empty, not an error" bash -c "curl -s '$BASE/api/v1/repos/$USER/123/git/tree?ref=main' | grep -q '\"entries\":\[\]'"
+expect "create repo with spaces Drama China (no README)" 201 -X POST "$BASE/api/v1/repos" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"Drama China","visibility":"public","init_readme":false}'
+step "spaced repo clone_url is encoded" bash -c "curl -s '$BASE/api/v1/repos/$USER/Drama%20China' | grep -q 'Drama%20China.git'"
+expect "create repo ProyekKU-2026 with README" 201 -X POST "$BASE/api/v1/repos" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"ProyekKU-2026","visibility":"public","init_readme":true}'
+step "README repo tree shows README.md" bash -c "curl -s '$BASE/api/v1/repos/$USER/ProyekKU-2026/git/tree?ref=main' | grep -q README.md"
+expect "repo name with slash is 400" 400 -X POST "$BASE/api/v1/repos" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"a/b","visibility":"public"}'
+expect "repo name with .. is 400" 400 -X POST "$BASE/api/v1/repos" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"a..b","visibility":"public"}'
+step "first push to empty repo 123 works" bash -c "
+  rm -rf '$WORK/empty-push' && mkdir '$WORK/empty-push' && cd '$WORK/empty-push' \
+  && git init -q -b main && git config user.name '$USER' && git config user.email '$EMAIL' \
+  && echo 'first' > first.txt && git add . && git commit -qm 'First commit' \
+  && git -c http.extraHeader='$AUTH_HEADER' push -q '$BASE/$USER/123.git' main"
+step "pushed file visible in repo 123" bash -c "curl -s '$BASE/api/v1/repos/$USER/123/git/tree?ref=main' | grep -q first.txt"
 expect "compare main...feature-x" 200 "$BASE/api/v1/repos/$USER/hello/git/compare/main...feature-x"
 ARCH_CODE=$(curl -s -o "$WORK/hello.zip" -w "%{http_code}" "$BASE/api/v1/repos/$USER/hello/archive/main.zip")
 if [ "$ARCH_CODE" = "200" ]; then

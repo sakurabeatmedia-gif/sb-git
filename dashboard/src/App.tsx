@@ -7,6 +7,7 @@ import Repositories from './pages/Repositories';
 import NewRepo from './pages/NewRepo';
 import RepoCode from './pages/RepoCode';
 import FileView from './pages/FileView';
+import UploadFiles from './pages/UploadFiles';
 import { BranchesTagsPage, CommitsPage, ComparePage } from './pages/GitPages';
 import { IssueDetailPage, IssuesPage, NewIssuePage } from './pages/Issues';
 import { NewPullPage, PullDetailPage, PullsPage } from './pages/Pulls';
@@ -105,6 +106,9 @@ function RepoPage({ route }: { route: Extract<Route, { name: 'repo' }> }) {
     case 'compare':
       content = <ComparePage owner={owner} repo={repo} range={sub ?? ''} />;
       break;
+    case 'upload':
+      content = <UploadFiles owner={owner} repo={repo} ref={fileQuery.get('ref') ?? 'main'} path={fileQuery.get('path') ?? ''} />;
+      break;
     case 'file':
     case 'blob': {
       const parts = (sub ?? '').split('/');
@@ -124,7 +128,7 @@ function RepoPage({ route }: { route: Extract<Route, { name: 'repo' }> }) {
 
   return (
     <>
-      <RepoTabs owner={owner} repo={repo} active={tab === 'file' || tab === 'blob' ? 'code' : tab} counts={counts} />
+      <RepoTabs owner={owner} repo={repo} active={tab === 'file' || tab === 'blob' || tab === 'upload' ? 'code' : tab} counts={counts} />
       {content}
     </>
   );

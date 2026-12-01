@@ -11,7 +11,7 @@ export default function NewRepo() {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [visibility, setVisibility] = useState<'public' | 'private'>('public');
-  const [initReadme, setInitReadme] = useState(true);
+  const [initReadme, setInitReadme] = useState(false);
   const [gitignore, setGitignore] = useState('');
   const [license, setLicense] = useState('');
   const [importUrl, setImportUrl] = useState('');
@@ -52,7 +52,8 @@ export default function NewRepo() {
           </p>
           <label className="block text-sm">
             <span className="mb-1 block">Repository name *</span>
-            <Input value={name} onChange={(e) => setName(e.target.value)} required pattern="[a-z0-9._-]+" title="Lowercase letters, digits, . _ -" placeholder="my-project" />
+            <Input value={name} onChange={(e) => setName(e.target.value)} required placeholder="my-project" />
+            <span className="mt-1 block text-xs text-[#7d8590]">Any name works — letters, numbers, spaces, . _ - (for example “Drama China” or “123”).</span>
           </label>
           {isImport ? (
             <label className="block text-sm">

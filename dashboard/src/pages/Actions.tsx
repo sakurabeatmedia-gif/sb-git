@@ -74,7 +74,7 @@ export function ActionsPage({ owner, repo }: { owner: string; repo: string }) {
             {rlist.map((r) => (
               <Card key={String(r.id)} className="px-4 py-3">
                 <div className="flex flex-wrap items-center gap-2">
-                  <a href={`#/${owner}/${repo}/actions/runs/${r.id}`} className="text-sm font-semibold">{r.workflow_name ?? r.workflow ?? `Run ${r.id}`}</a>
+                  <a href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${r.id}`} className="text-sm font-semibold">{r.workflow_name ?? r.workflow ?? `Run ${r.id}`}</a>
                   <span className="rounded-full bg-[#30363d] px-2 py-0.5 text-xs">{r.status}{r.conclusion ? ` · ${r.conclusion}` : ''}</span>
                   <span className="ml-auto text-xs text-[#7d8590]">{timeAgo(r.created_at)}</span>
                 </div>

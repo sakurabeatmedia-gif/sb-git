@@ -13,7 +13,7 @@ export function PullsPage({ owner, repo }: { owner: string; repo: string }) {
       <PageTitle
         title="Pull requests"
         subtitle={`${owner}/${repo}`}
-        actions={<Button variant="success" onClick={() => navigate(`#/${owner}/${repo}/pulls/new`)}>New pull request</Button>}
+        actions={<Button variant="success" onClick={() => navigate(`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/new`)}>New pull request</Button>}
       />
       <div className="mb-4 flex gap-2">
         <Select value={state} onChange={(e) => setState(e.target.value)} aria-label="State">
@@ -29,7 +29,7 @@ export function PullsPage({ owner, repo }: { owner: string; repo: string }) {
             <div className="flex items-start gap-3">
               <StateBadge state={p.draft ? 'draft' : p.state} />
               <div className="min-w-0 flex-1">
-                <a href={`#/${owner}/${repo}/pulls/${p.number}`} className="text-sm font-semibold">{p.title}</a>
+                <a href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${p.number}`} className="text-sm font-semibold">{p.title}</a>
                 <p className="mt-0.5 text-xs text-[#7d8590]">
                   #{p.number} opened {timeAgo(p.created_at)} by {p.author ?? ''} · {p.base ?? p.base_branch ?? ''} ← {p.head ?? p.head_branch ?? ''}
                 </p>
@@ -62,7 +62,7 @@ export function NewPullPage({ owner, repo }: { owner: string; repo: string }) {
     setError('');
     try {
       const r = await api<PullRequest>(`/api/v1/repos/${owner}/${repo}/pulls`, { body: { base, head, title, body, draft } });
-      navigate(`#/${owner}/${repo}/pulls/${r.number}`);
+      navigate(`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${r.number}`);
     } catch (err) { setError(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); }
   }
   return (

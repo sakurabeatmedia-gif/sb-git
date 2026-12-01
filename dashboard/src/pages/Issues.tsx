@@ -26,7 +26,7 @@ export function IssuesPage({ owner, repo }: { owner: string; repo: string }) {
       <PageTitle
         title="Issues"
         subtitle={`${owner}/${repo}`}
-        actions={<Button variant="success" onClick={() => navigate(`#/${owner}/${repo}/issues/new`)}>New issue</Button>}
+        actions={<Button variant="success" onClick={() => navigate(`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/new`)}>New issue</Button>}
       />
       <form className="mb-4 flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault(); setQuery(q); }}>
         <Input className="max-w-xs" placeholder="Search issues…" value={q} onChange={(e) => setQ(e.target.value)} />
@@ -50,7 +50,7 @@ export function IssuesPage({ owner, repo }: { owner: string; repo: string }) {
             <div className="flex items-start gap-3">
               <StateBadge state={it.state} />
               <div className="min-w-0 flex-1">
-                <a href={`#/${owner}/${repo}/issues/${it.number}`} className="text-sm font-semibold">{it.title}</a>
+                <a href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${it.number}`} className="text-sm font-semibold">{it.title}</a>
                 <p className="mt-0.5 text-xs text-[#7d8590]">
                   #{it.number} opened {timeAgo(it.created_at)} by {it.author ?? it.user ?? ''} · {it.comments_count ?? it.comments ?? 0} comments
                 </p>
@@ -77,7 +77,7 @@ export function NewIssuePage({ owner, repo }: { owner: string; repo: string }) {
     setError('');
     try {
       const r = await api<Issue>(`/api/v1/repos/${owner}/${repo}/issues`, { body: { title, body } });
-      navigate(`#/${owner}/${repo}/issues/${r.number}`);
+      navigate(`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${r.number}`);
     } catch (err) { setError(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); }
   }
   return (

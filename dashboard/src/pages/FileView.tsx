@@ -48,7 +48,7 @@ export default function FileView({ owner, repo, ref, path, mode }: { owner: stri
         },
       });
       setNotice('Committed.');
-      navigate(`#/${owner}/${repo}`);
+      navigate(`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {

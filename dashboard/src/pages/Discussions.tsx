@@ -41,7 +41,7 @@ export function DiscussionsPage({ owner, repo }: { owner: string; repo: string }
       <ul className="space-y-2">
         {list.map((d) => (
           <Card key={String(d.id)} className="px-4 py-3">
-            <a href={`#/${owner}/${repo}/discussions/${d.id}`} className="text-sm font-semibold">{d.title}</a>
+            <a href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/discussions/${d.id}`} className="text-sm font-semibold">{d.title}</a>
             <p className="mt-0.5 text-xs text-[#7d8590]">
               {d.category ?? ''} · {d.author ?? ''} · {timeAgo(d.created_at)} · {d.upvotes ?? 0} upvotes · {d.comments_count ?? 0} comments
               {d.answer_id ? ' · Answered' : ''}

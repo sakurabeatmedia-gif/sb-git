@@ -377,7 +377,7 @@ export async function languagesForRef(
 /* Plumbing commits (initial commit, web file edits)                   */
 /* ------------------------------------------------------------------ */
 
-export type FileOp = { path: string; content: string | null; mode: "create" | "update" | "delete" };
+export type FileOp = { path: string; content: string | Buffer | null; mode: "create" | "update" | "delete" };
 
 /**
  * Apply file operations as one commit on top of `baseSha` (or an empty

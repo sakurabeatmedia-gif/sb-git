@@ -12,6 +12,7 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
   const [watching, setWatching] = useState(false);
   const [pinned, setPinned] = useState(false);
   const [forkMsg, setForkMsg] = useState('');
+  const [addOpen, setAddOpen] = useState(false);
 
   const detail = useApi(() => api<Repo>(`/api/v1/repos/${owner}/${repo}`));
   const branches = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/git/branches`));
@@ -41,7 +42,7 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
   const entries = listOf<TreeEntry>(tree.data);
   const latest = listOf<Commit>(commits.data)[0];
   const base = window.location.origin;
-  const httpsUrl = `${base}/${owner}/${repo}.git`;
+  const httpsUrl = `${base}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git`;
   const sshUrl = `git@sb-git:${owner}/${repo}.git`;
 
   const copy = async (label: string, text: string) => {
@@ -97,9 +98,9 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
             {branchList.map((b) => <option key={b} value={b}>{b}</option>)}
           </Select>
           <span className="text-sm text-[#7d8590]">
-            <a href={`#/${owner}/${repo}/branches`}>{branchList.length || ''} branches</a>
+            <a href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches`}>{branchList.length || ''} branches</a>
             {' · '}
-            <a href={`#/${owner}/${repo}/tags`}>tags</a>
+            <a href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/tags`}>tags</a>
           </span>
           <div className="ml-auto flex gap-2">
             <Button onClick={toggleStar}>{starred ? 'Unstar' : 'Star'} ({starCount(r)})</Button>
@@ -117,7 +118,7 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
             <span className="min-w-0 truncate">
               {latest ? <>{latest.author_name ?? latest.author ?? ''} — {latest.message}</> : 'No commits yet'}
             </span>
-            {latest && <a href={`#/${owner}/${repo}/commits`} className="ml-2 shrink-0 text-xs">{listOf(commits.data).length} commits</a>}
+            {latest && <a href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits`} className="ml-2 shrink-0 text-xs">{listOf(commits.data).length} commits</a>}
           </div>
           <div className="px-4 py-2 text-sm">
             {path && (
@@ -137,7 +138,7 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
                   {e.type === 'tree' ? (
                     <button type="button" className="text-[#58a6ff]" onClick={() => setPath(e.path)}>{e.name}/</button>
                   ) : (
-                    <a href={`#/${owner}/${repo}/blob/${encodeURIComponent(currentRef)}/${e.path.split('/').map(encodeURIComponent).join('/')}`}>{e.name}</a>
+                    <a href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/blob/${encodeURIComponent(currentRef)}/${e.path.split('/').map(encodeURIComponent).join('/')}`}>{e.name}</a>
                   )}
                   {e.size !== undefined && e.type !== 'tree' && <span className="ml-auto text-xs text-[#7d8590]">{e.size} bytes</span>}
                 </li>
@@ -147,7 +148,23 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
         </Card>
 
         <div className="mt-4 flex gap-2">
-          <Button onClick={() => { window.location.hash = `#/${owner}/${repo}/file/new?path=${encodeURIComponent(path)}&ref=${encodeURIComponent(currentRef)}`; }}>Add file</Button>
+          <div className="relative">
+            <Button onClick={() => setAddOpen((v) => !v)}>Add file ▾</Button>
+            {addOpen && (
+              <div className="absolute left-0 z-10 mt-1 w-48 overflow-hidden rounded-md border border-[#30363d] bg-[#161b22] shadow-lg">
+                <a
+                  href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/file/new?path=${encodeURIComponent(path)}&ref=${encodeURIComponent(currentRef)}`}
+                  onClick={() => setAddOpen(false)}
+                  className="block px-3 py-2 text-sm text-[#e6edf3] hover:bg-[#21262d]"
+                >Create new file</a>
+                <a
+                  href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/upload?path=${encodeURIComponent(path)}&ref=${encodeURIComponent(currentRef)}`}
+                  onClick={() => setAddOpen(false)}
+                  className="block px-3 py-2 text-sm text-[#e6edf3] hover:bg-[#21262d]"
+                >Upload files</a>
+              </div>
+            )}
+          </div>
           <a className="inline-flex items-center rounded-md border border-[#30363d] bg-[#21262d] px-3 py-1.5 text-sm text-[#e6edf3]" href={`#/search?q=${encodeURIComponent(`repo:${owner}/${repo}`)}&type=code`}>Search code in this repo</a>
         </div>
 
@@ -171,7 +188,7 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
             {starCount(r)} stars · {forkCount(r)} forks · {r.open_issues ?? r.open_issues_count ?? 0} open issues
           </p>
           <p className="mt-1 text-sm text-[#7d8590]">Default branch: {r.default_branch ?? 'main'}</p>
-          <a href={`#/${owner}/${repo}/settings`} className="mt-2 inline-block text-sm">Edit About (description, website, topics)</a>
+          <a href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/settings`} className="mt-2 inline-block text-sm">Edit About (description, website, topics)</a>
         </Card>
 
         <Card className="mt-4 p-4">
@@ -196,11 +213,11 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
 
         <Card className="mt-4 p-4">
           <h2 className="text-sm font-semibold">Releases</h2>
-          <a href={`#/${owner}/${repo}/releases`} className="text-sm">View releases</a>
+          <a href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases`} className="text-sm">View releases</a>
           <h2 className="mt-4 text-sm font-semibold">Latest commit</h2>
           {latest ? (
             <p className="mt-1 text-xs text-[#7d8590]">
-              <a href={`#/${owner}/${repo}/commits/${latest.sha}`}>{latest.sha.slice(0, 7)}</a> — {latest.message}
+              <a href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${latest.sha}`}>{latest.sha.slice(0, 7)}</a> — {latest.message}
               <br />{latest.author_name ?? latest.author ?? ''} · {timeAgo(latest.date ?? latest.committed_at)}
             </p>
           ) : <p className="mt-1 text-xs text-[#7d8590]">No commits yet.</p>}

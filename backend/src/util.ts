@@ -45,7 +45,7 @@ export function sha256(s: string): string {
 export function run(
   cmd: string,
   args: string[],
-  opts: { cwd?: string; env?: NodeJS.ProcessEnv; input?: string; maxBuffer?: number } = {},
+  opts: { cwd?: string; env?: NodeJS.ProcessEnv; input?: string | Buffer; maxBuffer?: number } = {},
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = execFile(cmd, args, {
@@ -88,8 +88,21 @@ export function isValidUsername(name: string): boolean {
   return /^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?$/.test(name) && name.length <= 39;
 }
 
+/**
+ * Repository names are free-form: uppercase, digits-only, spaces,
+ * unicode letters and ordinary punctuation are all fine (GitHub-style).
+ * Still rejected: empty/whitespace-only, leading/trailing whitespace,
+ * "/" or "\" (path separators), ".." anywhere, "." or ".." alone,
+ * control characters, and "? # %" (they break URLs).
+ */
 export function isValidRepoName(name: string): boolean {
-  return /^[a-z0-9._-]+$/.test(name) && name.length >= 1 && name.length <= 100 && !name.includes("..");
+  if (name.length < 1 || name.length > 100) return false;
+  if (name !== name.trim()) return false;
+  if (name === "." || name === ".." || name.includes("..")) return false;
+  if (/[/\\?#%]/.test(name)) return false;
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001F\u007F]/.test(name)) return false;
+  return true;
 }
 
 export function isValidEmail(email: string): boolean {

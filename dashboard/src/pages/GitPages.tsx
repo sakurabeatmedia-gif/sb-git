@@ -56,7 +56,7 @@ export function CommitsPage({ owner, repo, sha }: { owner: string; repo: string;
       <ul className="space-y-2">
         {commits.map((c) => (
           <Card key={c.sha} className="px-4 py-3">
-            <a href={`#/${owner}/${repo}/commits/${c.sha}`} className="text-sm font-semibold">{c.message}</a>
+            <a href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${c.sha}`} className="text-sm font-semibold">{c.message}</a>
             <p className="mt-0.5 text-xs text-[#7d8590]">
               {c.author_name ?? c.author ?? ''} committed {timeAgo(c.date ?? c.committed_at)} · <code>{c.sha.slice(0, 7)}</code>
             </p>
@@ -161,7 +161,7 @@ export function ComparePage({ owner, repo, range }: { owner: string; repo: strin
         <Select value="" onChange={() => {}} aria-label="Create pull request">
           <option value="">Compare</option>
         </Select>
-        <Button onClick={() => { window.location.hash = `#/${owner}/${repo}/pulls/new?base=${encodeURIComponent(base)}&head=${encodeURIComponent(head)}`; }} disabled={!head}>Create pull request</Button>
+        <Button onClick={() => { window.location.hash = `#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/new?base=${encodeURIComponent(base)}&head=${encodeURIComponent(head)}`; }} disabled={!head}>Create pull request</Button>
       </form>
       {res.loading && <Loading />}
       {res.error && <ErrorBox err={res.error} onRetry={res.reload} />}
