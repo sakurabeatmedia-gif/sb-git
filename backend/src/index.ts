@@ -29,6 +29,7 @@ import { registerDiscussionRoutes } from "./routes/discussions";
 import { registerReactionRoutes } from "./routes/reactions";
 import { registerGistRoutes } from "./routes/gists";
 import { registerSecurityRoutes } from "./routes/security";
+import { registerGraphqlRoutes } from "./routes/graphql";
 import { registerSshInfoRoute, startSshServer } from "./ssh";
 import { contentTypeFor } from "./util";
 
@@ -88,6 +89,7 @@ export function buildApp(): FastifyInstance {
   registerReactionRoutes(app);
   registerGistRoutes(app);
   registerSecurityRoutes(app);
+  registerGraphqlRoutes(app);
 
   // Dashboard: serve dashboard/dist when it has been built. Until the
   // dashboard agent builds it, / answers with a short JSON note.
@@ -309,6 +311,7 @@ function registerHttpsRoutes(app: FastifyInstance): void {
   registerDiscussionRoutes(app);
   registerGistRoutes(app);
   registerSecurityRoutes(app);
+  registerGraphqlRoutes(app);
 
   // Pages by hostname di HTTPS lokal. Instance ini tidak punya dashboard,
   // jadi hostname aplikasi dijawab 404 biasa (callNotFound aman di sini).

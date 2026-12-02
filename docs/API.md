@@ -450,3 +450,14 @@ catalogue); no code scanner is wired in — the overview says so.
 | `PATCH /api/v1/repos/:owner/:repo/security/vulnerabilities/:n` | `{state?: open\|fixed\|dismissed, severity?}` | Bearer (Write+) |
 | `GET /api/v1/repos/:owner/:repo/security/dependencies?ref=&refresh=true` | Dependency graph from manifests (`package.json`, `requirements.txt`, `go.mod`, `Cargo.toml`); `refresh=true` re-parses and stores | read |
 | `GET /api/v1/repos/:owner/:repo/security/sbom?ref=` | SPDX 2.3 JSON export | read |
+
+## GraphQL — `src/routes/graphql.ts` + `src/graphql/`
+
+Lihat **`docs/GraphQL.md`** (skema lengkap + contoh). Ringkas:
+
+| Method & path | Body / notes | Auth |
+|---|---|---|
+| `POST /graphql` | `{query, variables?, operationName?}` → `{data, errors?}` (selalu HTTP 200 bila query bisa dieksekusi). Introspeksi (`__schema`/`__type`) aktif. | Bearer (JWT/PAT), opsional — repo privat tidak terlihat tanpa hak baca |
+| `GET /graphql` | Tanpa `?query=` → explorer HTML; dengan `?query=...` → menjalankan query | sama |
+| Query | `viewer`, `user(login:)`, `repository(owner:, name:)`, `search(type:, query:, first:, after:)` | — |
+| Mutation | `createIssue`, `addIssueComment`, `closeIssue`, `addStar`, `removeStar` | Bearer |
