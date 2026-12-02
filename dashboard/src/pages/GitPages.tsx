@@ -101,6 +101,14 @@ export function BranchesTagsPage({ owner, repo }: { owner: string; repo: string 
       tags.reload();
     } catch (e) { setMsg(e instanceof Error ? e.message : String(e)); }
   }
+  async function deleteTag(name: string) {
+    if (!window.confirm(`Delete tag ${name}? This cannot be undone.`)) return;
+    try {
+      await api(`/api/v1/repos/${owner}/${repo}/git/tags/${encodeURIComponent(name)}`, { method: 'DELETE' });
+      setMsg(`Tag ${name} deleted.`);
+      tags.reload();
+    } catch (e) { setMsg(e instanceof Error ? e.message : String(e)); }
+  }
 
   return (
     <div>
@@ -131,7 +139,10 @@ export function BranchesTagsPage({ owner, repo }: { owner: string; repo: string 
           {tags.error && <ErrorBox err={tags.error} onRetry={tags.reload} />}
           <ul className="space-y-1">
             {tlist.map((t) => (
-              <li key={t.name} className="text-sm">{t.name} <span className="text-xs text-[#7d8590]">{t.sha?.slice(0, 7) ?? ''} {t.date ? timeAgo(t.date) : ''}</span></li>
+              <li key={t.name} className="flex items-center justify-between text-sm">
+                <span>{t.name} <span className="text-xs text-[#7d8590]">{t.sha?.slice(0, 7) ?? ''} {t.date ? timeAgo(t.date) : ''}</span></span>
+                <Button variant="ghost" onClick={() => deleteTag(t.name)}>Delete</Button>
+              </li>
             ))}
             {tlist.length === 0 && !tags.loading && !tags.error && <li className="text-sm text-[#7d8590]">No tags yet.</li>}
           </ul>

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { api, getStoredUser, goLogin, labelColor, labelName, listOf, unwrap, type Issue, type IssueComment, type Label, type Milestone } from '../lib/api';
 import { useApi } from '../lib/hooks';
 import { Badge, Button, Card, Empty, ErrorBox, Input, Loading, Markdown, PageTitle, Select, SignInPrompt, StateBadge, Textarea, timeAgo } from '../components/ui';
+import { Reactions } from '../components/Reactions';
 import { navigate } from '../lib/router';
 
 export function IssuesPage({ owner, repo }: { owner: string; repo: string }) {
@@ -144,6 +145,7 @@ export function IssueDetailPage({ owner, repo, number }: { owner: string; repo: 
         <PageTitle title={it.title} subtitle={`#${it.number} · ${it.state} · opened ${timeAgo(it.created_at)} by ${it.author ?? it.user ?? ''}`} />
         <Card className="p-4">
           {it.body ? <Markdown source={it.body} /> : <p className="text-sm text-[#7d8590]">No description provided.</p>}
+          <Reactions owner={owner} repo={repo} subjectType="issue" subjectId={it.id ? String(it.id) : null} />
         </Card>
         <h2 className="mb-2 mt-6 text-base font-semibold">Comments ({commentList.length})</h2>
         {comments.error && <ErrorBox err={comments.error} onRetry={comments.reload} />}
@@ -152,6 +154,7 @@ export function IssueDetailPage({ owner, repo, number }: { owner: string; repo: 
             <Card key={String(c.id ?? i)} className="p-4">
               <p className="text-xs text-[#7d8590]">{c.author ?? c.user ?? ''} · {timeAgo(c.created_at)}</p>
               <div className="mt-1"><Markdown source={c.body} /></div>
+              <Reactions owner={owner} repo={repo} subjectType="issue_comment" subjectId={c.id ? String(c.id) : null} />
             </Card>
           ))}
           {commentList.length === 0 && !comments.loading && !comments.error && <p className="text-sm text-[#7d8590]">No comments yet.</p>}

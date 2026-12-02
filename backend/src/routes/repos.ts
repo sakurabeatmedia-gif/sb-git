@@ -982,6 +982,28 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     }
   });
 
+  app.delete("/api/v1/repos/:owner/:repo/git/tags/:name", async (req, reply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    if (!(await canWriteRepo(user, loaded.repo))) return reply.code(403).send({ error: "Write access required" });
+    const { name } = req.params as { name: string };
+    // Nama tag yang sama persis dengan aturan pembuatan (POST /git/tags):
+    // karakter aneh / traversal ditolak 400, bukan diteruskan ke git.
+    if (!/^[A-Za-z0-9._\-]+$/.test(name)) return reply.code(400).send({ error: "Invalid tag name" });
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name, !!loaded.repo.org_id);
+    // CATATAN: `git update-ref -d` mengembalikan 0 WALAU ref tidak ada
+    // (hapus ref yang tak ada = no-op sukses) — jadi keberadaan tag
+    // harus dicek dulu, kalau tidak DELETE tag yang sudah hilang akan
+    // salah menjawab 200.
+    const exists = await runOk("git", ["--git-dir", barePath, "show-ref", "--verify", `refs/tags/${name}`]);
+    if (exists.code !== 0) return reply.code(404).send({ error: "Tag not found" });
+    const r = await runOk("git", ["--git-dir", barePath, "update-ref", "-d", `refs/tags/${name}`]);
+    if (r.code !== 0) return reply.code(404).send({ error: "Tag not found" });
+    return reply.send({ ok: true });
+  });
+
   /* ---------------- web file edit ---------------- */
 
   app.post("/api/v1/repos/:owner/:repo/git/files", async (req, reply) => {

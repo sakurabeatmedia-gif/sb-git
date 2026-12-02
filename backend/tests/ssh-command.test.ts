@@ -8,8 +8,15 @@
  * nama owner/repo yang tidak valid — supaya tidak ada perintah apa pun
  * selain git pack yang bisa dieksekusi lewat SSH.
  *
- * Dijalankan:  cd backend && npx tsx tests/ssh-command.test.ts
+ * Dijalankan:  cd backend && ALLOW_INSECURE_DEFAULTS=true npx tsx tests/ssh-command.test.ts
  * (keluar 0 bila semua PASS, 1 bila ada yang gagal). TANPA Postgres.
+ *
+ * CATATAN ENV (ronde 6, P1-A): tes ini mengimpor backend/src/ssh, yang
+ * menarik backend/src/env — dan env MENOLAK start tanpa ADMIN_JWT_SECRET
+ * kecuali ALLOW_INSECURE_DEFAULTS=true (lihat backend/src/env.ts,
+ * requireAdminJwtSecret). Jadi JANGAN jalankan polos `npx tsx ...` tanpa
+ * env itu (akan gagal sebelum satu pun PASS tercetak); pakai perintah
+ * di atas, atau set ADMIN_JWT_SECRET sendiri.
  */
 import { fingerprintOfBlob, parseGitSshCommand } from "../src/ssh";
 

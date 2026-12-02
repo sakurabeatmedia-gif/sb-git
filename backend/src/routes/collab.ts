@@ -1,9 +1,12 @@
 /**
- * SB Git — Notifications + scoped Search (collab agent).
+ * SB Git — Notifications + Search (collab agent).
  * Search qualifiers: repo:, org:, user:, language:, label:, author:,
- * is:open|closed|merged, stars:>n. Code search = ripgrep over a
- * checkout of the named repo(s) only — never claimed global.
+ * is:open|closed|merged, stars:>n. Code search = ripgrep over a shallow
+ * checkout. Dengan repo:owner/name hasilnya scoped ke repo itu (seperti
+ * dulu); TANPA repo: hasilnya global — semua repo yang bisa dilihat
+ * pemanggil (publik + repo sendiri/org yang berhak), ala github.com.
  */
+
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -52,6 +55,51 @@ const LANG_EXT: Record<string, string[]> = {
   ruby: ["rb"], php: ["php"], shell: ["sh", "bash"], html: ["html"], css: ["css"],
   markdown: ["md"], json: ["json"], sql: ["sql"],
 };
+
+export interface CodeSearchHit { repo: string; path: string; line: number; text: string; }
+
+/** Jumlah repo maks yang dipindai satu kueri code search global. */
+export const MAX_GLOBAL_CODE_REPOS = 50;
+/** Hitungan maks per repo pada code search global (total tetap dibatasi `limit`). */
+export const MAX_CODE_HITS_PER_REPO = 10;
+
+/**
+ * Cari `term` di satu repo dengan ripgrep di atas clone dangkal
+ * (depth 1, default branch) ke direktori temporer — pola yang sama
+ * seperti code search scoped sebelumnya. Repo kosong / clone gagal
+ * mengembalikan [] (bukan error) supaya satu repo rusak tidak
+ * menggagalkan pencarian global.
+ */
+export async function searchCodeInRepo(
+  repo: { owner_name: string; name: string; org_id?: string | null; default_branch: string },
+  term: string,
+  exts: string[] | undefined,
+  maxHits: number,
+): Promise<CodeSearchHit[]> {
+  const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
+  const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), "sbgit-code-"));
+  try {
+    await git(["clone", "--quiet", "--depth", "1", "--branch", repo.default_branch, bare, tmp], undefined).catch(async () => {
+      await git(["clone", "--quiet", bare, tmp]);
+    });
+    const { execFile: ef } = await import("child_process");
+    const rg = await new Promise<{ out: string }>((resolve) => {
+      ef("rg", ["--line-number", "--no-heading", "--max-count", String(maxHits), ...(exts ? exts.flatMap((e) => ["-g", `*.${e}`]) : []), "--", term, tmp], { maxBuffer: 8 * 1024 * 1024 }, (err, stdout2) => {
+        resolve({ out: (stdout2 as unknown as string) || "" });
+        void err;
+      });
+    });
+    return rg.out.split("\n").filter(Boolean).slice(0, maxHits).map((line) => {
+      const m = line.match(/^(.*?):(\d+):(.*)$/);
+      if (!m) return null;
+      return { repo: `${repo.owner_name}/${repo.name}`, path: path.relative(tmp, m[1]), line: Number(m[2]), text: m[3].trim().slice(0, 300) };
+    }).filter((h): h is CodeSearchHit => h !== null);
+  } catch {
+    return [];
+  } finally {
+    await fs.promises.rm(tmp, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
 
 export function registerCollabRoutes(app: FastifyInstance): void {
   // ---------------- notifications ----------------
@@ -264,44 +312,41 @@ export function registerCollabRoutes(app: FastifyInstance): void {
     }
 
     if (type === "code") {
-      if (!qual.repo) throw badRequest("code search requires repo:owner/name (scoped search only)");
-      const [o, r] = qual.repo.split("/");
-      if (!o || !r) throw badRequest("repo qualifier must be owner/name");
-      const repo = await resolveRepo(o, r);
-      const role = await roleFor(user ? user.id : null, repo);
-      if (repo.visibility !== "public" && !role) throw notFound("repository not found");
       const term = qual.text;
       if (!term) throw badRequest("code search requires a search term");
-      const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
-      const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), "sbgit-code-"));
-      try {
-        const ref = `refs/heads/${repo.default_branch}`;
-        await git(["clone", "--quiet", "--depth", "1", "--branch", repo.default_branch, bare, tmp], undefined).catch(async () => {
-          await git(["clone", "--quiet", bare, tmp]);
-        });
-        void ref;
-        const exts = qual.language ? LANG_EXT[qual.language.toLowerCase()] : undefined;
-        const args = ["--line-number", "--no-heading", "--max-count", String(limit), "--", term, tmp];
-        if (exts) args.splice(1, 0, ...exts.flatMap((e) => ["-g", `*.${e}`]));
-        const { stdout } = await git(["--version"], undefined).catch(() => ({ stdout: "" }));
-        void stdout;
-        // Use rg directly (ripgrep) for code search.
-        const { execFile: ef } = await import("child_process");
-        const rg = await new Promise<{ out: string }>((resolve) => {
-          ef("rg", ["--line-number", "--no-heading", "--max-count", String(limit), ...(exts ? exts.flatMap((e) => ["-g", `*.${e}`]) : []), "--", term, tmp], { maxBuffer: 8 * 1024 * 1024 }, (err, stdout2) => {
-            resolve({ out: (stdout2 as unknown as string) || "" });
-            void err;
-          });
-        });
-        const results = rg.out.split("\n").filter(Boolean).slice(0, limit).map((line) => {
-          const m = line.match(/^(.*?):(\d+):(.*)$/);
-          if (!m) return null;
-          return { path: path.relative(tmp, m[1]), line: Number(m[2]), text: m[3].trim().slice(0, 300) };
-        }).filter(Boolean);
+      const exts = qual.language ? LANG_EXT[qual.language.toLowerCase()] : undefined;
+      // Scoped (repo:owner/name) — perilaku lama, dipertahankan.
+      if (qual.repo) {
+        const [o, r] = qual.repo.split("/");
+        if (!o || !r) throw badRequest("repo qualifier must be owner/name");
+        const repo = await resolveRepo(o, r);
+        const role = await roleFor(user ? user.id : null, repo);
+        if (repo.visibility !== "public" && !role) throw notFound("repository not found");
+        const results = await searchCodeInRepo(repo, term, exts, limit);
         return { type: "code", repo: `${repo.owner_name}/${repo.name}`, scoped: true, results };
-      } finally {
-        await fs.promises.rm(tmp, { recursive: true, force: true }).catch(() => undefined);
       }
+      // Global — ala github.com: pindai semua repo yang bisa dilihat
+      // pemanggil (publik + milik sendiri + org/team), terbaru dulu,
+      // maks MAX_GLOBAL_CODE_REPOS repo per kueri. Repo privat yang
+      // tidak berhak tidak pernah masuk daftar (klausa visibilitas
+      // yang sama dengan pencarian repo di atas).
+      const where = ["(r.visibility='public' OR r.owner_id = $1 OR EXISTS (SELECT 1 FROM org_members om WHERE om.org_id=r.org_id AND om.user_id=$1) OR EXISTS (SELECT 1 FROM team_repos tr JOIN team_members tm ON tm.team_id=tr.team_id WHERE tr.repo_id=r.id AND tm.user_id=$1 AND EXISTS (SELECT 1 FROM org_members om2 WHERE om2.org_id=r.org_id AND om2.user_id=$1)))"];
+      const args: unknown[] = [user ? user.id : null];
+      if (qual.org) { where.push(`r.org_id = (SELECT id FROM orgs WHERE lower(slug)=lower($${args.length + 1}))`); args.push(qual.org); }
+      if (qual.user) { where.push(`r.owner_id = (SELECT id FROM users WHERE lower(username)=lower($${args.length + 1}))`); args.push(qual.user); }
+      const { rows } = await pool.query(
+        `SELECT r.id, r.name, r.default_branch, r.org_id, COALESCE(u.username, o.slug) AS owner_name
+           FROM repos r LEFT JOIN users u ON u.id=r.owner_id LEFT JOIN orgs o ON o.id=r.org_id
+          WHERE ${where.join(" AND ")} ORDER BY r.updated_at DESC LIMIT $${args.length + 1}`,
+        [...args, MAX_GLOBAL_CODE_REPOS],
+      );
+      const results: CodeSearchHit[] = [];
+      for (const repo of rows) {
+        if (results.length >= limit) break;
+        const hits = await searchCodeInRepo(repo, term, exts, Math.min(MAX_CODE_HITS_PER_REPO, limit - results.length));
+        results.push(...hits);
+      }
+      return { type: "code", scoped: false, repos_searched: rows.length, results };
     }
 
     throw badRequest("type must be repos, issues, prs, code or users");

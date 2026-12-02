@@ -16,7 +16,9 @@ export default function SearchPage({ q }: { q: string }) {
   const issues = (type === 'issues' ? results : []) as unknown as Issue[];
   const pulls = (type === 'prs' ? results : []) as unknown as PullRequest[];
   const users = (type === 'users' ? results : []) as unknown as User[];
-  const code = (type === 'code' ? results : []) as unknown as { path: string; repo?: string; matches?: string[] }[];
+  const code = (type === 'code' ? results : []) as unknown as { path: string; repo?: string; line?: number; text?: string; matches?: string[] }[];
+  const codeScoped = (data as { scoped?: boolean } | null)?.scoped;
+  const codeReposSearched = (data as { repos_searched?: number } | null)?.repos_searched;
 
   return (
     <div>
@@ -60,17 +62,21 @@ export default function SearchPage({ q }: { q: string }) {
               <Card key={u.username} className="px-4 py-3"><a href={`#/${u.username}`} className="text-sm font-semibold">{u.username}</a>{u.bio && <p className="text-sm text-[#7d8590]">{u.bio}</p>}</Card>
             ))}</ul>
           ))}
-          {type === 'code' && (code.length === 0 ? <Empty title="No code matches" hint="Code search runs ripgrep over a checkout of the named repo(s) only — it is not a global index." /> : (
-            <ul className="space-y-2">{code.map((c, i) => (
-              <Card key={i} className="px-4 py-3">
-                <p className="text-sm font-semibold">{c.path} <span className="text-xs text-[#7d8590]">{c.repo ?? ''}</span></p>
-                {(c.matches ?? []).map((m, j) => <pre key={j} className="mt-1 whitespace-pre-wrap text-xs">{m}</pre>)}
-              </Card>
-            ))}</ul>
+          {type === 'code' && (code.length === 0 ? <Empty title="No code matches" hint={codeScoped ? 'No matches in this repository.' : 'No matches in any repository you can see. Narrow with repo:owner/name or language:.'} /> : (
+            <>
+              <p className="mb-2 text-xs text-[#7d8590]">{codeScoped ? 'Scoped to one repository (repo:) — remove repo: to search globally.' : `Searched ${codeReposSearched ?? 'all'} ${codeReposSearched === 1 ? 'repository' : 'repositories'} you can see.`}</p>
+              <ul className="space-y-2">{code.map((c, i) => (
+                <Card key={i} className="px-4 py-3">
+                  <p className="text-sm font-semibold">{c.repo ? `${c.repo} · ` : ''}{c.path}{c.line !== undefined && <span className="font-normal text-[#7d8590]">:{c.line}</span>}</p>
+                  {c.text !== undefined && <pre className="mt-1 whitespace-pre-wrap text-xs">{c.text}</pre>}
+                  {(c.matches ?? []).map((m, j) => <pre key={j} className="mt-1 whitespace-pre-wrap text-xs">{m}</pre>)}
+                </Card>
+              ))}</ul>
+            </>
           ))}
         </>
       )}
-      <p className="mt-4 text-xs text-[#7d8590]">Code search is scoped to the repo(s) named with repo: — it never claims to search the whole instance.</p>
+      <p className="mt-4 text-xs text-[#7d8590]">Code search is global across repositories you can see; add repo:owner/name to scope it to one repository.</p>
     </div>
   );
 }

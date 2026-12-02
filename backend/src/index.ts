@@ -26,6 +26,7 @@ import { startDomainSync } from "./domains/domain-sync";
 import { handlePagesByHostname, rawHost, siteNotFoundHtml } from "./domains/host";
 import { registerOrgRoutes } from "./routes/orgs";
 import { registerDiscussionRoutes } from "./routes/discussions";
+import { registerReactionRoutes } from "./routes/reactions";
 import { registerGistRoutes } from "./routes/gists";
 import { registerSecurityRoutes } from "./routes/security";
 import { registerSshInfoRoute, startSshServer } from "./ssh";
@@ -84,6 +85,7 @@ export function buildApp(): FastifyInstance {
   registerDomainRoutes(app);
   registerOrgRoutes(app);
   registerDiscussionRoutes(app);
+  registerReactionRoutes(app);
   registerGistRoutes(app);
   registerSecurityRoutes(app);
 

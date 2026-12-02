@@ -93,7 +93,7 @@ Password: <token PAT kamu>`}</Code>
           <H id="ssh-gpg">3. Kunci SSH &amp; GPG</H>
           <Steps>
             <li>Kunci SSH diisi di <a href="#/settings/ssh">Settings → SSH keys</a>: beri judul, tempel isi kunci publikmu (baris <code>ssh-ed25519 ...</code> atau <code>ssh-rsa ...</code>). SB Git menampilkan sidik jari (fingerprint) SHA256 tiap kunci, dan kunci bisa dihapus dari daftar yang sama.</li>
-            <li><strong>Batasan jujur:</strong> transport git lewat SSH (<code>git@...</code>) belum aktif di SB Git. Kunci SSH yang kamu simpan akan dipakai di rilis mendatang; untuk saat ini clone &amp; push memakai HTTPS + PAT.</li>
+            <li><strong>Transport git lewat SSH sudah aktif:</strong> clone &amp; push lewat <code>ssh://git@&lt;host&gt;:2222/owner/repo.git</code> memakai kunci SSH yang kamu simpan di atas (atau deploy key repo). Port default 2222 — bila deployment mendengarkan di 22, pakai port itu. HTTPS + PAT tetap bisa dipakai sebagai alternatif.</li>
             <li>Kunci GPG diisi di <a href="#/settings/gpg">Settings → GPG keys</a>: tempel kunci publik PGP (format ASCII-armored). SB Git menampilkan sidik jarinya. Kunci ini dipakai untuk tanda tangan commit.</li>
           </Steps>
         </Card>

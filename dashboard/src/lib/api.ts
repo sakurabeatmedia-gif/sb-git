@@ -248,6 +248,7 @@ export interface IssueComment {
 }
 
 export interface PullRequest {
+  id?: string;
   number: number;
   title: string;
   body?: string;

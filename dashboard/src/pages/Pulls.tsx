@@ -1,7 +1,8 @@
 import { useState } from 'react';
-import { api, getStoredUser, goLogin, listOf, unwrap, type PullRequest } from '../lib/api';
+import { api, getStoredUser, goLogin, listOf, unwrap, type IssueComment, type PullRequest } from '../lib/api';
 import { useApi } from '../lib/hooks';
 import { Button, Card, Empty, ErrorBox, Input, Loading, Markdown, PageTitle, Select, SignInPrompt, StateBadge, Textarea, timeAgo } from '../components/ui';
+import { Reactions } from '../components/Reactions';
 import { navigate } from '../lib/router';
 
 export function PullsPage({ owner, repo }: { owner: string; repo: string }) {
@@ -109,6 +110,11 @@ export function PullDetailPage({ owner, repo, number }: { owner: string; repo: s
   const pr = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/pulls/${number}`));
   // GET /pulls/:number mengembalikan {pull, diff, merge_blockers, comments} — unwrap.
   const p = unwrap<PullRequest>(pr.data, 'pull');
+  // Komentar PR (line comments) sebelumnya tidak ditampilkan di halaman
+  // ini — tampilkan supaya bisa diberi reaksi seperti di GitHub.
+  const prComments: IssueComment[] = Array.isArray((pr.data as { comments?: unknown } | null)?.comments)
+    ? (pr.data as { comments: IssueComment[] }).comments
+    : [];
 
   async function review(e: React.FormEvent) {
     e.preventDefault();
@@ -170,7 +176,23 @@ export function PullDetailPage({ owner, repo, number }: { owner: string; repo: s
       <div className="grid gap-6 lg:grid-cols-3">
         <div className="lg:col-span-2">
           {tab === 'conversation' && (
-            <Card className="p-4">{p.body ? <Markdown source={p.body} /> : <p className="text-sm text-[#7d8590]">No description provided.</p>}</Card>
+            <>
+              <Card className="p-4">
+                {p.body ? <Markdown source={p.body} /> : <p className="text-sm text-[#7d8590]">No description provided.</p>}
+                <Reactions owner={owner} repo={repo} subjectType="pr" subjectId={p.id ? String(p.id) : null} />
+              </Card>
+              <h3 className="mb-2 mt-6 text-base font-semibold">Comments ({prComments.length})</h3>
+              <ul className="space-y-3">
+                {prComments.map((c, i) => (
+                  <Card key={String(c.id ?? i)} className="p-4">
+                    <p className="text-xs text-[#7d8590]">{c.author ?? c.user ?? ''} · {timeAgo(c.created_at)}</p>
+                    <div className="mt-1"><Markdown source={c.body} /></div>
+                    <Reactions owner={owner} repo={repo} subjectType="pr_comment" subjectId={c.id ? String(c.id) : null} />
+                  </Card>
+                ))}
+                {prComments.length === 0 && <li className="text-sm text-[#7d8590]">No comments yet.</li>}
+              </ul>
+            </>
           )}
           {tab !== 'conversation' && (
             <Card className="p-4">
