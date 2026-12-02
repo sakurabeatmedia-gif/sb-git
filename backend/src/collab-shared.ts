@@ -228,6 +228,7 @@ export interface RepoRow {
   description: string | null;
   visibility: string;
   default_branch: string;
+  archived: boolean;
   forked_from: string | null;
   created_at: string;
   updated_at: string;

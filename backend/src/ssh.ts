@@ -482,6 +482,10 @@ function runGitPack(
       // the shared pre-receive hook (branch protection + secret
       // scanning) runs for SSH pushes too.
       GIT_CONFIG_PARAMETERS: gitServerConfigParams(),
+      // B-4 (integrasi): teruskan identitas aktor ke pre-receive hook,
+      // sama seperti transport HTTPS (REMOTE_USER) — supaya
+      // restrict_pushers berlaku untuk push SSH juga.
+      REMOTE_USER: actorLabel,
     },
     stdio: ["pipe", "pipe", "pipe"],
   });

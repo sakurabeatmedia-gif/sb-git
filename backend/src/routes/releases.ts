@@ -9,7 +9,7 @@ import type { FastifyInstance } from "fastify";
 import { pool } from "../collab-shared";
 import { config } from "../env";
 import {
-  badRequest, notFound, requireRepoRead, requireRepoRole, git, gitOk,
+  badRequest, forbidden, notFound, requireRepoRead, requireRepoRole, git, gitOk,
   refSha, repoBarePath, logActivity, dispatchWebhooks,
 } from "../collab-shared";
 import { triggerReleaseRuns, triggerCreateRuns, type TriggerRepo } from "../actions-trigger";
@@ -75,6 +75,8 @@ export function registerReleaseRoutes(app: FastifyInstance): void {
   app.post("/api/v1/repos/:owner/:repo/releases", async (req) => {
     const p = req.params as { owner: string; repo: string };
     const { repo, user } = await requireRepoRole(req, p.owner, p.repo, "Write");
+    // R-8 (integrasi): repo arsip read-only — release baru ditolak.
+    if (repo.archived) throw forbidden("This repository has been archived. You can still view it, but you cannot push or make changes. Unarchive it in Settings to resume work.");
     const b = (req.body || {}) as { tag_name?: string; name?: string; body?: string; draft?: boolean; prerelease?: boolean; target_commitish?: string };
     if (!b.tag_name) throw badRequest("tag_name is required");
     if (!/^[A-Za-z0-9._/-]+$/.test(b.tag_name)) throw badRequest("invalid tag_name");

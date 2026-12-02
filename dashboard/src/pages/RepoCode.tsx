@@ -3,6 +3,7 @@ import { api, apiText, canAdminRole, canWriteRole, commitDate, getStoredUser, go
 import { useApi } from '../lib/hooks';
 import { Badge, Button, Card, Empty, ErrorBox, Loading, Markdown, Select, timeAgo } from '../components/ui';
 import { VerifiedBadge, type VerificationInfo } from '../components/VerifiedBadge';
+import ArchivedBanner from '../components/ArchivedBanner';
 
 /** Warna bar bahasa ala GitHub (yang umum saja; sisanya abu-abu). */
 const LANG_COLORS: Record<string, string> = {
@@ -226,6 +227,18 @@ export default function RepoCode({ owner, repo, canAdminProbe }: { owner: string
             <Button onClick={fork}>Fork ({forkCount(r)})</Button>
           </div>
         </div>
+        {/* R-8: banner arsip + tautan "Use this template" (R-7) */}
+        {r?.archived === true && (
+          <ArchivedBanner owner={owner} repo={repo} isAdmin={canAdmin} />
+        )}
+        {r?.is_template === true && (
+          <div className="mb-3">
+            <a
+              className="inline-block rounded-md border border-[#1f6feb] bg-[#1f6feb]/10 px-3 py-1.5 text-sm text-[#58a6ff]"
+              href={`#/new?template=${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`}
+            >Use this template</a>
+          </div>
+        )}
         <div className="mb-3 flex flex-wrap items-center gap-2">
           {/* Tombol Code ▾ hijau (ronde 5) */}
           <div className="relative">

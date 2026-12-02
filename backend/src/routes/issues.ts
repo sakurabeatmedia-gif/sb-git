@@ -219,6 +219,8 @@ export function registerIssueRoutes(app: FastifyInstance): void {
   app.post("/api/v1/repos/:owner/:repo/issues", async (req) => {
     const p = req.params as { owner: string; repo: string };
     const { repo, user } = await requireRepoInteract(req, p.owner, p.repo);
+    // R-8 (integrasi): repo arsip read-only — issue baru ditolak.
+    if (repo.archived) throw forbidden("This repository has been archived. You can still view it, but you cannot push or make changes. Unarchive it in Settings to resume work.");
     const b = (req.body || {}) as { title?: string; body?: string; assignee?: string; milestone_id?: string; labels?: string[] };
     if (!b.title || !b.title.trim()) throw badRequest("title is required");
     const n = await nextNumber("issues", repo.id);

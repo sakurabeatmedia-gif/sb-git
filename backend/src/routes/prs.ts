@@ -363,6 +363,9 @@ export function registerPrRoutes(app: FastifyInstance): void {
   app.post("/api/v1/repos/:owner/:repo/pulls", async (req) => {
     const p = req.params as { owner: string; repo: string };
     const { repo, user } = await requireRepoInteract(req, p.owner, p.repo);
+    // R-8 (integrasi): repo arsip read-only — PR baru ditolak seperti
+    // push (hook) dan commit web (repos.ts).
+    if (repo.archived) throw forbidden("This repository has been archived. You can still view it, but you cannot push or make changes. Unarchive it in Settings to resume work.");
     const b = (req.body || {}) as { base?: string; head?: string; head_repo?: string; title?: string; body?: string; draft?: boolean };
     if (!b.base || !b.head || !b.title) throw badRequest("base, head and title are required");
     // P-9: head boleh `branch` (se-repo), `user:branch`, atau

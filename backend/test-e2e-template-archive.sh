@@ -98,7 +98,8 @@ if ! psql "$E2E_MAINT_URL" -v ON_ERROR_STOP=1 -q \
 fi
 echo "== isolated test database: $E2E_DB (fresh) | REPOS_DIR: $E2E_REPOS_DIR =="
 
-# Migrasi (termasuk 011_repo_template_archive.sql) ke DB throwaway.
+# Migrasi (termasuk 013_repo_template_archive.sql — dinomori ulang saat
+# integrasi karena 011 sudah dipakai migrasi user-projects) ke DB throwaway.
 # Secret JWT dibuat di sini (bukan sesaat sebelum start backend) karena
 # env.ts menuntut ADMIN_JWT_SECRET >=32 karakter saat import — migrate
 # pun gagal tanpanya.
@@ -108,8 +109,8 @@ fi
 export ADMIN_JWT_SECRET
 DATABASE_URL="$E2E_DATABASE_URL" npx tsx src/migrate.ts >"$WORK/migrate.out" 2>&1 \
   || { echo "FAIL: migrasi gagal"; cat "$WORK/migrate.out"; exit 1; }
-grep -q "011_repo_template_archive.sql" "$WORK/migrate.out" && echo "PASS: migrasi 011 diterapkan" && PASS=$((PASS+1)) \
-  || { echo "FAIL: migrasi 011 tidak ada di log"; FAIL=$((FAIL+1)); }
+grep -q "013_repo_template_archive.sql" "$WORK/migrate.out" && echo "PASS: migrasi 013 diterapkan" && PASS=$((PASS+1)) \
+  || { echo "FAIL: migrasi 013 tidak ada di log"; FAIL=$((FAIL+1)); }
 
 echo "== starting backend (PORT $PORT) =="
 if ss -ltn 2>/dev/null | grep -q ":$PORT "; then

@@ -7,7 +7,8 @@
  *   go.mod, Cargo.toml, composer.json, Gemfile) + SBOM export (SPDX JSON).
  * - Secret scanning on push belongs to CORE; this module only exposes
  *   GET .../security/overview stating its status honestly.
- * - Code scanning: no scanner is wired in; the overview says so.
+ * - Code scanning: SAST-lite berbasis pola (bukan CodeQL) + Dependabot
+ *   DB bawaan; overview menyatakan cakupan itu dengan jujur.
  * - The overview's `open_vulnerability_reports` count is Write+-gated:
  *   it counts private reports, so anon / Read viewers do not get the field.
  */
