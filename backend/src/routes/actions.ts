@@ -8,7 +8,7 @@ import type { FastifyInstance, FastifyReply } from "fastify";
 import { pool, config } from "../collab-shared";
 import {
   badRequest, forbidden, notFound, requireAuth, requireRepoRead,
-  requireRepoRole, requireActionsEnabled, actionsPermissions, encryptSecret, maskSecrets, git, refSha,
+  requireRepoRole, requireRepoRoleOr404, requireActionsEnabled, actionsPermissions, encryptSecret, maskSecrets, git, refSha,
   repoBarePath, showFile, listTreeFiles, logActivity, dispatchWebhooks,
   ApiError,
 } from "../collab-shared";
@@ -302,9 +302,16 @@ export function registerActionRoutes(app: FastifyInstance): void {
   });
 
   // ---- environments ----
+  // Daftar environment (Maintain, bukan Admin: POST/DELETE environment
+  // sudah bergerbang Maintain, dan kolaborator Maintain yang bisa membuat
+  // environment harus bisa melihat daftarnya — kalau tidak, ia buta
+  // terhadap konfigurasi yang ia kelola sendiri. Anon di repo publik —
+  // dan kolaborator di bawah Maintain — tetap mendapat 404 gaya GitHub.
+  // required_reviewers + wait_timer_seconds memang data konfigurasi
+  // deployment, tapi level baca mengikuti gerbang mutasi, bukan Admin.)
   app.get("/api/v1/repos/:owner/:repo/actions/environments", async (req) => {
     const p = req.params as { owner: string; repo: string };
-    const { repo } = await requireRepoRead(req, p.owner, p.repo);
+    const { repo } = await requireRepoRoleOr404(req, p.owner, p.repo, "Maintain");
     const { rows } = await pool.query("SELECT * FROM environments WHERE repo_id=$1 ORDER BY name", [repo.id]);
     return { environments: rows };
   });

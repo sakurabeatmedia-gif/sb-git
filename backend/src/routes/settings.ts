@@ -2,6 +2,19 @@
  * SB Git — Repo settings (collab agent): general, collaborators,
  * branch protection, webhooks (+ ping, deliveries, redelivery with
  * HMAC X-Hub-Signature-256), deploy keys.
+ *
+ * ACCESS RULE (GitHub parity): every GET in this file is Admin-only
+ * via requireRepoRoleOr404 — anonymous callers on a public repo get
+ * 404 (the repo's settings are hidden, not merely forbidden), and so
+ * does any signed-in user below Admin. The level is uniformly Admin,
+ * not per-endpoint minimums (e.g. not Read for the collaborators
+ * list): all of these GETs exist only to back the admin Settings
+ * pages in the dashboard (dashboard/src/pages/RepoSettings.tsx),
+ * GitHub shows the collaborators list only to people who may
+ * push/admin, and the mutations next to each GET were already
+ * Admin-gated — a Read-level GET would have exposed exactly the data
+ * the Admin-only POST/DELETE next to it protects. Nothing here is
+ * loosened: mutations stay requireRepoRole(..., "Admin").
  */
 import * as crypto from "crypto";
 import * as fs from "fs";
@@ -9,7 +22,7 @@ import * as path from "path";
 import type { FastifyInstance } from "fastify";
 import { pool } from "../collab-shared";
 import {
-  badRequest, notFound, requireRepoRead, requireRepoRole, getUserByUsername,
+  badRequest, notFound, requireRepoRole, requireRepoRoleOr404, getUserByUsername,
   encryptSecret, decryptSecret, hmacSign, auditLog, repoBarePath,
 } from "../collab-shared";
 
@@ -42,7 +55,7 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
   // ---- collaborators ----
   app.get("/api/v1/repos/:owner/:repo/settings/collaborators", async (req) => {
     const p = req.params as { owner: string; repo: string };
-    const { repo } = await requireRepoRead(req, p.owner, p.repo);
+    const { repo } = await requireRepoRoleOr404(req, p.owner, p.repo, "Admin");
     const { rows } = await pool.query(
       `SELECT c.user_id, c.role, u.username FROM collaborators c JOIN users u ON u.id=c.user_id
         WHERE c.repo_id=$1 ORDER BY u.username`,
@@ -59,6 +72,13 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
     const target = await getUserByUsername(b.username);
     if (!target) throw badRequest(`unknown user: ${b.username}`);
     if (target.id === repo.owner_id) throw badRequest("the owner already has Admin access");
+    // Org repos: the org owner already has Admin via their org role
+    // (orgRoleFor in util.ts), so adding them as a repo collaborator
+    // would be redundant — same bar as the creator check above.
+    if (repo.org_id) {
+      const om = await pool.query("SELECT role FROM org_members WHERE org_id=$1 AND user_id=$2", [repo.org_id, target.id]);
+      if (om.rows[0]?.role === "owner") throw badRequest("the organisation owner already has Admin access");
+    }
     await pool.query(
       `INSERT INTO collaborators (repo_id, user_id, role) VALUES ($1,$2,$3)
        ON CONFLICT (repo_id, user_id) DO UPDATE SET role=EXCLUDED.role`,
@@ -82,7 +102,7 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
   // ---- branch protection ----
   app.get("/api/v1/repos/:owner/:repo/settings/branches/:branch/protection", async (req) => {
     const p = req.params as { owner: string; repo: string; branch: string };
-    const { repo } = await requireRepoRead(req, p.owner, p.repo);
+    const { repo } = await requireRepoRoleOr404(req, p.owner, p.repo, "Admin");
     const { rows } = await pool.query("SELECT * FROM branch_protections WHERE repo_id=$1 AND branch=$2", [repo.id, decodeURIComponent(p.branch)]);
     if (!rows.length) return { protection: null };
     return { protection: rows[0] };
@@ -90,7 +110,7 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
 
   app.get("/api/v1/repos/:owner/:repo/settings/branches/protection", async (req) => {
     const p = req.params as { owner: string; repo: string };
-    const { repo } = await requireRepoRead(req, p.owner, p.repo);
+    const { repo } = await requireRepoRoleOr404(req, p.owner, p.repo, "Admin");
     const { rows } = await pool.query("SELECT * FROM branch_protections WHERE repo_id=$1 ORDER BY branch", [repo.id]);
     return { protections: rows };
   });
@@ -135,7 +155,7 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
   // ---- webhooks ----
   app.get("/api/v1/repos/:owner/:repo/settings/webhooks", async (req) => {
     const p = req.params as { owner: string; repo: string };
-    const { repo } = await requireRepoRead(req, p.owner, p.repo);
+    const { repo } = await requireRepoRoleOr404(req, p.owner, p.repo, "Admin");
     const { rows } = await pool.query(
       "SELECT id, url, content_type, events, active, created_at, (secret_enc IS NOT NULL) AS has_secret FROM webhooks WHERE repo_id=$1 ORDER BY created_at",
       [repo.id],
@@ -167,12 +187,19 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
 
   app.get("/api/v1/repos/:owner/:repo/settings/webhooks/:id/deliveries", async (req) => {
     const p = req.params as { owner: string; repo: string; id: string };
-    const { repo } = await requireRepoRead(req, p.owner, p.repo);
+    const { repo } = await requireRepoRoleOr404(req, p.owner, p.repo, "Admin");
+    // IDOR fix: a delivery is readable only when its webhook belongs
+    // to the repo in the path. Previously the query filtered on
+    // webhook_id alone (and the resolved repo was discarded with
+    // `void repo;`), so any webhook id from any repo could be read
+    // through this repo's URL.
     const { rows } = await pool.query(
-      "SELECT * FROM webhook_deliveries WHERE webhook_id=$1 ORDER BY created_at DESC LIMIT 50",
-      [p.id],
+      `SELECT d.* FROM webhook_deliveries d
+          JOIN webhooks w ON w.id = d.webhook_id
+         WHERE d.webhook_id = $1 AND w.repo_id = $2
+         ORDER BY d.created_at DESC LIMIT 50`,
+      [p.id, repo.id],
     );
-    void repo;
     return { deliveries: rows };
   });
 
@@ -231,7 +258,7 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
   // JSON, so the shape below is shown verbatim in the UI.
   app.get("/api/v1/repos/:owner/:repo/settings/actions", async (req) => {
     const p = req.params as { owner: string; repo: string };
-    const { repo } = await requireRepoRead(req, p.owner, p.repo);
+    const { repo } = await requireRepoRoleOr404(req, p.owner, p.repo, "Admin");
     const { rows } = await pool.query("SELECT permissions FROM repo_action_settings WHERE repo_id=$1", [repo.id]);
     const permissions = rows.length ? (rows[0].permissions as string) : "all";
     return {
@@ -384,7 +411,7 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
 
   app.get("/api/v1/repos/:owner/:repo/settings/deploy-keys", async (req) => {
     const p = req.params as { owner: string; repo: string };
-    const { repo } = await requireRepoRead(req, p.owner, p.repo);
+    const { repo } = await requireRepoRoleOr404(req, p.owner, p.repo, "Admin");
     await ensureDeployKeysTable();
     const { rows } = await pool.query("SELECT id, title, fingerprint, read_only, created_at FROM deploy_keys WHERE repo_id=$1 ORDER BY created_at", [repo.id]);
     return { deploy_keys: rows, note: "Deploy keys are stored for future SSH transport; git-over-SSH is not yet implemented (see contract: SSH transport is v2)." };

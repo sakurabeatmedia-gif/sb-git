@@ -111,9 +111,10 @@ export function registerUserRoutes(app: FastifyInstance): void {
     const starredR = await pool.query(
       `SELECT r.*, u.username AS owner_username FROM stars s
        JOIN repos r ON r.id=s.repo_id JOIN users u ON u.id=r.owner_id
-       WHERE s.user_id=$1 AND (r.visibility='public' OR r.owner_id=$1)
+       WHERE s.user_id=$1
+         AND (r.visibility='public' OR r.owner_id=$2 OR $3::boolean)
        ORDER BY s.created_at DESC LIMIT 50`,
-      [user.id],
+      [user.id, viewer?.id || null, viewer?.is_admin || false],
     );
     const starred = starredR.rows.map((r) => ({
       owner: r.owner_username,
@@ -156,8 +157,18 @@ export function registerUserRoutes(app: FastifyInstance): void {
       }
     }
 
+    // GitHub parity: email / is_admin / totp_enabled are not public data.
+    // publicUser() includes them, so strip them here (util.ts is owned by
+    // another worker) unless the viewer is the profile owner themself.
+    const profileUser = publicUser(user);
+    if (viewer?.id !== user.id) {
+      delete profileUser.email;
+      delete profileUser.is_admin;
+      delete profileUser.totp_enabled;
+    }
+
     return reply.send({
-      user: publicUser(user),
+      user: profileUser,
       repos,
       starred,
       pinned_repos: await pinnedReposFor(user.id, viewer),
@@ -374,13 +385,21 @@ export function registerUserRoutes(app: FastifyInstance): void {
 
   /* ---------------- organisations (list) ---------------- */
 
-  app.get("/api/v1/orgs", async (_req: FastifyRequest, reply: FastifyReply) => {
+  app.get("/api/v1/orgs", async (req: FastifyRequest, reply: FastifyReply) => {
+    // The repos count must not leak private repos: anon viewers (and
+    // logged-in non-members) see only the public-repo count; org members
+    // see the full count. The members count is public (as on GitHub).
+    const viewer = await authenticate(req);
     try {
       const r = await pool.query(
         `SELECT o.id, o.slug, o.name, o.description, o.created_at,
                 (SELECT COUNT(*)::int FROM org_members m WHERE m.org_id=o.id) AS members,
-                (SELECT COUNT(*)::int FROM repos rp WHERE rp.org_id=o.id) AS repos
+                (SELECT COUNT(*)::int FROM repos rp WHERE rp.org_id=o.id
+                   AND (rp.visibility='public'
+                        OR EXISTS (SELECT 1 FROM org_members m2
+                                   WHERE m2.org_id=o.id AND m2.user_id=$1))) AS repos
          FROM orgs o ORDER BY o.created_at DESC`,
+        [viewer?.id || null],
       );
       return reply.send({ orgs: r.rows });
     } catch (e) {

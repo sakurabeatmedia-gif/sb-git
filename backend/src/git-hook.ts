@@ -14,6 +14,7 @@
  *     catalogue. A match blocks the push with a clear message.
  */
 import * as fs from "fs";
+import * as path from "path";
 import { pool } from "./db";
 import { SECRET_PATTERNS } from "./git";
 import { runOk } from "./util";
@@ -25,21 +26,44 @@ async function main(): Promise<number> {
   const lines = input.split("\n").map((l) => l.trim()).filter(Boolean);
   if (!lines.length) return 0;
 
-  const gitDir = process.env.GIT_DIR || process.cwd();
+  // GIT_DIR is "." when receive-pack runs this hook: http-backend sets a
+  // relative GIT_DIR and chdirs into the bare repo, so the raw value must
+  // be resolved against the working directory. Without this, repoBase
+  // became "." (owner/repo unresolvable), repoId stayed null, and the
+  // branch-protection checks below were silently skipped for EVERY push
+  // over HTTP — not just org repos. The secret scan below does not
+  // depend on repoId, so it was unaffected.
+  const gitDirRaw = process.env.GIT_DIR || process.cwd();
+  const gitDir = path.isAbsolute(gitDirRaw)
+    ? gitDirRaw
+    : path.resolve(process.cwd(), gitDirRaw);
   // Derive owner/repo from "<repos>/<owner>/<repo>.git".
   const repoBase = gitDir.replace(/\.git$/, "");
   const repoName = repoBase.split("/").pop() || "";
   const ownerName = repoBase.split("/").slice(-2, -1)[0] || "";
 
   // Resolve repo id (may fail if the DB row is gone — then skip DB checks).
+  // Same resolution as getRepo() in util.ts: user-owned repos first
+  // (org_id IS NULL, so an org repo is never mis-resolved through its
+  // creator's username), then org-owned repos by slug. Without the org
+  // fallback, repoId stayed null for every org repo and the branch
+  // protection checks below were silently skipped for them.
   let repoId: string | null = null;
   try {
     const r = await pool.query<{ id: string }>(
       `SELECT r.id FROM repos r JOIN users u ON u.id = r.owner_id
-       WHERE LOWER(u.username) = LOWER($1) AND r.name = $2`,
+       WHERE LOWER(u.username) = LOWER($1) AND r.name = $2 AND r.org_id IS NULL`,
       [ownerName, repoName],
     );
     repoId = r.rows[0]?.id || null;
+    if (!repoId) {
+      const o = await pool.query<{ id: string }>(
+        `SELECT r.id FROM repos r JOIN orgs o ON o.id = r.org_id
+         WHERE LOWER(o.slug) = LOWER($1) AND r.name = $2`,
+        [ownerName, repoName],
+      );
+      repoId = o.rows[0]?.id || null;
+    }
   } catch {
     repoId = null;
   }

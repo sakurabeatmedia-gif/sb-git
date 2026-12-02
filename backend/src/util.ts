@@ -192,6 +192,11 @@ export async function requireAuth(
 export type DbRepo = {
   id: string;
   owner_id: string;
+  // Org ownership (migration 002_collab.sql). SELECT r.* already carries
+  // these at runtime; declaring them lets the access helpers below use
+  // them without a cast. NULL / 'user' for personal repos.
+  org_id: string | null;
+  owner_type: string;
   name: string;
   description: string | null;
   website: string | null;
@@ -256,7 +261,49 @@ export async function collaboratorRole(
 
 const WRITE_ROLES = new Set(["Write", "Maintain", "Admin"]);
 
+/* Org-derived roles, mirroring roleFor() in collab-shared.ts.
+ * Duplicated here on purpose: util.ts is CORE and must not import
+ * collab-shared, which owns its own pool/env. org_members owner ->
+ * Admin, plain member -> baseline Read; team_repos (via team_members)
+ * can only raise the role, never lower it below the member baseline.
+ * Plain org members only ever get Read — Write+ comes from a team.
+ * Returns null for personal repos (org_id NULL): callers keep the
+ * legacy owner/collaborator path for those. */
+const ORG_ROLE_RANK: Record<string, number> = {
+  Read: 0,
+  Triage: 1,
+  Write: 2,
+  Maintain: 3,
+  Admin: 4,
+};
+
+export async function orgRoleFor(repo: DbRepo, userId: string): Promise<string | null> {
+  if (!repo.org_id) return null;
+  const m = await pool.query<{ role: string }>(
+    "SELECT role FROM org_members WHERE org_id=$1 AND user_id=$2",
+    [repo.org_id, userId],
+  );
+  if (m.rows.length && m.rows[0].role === "owner") return "Admin";
+  const t = await pool.query<{ permission: string }>(
+    `SELECT tr.permission FROM team_repos tr
+       JOIN team_members tm ON tm.team_id = tr.team_id
+      WHERE tr.repo_id=$1 AND tm.user_id=$2`,
+    [repo.id, userId],
+  );
+  let best: string | null = m.rows.length ? "Read" : null;
+  for (const r of t.rows) {
+    if (!best || ORG_ROLE_RANK[r.permission] > ORG_ROLE_RANK[best]) best = r.permission;
+  }
+  if (best) return best;
+  if (m.rows.length) return "Read";
+  return null;
+}
+
 export function canReadRepo(user: DbUser | null, repo: DbRepo): boolean {
+  // Synchronous, no DB access: covers public repos, the repo creator
+  // (owner_id) and site admins only. Org membership / team roles are
+  // NOT checked here — use canReadRepoAsync for those (it falls back to
+  // orgRoleFor). Callers that cannot hit the DB keep the old behaviour.
   if (repo.visibility === "public") return true;
   if (!user) return false;
   if (user.id === repo.owner_id || user.is_admin) return true;
@@ -270,7 +317,9 @@ export async function canReadRepoAsync(
   if (canReadRepo(user, repo)) return true;
   if (!user) return false;
   const role = await collaboratorRole(repo.id, user.id);
-  return role !== null;
+  if (role !== null) return true;
+  // Org access: any org role (plain member = Read) grants read.
+  return (await orgRoleFor(repo, user.id)) !== null;
 }
 
 export async function canWriteRepo(
@@ -280,7 +329,11 @@ export async function canWriteRepo(
   if (!user) return false;
   if (user.id === repo.owner_id || user.is_admin) return true;
   const role = await collaboratorRole(repo.id, user.id);
-  return role !== null && WRITE_ROLES.has(role);
+  if (role !== null && WRITE_ROLES.has(role)) return true;
+  // Org access: Write only via a team (Write/Maintain/Admin); plain org
+  // members are Read and must not pass this check.
+  const orgRole = await orgRoleFor(repo, user.id);
+  return orgRole !== null && WRITE_ROLES.has(orgRole);
 }
 
 export async function repoCounts(repoId: string): Promise<{

@@ -183,7 +183,12 @@ export function registerCollabRoutes(app: FastifyInstance): void {
     const limit = Math.min(Math.max(Number(q.limit) || 20, 1), 50);
 
     if (type === "repos") {
-      const where = ["(r.visibility='public' OR r.owner_id = $1)"];
+      // Org members / team members must find their org's private repos:
+      // the visibility clause covers org membership and team membership
+      // in addition to owner/collaborator (same shape as the repo list
+      // in routes/repos.ts). $1 is null for anonymous searchers, so the
+      // EXISTS clauses are false for them.
+      const where = ["(r.visibility='public' OR r.owner_id = $1 OR EXISTS (SELECT 1 FROM org_members om WHERE om.org_id=r.org_id AND om.user_id=$1) OR EXISTS (SELECT 1 FROM team_repos tr JOIN team_members tm ON tm.team_id=tr.team_id WHERE tr.repo_id=r.id AND tm.user_id=$1))"];
       const args: unknown[] = [user ? user.id : null];
       if (qual.text) { where.push(`(r.name ILIKE $${args.length + 1} OR r.description ILIKE $${args.length + 1})`); args.push(`%${qual.text}%`); }
       if (qual.org) { where.push(`r.org_id = (SELECT id FROM orgs WHERE lower(slug)=lower($${args.length + 1}))`); args.push(qual.org); }
@@ -220,8 +225,12 @@ export function registerCollabRoutes(app: FastifyInstance): void {
         // data type of parameter $2").
         const p1 = args.length + 1;
         const p2 = args.length + 2;
-        where[0] = `(r.visibility='public' OR r.owner_id = $${p1} OR EXISTS (SELECT 1 FROM collaborators c WHERE c.repo_id=r.id AND c.user_id=$${p2}))`;
-        args.push(user.id, user.id);
+        const p3 = args.length + 3;
+        const p4 = args.length + 4;
+        // Org members / team members must find issues/PRs in their org's
+        // private repos (same visibility shape as repo search above).
+        where[0] = `(r.visibility='public' OR r.owner_id = $${p1} OR EXISTS (SELECT 1 FROM collaborators c WHERE c.repo_id=r.id AND c.user_id=$${p2}) OR EXISTS (SELECT 1 FROM org_members om WHERE om.org_id=r.org_id AND om.user_id=$${p3}) OR EXISTS (SELECT 1 FROM team_repos tr JOIN team_members tm ON tm.team_id=tr.team_id WHERE tr.repo_id=r.id AND tm.user_id=$${p4}))`;
+        args.push(user.id, user.id, user.id, user.id);
       }
       if (qual.repo) {
         const [o, r] = qual.repo.split("/");

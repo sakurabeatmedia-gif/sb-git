@@ -8,12 +8,14 @@
  * - Secret scanning on push belongs to CORE; this module only exposes
  *   GET .../security/overview stating its status honestly.
  * - Code scanning: no scanner is wired in; the overview says so.
+ * - The overview's `open_vulnerability_reports` count is Write+-gated:
+ *   it counts private reports, so anon / Read viewers do not get the field.
  */
 import type { FastifyInstance } from "fastify";
 import { pool } from "../collab-shared";
 import {
   badRequest, forbidden, notFound, requireRepoRead, requireRepoRole,
-  nextNumber, showFile, listTreeFiles, repoBarePath, git,
+  nextNumber, showFile, listTreeFiles, repoBarePath, git, ROLE_RANK,
 } from "../collab-shared";
 
 interface Dep { ecosystem: string; name: string; version: string; direct: boolean }
@@ -72,16 +74,24 @@ export function registerSecurityRoutes(app: FastifyInstance): void {
 
   app.get(`${base}/overview`, async (req) => {
     const p = req.params as { owner: string; repo: string };
-    const { repo } = await requireRepoRead(req, p.owner, p.repo);
+    const { repo, role } = await requireRepoRead(req, p.owner, p.repo);
     const bare = repoBarePath(repo.owner_name, repo.name);
     const ref = `refs/heads/${repo.default_branch}`;
     const securityMd = await showFile(bare, ref, "SECURITY.md");
-    const vuln = await pool.query("SELECT count(*)::int AS c FROM vulnerability_reports WHERE repo_id=$1 AND state='open'", [repo.id]);
+    // open_vulnerability_reports counts PRIVATE reports (the reports
+    // themselves are Write-gated), so the number is only included for
+    // viewers with Write+ on the repo. Anon / Read viewers get no such
+    // field at all — the rest of the overview (SECURITY.md presence,
+    // scanning status) is genuinely public.
+    const canSeeVulnCount = !!role && ROLE_RANK[role] >= ROLE_RANK["Write"];
+    const vuln = canSeeVulnCount
+      ? await pool.query("SELECT count(*)::int AS c FROM vulnerability_reports WHERE repo_id=$1 AND state='open'", [repo.id])
+      : null;
     const deps = await pool.query("SELECT count(*)::int AS c FROM dependencies WHERE repo_id=$1", [repo.id]);
     return {
       repository: `${repo.owner_name}/${repo.name}`,
       security_policy_present: !!securityMd,
-      open_vulnerability_reports: vuln.rows[0].c,
+      ...(canSeeVulnCount ? { open_vulnerability_reports: vuln!.rows[0].c } : {}),
       dependencies_tracked: deps.rows[0].c,
       secret_scanning: {
         enabled: true,

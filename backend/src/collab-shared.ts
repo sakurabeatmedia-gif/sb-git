@@ -254,6 +254,17 @@ export async function requireActionsEnabled(repoId: string): Promise<void> {
 /** Highest role the user has on this repo, or null (no access beyond public read). */
 export async function roleFor(userId: string | null, repo: RepoRow): Promise<string | null> {
   if (!userId) return null;
+  // Site admins are Admin everywhere (GitHub parity): without this,
+  // requireRepoRoleOr404 answered 404 to a site admin on a public repo's
+  // Settings pages, even though the same admin could read them before
+  // the settings GETs were Admin-gated (requireRepoRead allowed any
+  // public read). This also matches util.ts, where canReadRepo /
+  // canWriteRepo / PATCH / DELETE check user.is_admin explicitly.
+  const u = await pool.query<{ is_admin: boolean }>(
+    "SELECT is_admin FROM users WHERE id = $1",
+    [userId],
+  );
+  if (u.rows[0]?.is_admin) return "Admin";
   if (repo.owner_id === userId) return "Admin";
   if (repo.org_id) {
     const { rows } = await pool.query(
@@ -319,6 +330,36 @@ export async function requireRepoRole(
   const role = await roleFor(user.id, repo);
   if (!role || ROLE_RANK[role] < ROLE_RANK[minRole]) {
     throw forbidden(`requires ${minRole} access on ${owner}/${name}`);
+  }
+  return { repo, user, role };
+}
+
+/**
+ * Like requireRepoRole, but answers 404 (not 401/403) when the caller
+ * lacks the required role — including anonymous callers on a public
+ * repo. SB Git is a public product like GitHub: settings/admin data
+ * must not leak its own existence to anyone who may not see it, so a
+ * missing/insufficient role is indistinguishable from a missing repo.
+ * Auth is deliberately optional here (optionalAuth, not requireAuth):
+ * an anonymous request must get the same 404 as a signed-in
+ * non-collaborator, never a 401 that confirms the repo exists.
+ * Returns { repo, user, role }; role is never null on success.
+ * Used by the Settings GET endpoints (all Admin-gated, see
+ * backend/src/routes/settings.ts) and by other workers' admin reads.
+ */
+export async function requireRepoRoleOr404(
+  req: FastifyRequest,
+  owner: string,
+  name: string,
+  minRole: string,
+): Promise<{ repo: RepoRow; user: AuthUser; role: string }> {
+  const repo = await resolveRepo(owner, name);
+  const user = await optionalAuth(req);
+  const role = await roleFor(user ? user.id : null, repo);
+  // roleFor returns null for an anonymous user, so a non-null role
+  // implies a signed-in user; the check below narrows both.
+  if (!user || !role || ROLE_RANK[role] < ROLE_RANK[minRole]) {
+    throw notFound(`repository not found: ${owner}/${name}`);
   }
   return { repo, user, role };
 }

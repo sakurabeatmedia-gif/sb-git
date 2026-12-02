@@ -7,7 +7,7 @@
 import type { FastifyInstance } from "fastify";
 import { pool } from "../collab-shared";
 import {
-  requireRepoRead, git, repoBarePath, showFile, resolveRepo,
+  requireRepoRead, requireRepoRoleOr404, git, repoBarePath, showFile,
 } from "../collab-shared";
 
 export function registerInsightsRoutes(app: FastifyInstance): void {
@@ -133,7 +133,10 @@ export function registerInsightsRoutes(app: FastifyInstance): void {
 
   app.get(`${base}/traffic`, async (req) => {
     const p = req.params as { owner: string; repo: string };
-    const { repo } = await requireRepoRead(req, p.owner, p.repo);
+    // GitHub parity: Insights → Traffic is only for users with push
+    // (Write+) access. Anonymous / Read-only viewers get a 404, so the
+    // endpoint also stops leaking whether a private repo exists.
+    const { repo } = await requireRepoRoleOr404(req, p.owner, p.repo, "Write");
     const views = await pool.query(
       `SELECT date_trunc('day', created_at)::date AS day, count(*)::int AS views
          FROM request_logs WHERE repo_id=$1 AND created_at >= now() - interval '14 days'
@@ -211,7 +214,12 @@ export function registerInsightsRoutes(app: FastifyInstance): void {
     if (q.repo) {
       const [o, r] = q.repo.split("/");
       if (o && r) {
-        try { repoId = (await resolveRepo(o, r)).id; } catch { repoId = null; }
+        // A repo-scoped feed must respect that repo's visibility:
+        // public repos stay public, private repos need read access.
+        // requireRepoRead throws 404 for both missing and private
+        // repos, so this also stops the endpoint being an oracle for
+        // whether a private repo exists.
+        repoId = (await requireRepoRead(req, o, r)).repo.id;
       }
     }
     const { rows } = await pool.query(

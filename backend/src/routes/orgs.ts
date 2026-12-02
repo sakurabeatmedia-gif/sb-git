@@ -6,7 +6,7 @@
 import type { FastifyInstance } from "fastify";
 import { pool } from "../collab-shared";
 import {
-  badRequest, forbidden, notFound, requireAuth, getUserByUsername,
+  badRequest, forbidden, notFound, requireAuth, optionalAuth, getUserByUsername,
   auditLog, notify,
 } from "../collab-shared";
 
@@ -47,12 +47,25 @@ export function registerOrgRoutes(app: FastifyInstance): void {
     const p = req.params as { slug: string };
     const { rows } = await pool.query("SELECT * FROM orgs WHERE lower(slug)=lower($1)", [p.slug]);
     if (!rows.length) throw notFound("organisation not found");
+    // Org profile is public, but the repo list is not: anonymous and
+    // non-member viewers only see the org's public repos. Members see
+    // the org's private repos too.
+    const viewer = await optionalAuth(req);
+    let isMember = false;
+    if (viewer) {
+      const mem = await pool.query("SELECT 1 FROM org_members WHERE org_id=$1 AND user_id=$2", [rows[0].id, viewer.id]);
+      isMember = mem.rows.length > 0;
+    }
+    // Members list shows username + role only — never email (email is
+    // only visible to the user themselves, see GET /members below).
     const members = await pool.query(
       `SELECT m.role, u.username FROM org_members m JOIN users u ON u.id=m.user_id WHERE m.org_id=$1 ORDER BY u.username`,
       [rows[0].id],
     );
     const repos = await pool.query(
-      "SELECT id, name, description, visibility, created_at FROM repos WHERE org_id=$1 ORDER BY name",
+      isMember
+        ? "SELECT id, name, description, visibility, created_at FROM repos WHERE org_id=$1 ORDER BY name"
+        : "SELECT id, name, description, visibility, created_at FROM repos WHERE org_id=$1 AND visibility='public' ORDER BY name",
       [rows[0].id],
     );
     return { org: rows[0], members: members.rows, repos: repos.rows };
@@ -107,12 +120,20 @@ export function registerOrgRoutes(app: FastifyInstance): void {
   });
 
   app.get("/api/v1/orgs/:slug/members", async (req) => {
-    const { org } = await requireOrgMember(req, (req.params as { slug: string }).slug);
+    const { org, user } = await requireOrgMember(req, (req.params as { slug: string }).slug);
     const { rows } = await pool.query(
-      `SELECT m.role, m.created_at, u.username, u.email FROM org_members m JOIN users u ON u.id=m.user_id
+      `SELECT m.role, m.created_at, u.id AS user_id, u.username, u.email FROM org_members m JOIN users u ON u.id=m.user_id
         WHERE m.org_id=$1 ORDER BY u.username`, [org.id],
     );
-    return { members: rows };
+    // A member's email is only visible to that member themselves.
+    return {
+      members: rows.map((r: { role: string; created_at: string; user_id: string; username: string; email: string }) => ({
+        role: r.role,
+        created_at: r.created_at,
+        username: r.username,
+        email: r.user_id === user.id ? r.email : null,
+      })),
+    };
   });
 
   app.post("/api/v1/orgs/:slug/members", async (req) => {
@@ -144,7 +165,8 @@ export function registerOrgRoutes(app: FastifyInstance): void {
   });
 
   app.get("/api/v1/orgs/:slug/audit-log", async (req) => {
-    const { org } = await requireOrgMember(req, (req.params as { slug: string }).slug);
+    // Audit log is owner-only: ordinary members must not see it.
+    const { org } = await requireOrgMember(req, (req.params as { slug: string }).slug, true);
     const q = req.query as { limit?: string };
     const { rows } = await pool.query(
       `SELECT a.*, u.username AS actor FROM audit_log_collab a LEFT JOIN users u ON u.id=a.actor_id
@@ -156,14 +178,19 @@ export function registerOrgRoutes(app: FastifyInstance): void {
 
   // ---- teams ----
   app.get("/api/v1/orgs/:slug/teams", async (req) => {
-    const { org } = await requireOrgMember(req, (req.params as { slug: string }).slug);
+    const { org, user, role } = await requireOrgMember(req, (req.params as { slug: string }).slug);
     const { rows } = await pool.query(
       `SELECT t.*, (SELECT count(*)::int FROM team_members m WHERE m.team_id=t.id) AS members,
               (SELECT count(*)::int FROM team_repos r WHERE r.team_id=t.id) AS repos
          FROM teams t WHERE t.org_id=$1 ORDER BY t.name`,
       [org.id],
     );
-    return { teams: rows };
+    // Secret teams are only listed for org owners and members of the
+    // team itself; other org members see only visible teams.
+    if (role === "owner") return { teams: rows };
+    const mine = await pool.query("SELECT team_id FROM team_members WHERE user_id=$1", [user.id]);
+    const myTeams = new Set(mine.rows.map((r) => r.team_id as string));
+    return { teams: rows.filter((t) => t.visibility !== "secret" || myTeams.has(t.id as string)) };
   });
 
   app.post("/api/v1/orgs/:slug/teams", async (req) => {
@@ -188,9 +215,16 @@ export function registerOrgRoutes(app: FastifyInstance): void {
 
   app.get("/api/v1/orgs/:slug/teams/:team", async (req) => {
     const p = req.params as { slug: string; team: string };
-    const { org } = await requireOrgMember(req, p.slug);
+    const { org, user, role } = await requireOrgMember(req, p.slug);
     const { rows } = await pool.query("SELECT * FROM teams WHERE org_id=$1 AND slug=$2", [org.id, p.team]);
     if (!rows.length) throw notFound("team not found");
+    // Secret teams (members, repos, permissions) are only visible to
+    // org owners and members of the team itself. 404, not 403, so the
+    // existence of a secret team is not leaked to other org members.
+    if (rows[0].visibility === "secret" && role !== "owner") {
+      const tm = await pool.query("SELECT 1 FROM team_members WHERE team_id=$1 AND user_id=$2", [rows[0].id, user.id]);
+      if (!tm.rows.length) throw notFound("team not found");
+    }
     const members = await pool.query(
       `SELECT m.role, u.username FROM team_members m JOIN users u ON u.id=m.user_id WHERE m.team_id=$1 ORDER BY u.username`,
       [rows[0].id],

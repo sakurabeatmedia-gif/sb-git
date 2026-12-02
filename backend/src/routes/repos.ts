@@ -37,6 +37,7 @@ import {
   errMessage,
   getRepo,
   isValidRepoName,
+  orgRoleFor,
   repoCounts,
   requireAuth,
   run,
@@ -306,13 +307,17 @@ export function registerRepoRoutes(app: FastifyInstance): void {
       i++;
     }
     if (q.owner) {
-      where.push(`LOWER(u.username) = LOWER($${i})`);
+      // Matches a personal owner's username OR an org slug, so
+      // ?owner=<org-slug> lists that org's repos (o.slug is NULL for
+      // personal repos, and LOWER(NULL) never matches).
+      where.push(`(LOWER(u.username) = LOWER($${i}) OR LOWER(o.slug) = LOWER($${i}))`);
       params.push(q.owner);
       i++;
     }
-    // Private repos are only visible to their owner / collaborators / admins.
+    // Private repos are only visible to their owner / collaborators /
+    // org members / team members / admins.
     if (user) {
-      where.push(`(r.visibility='public' OR r.owner_id=$${i} OR EXISTS (SELECT 1 FROM collaborators c WHERE c.repo_id=r.id AND c.user_id=$${i}) OR $${i + 1}::boolean)`);
+      where.push(`(r.visibility='public' OR r.owner_id=$${i} OR EXISTS (SELECT 1 FROM collaborators c WHERE c.repo_id=r.id AND c.user_id=$${i}) OR EXISTS (SELECT 1 FROM org_members om WHERE om.org_id=r.org_id AND om.user_id=$${i}) OR EXISTS (SELECT 1 FROM team_repos tr JOIN team_members tm ON tm.team_id=tr.team_id WHERE tr.repo_id=r.id AND tm.user_id=$${i}) OR $${i + 1}::boolean)`);
       params.push(user.id, user.is_admin);
       i += 2;
     } else {
@@ -325,11 +330,11 @@ export function registerRepoRoutes(app: FastifyInstance): void {
           ? "r.name ASC"
           : "r.updated_at DESC";
     const rows = await pool.query(
-      `SELECT r.*, u.username AS owner_username,
+      `SELECT r.*, COALESCE(o.slug, u.username) AS owner_username,
               (SELECT COUNT(*)::int FROM stars s WHERE s.repo_id=r.id) AS stars,
               (SELECT COUNT(*)::int FROM repos f WHERE f.forked_from=r.id) AS forks,
               (SELECT COUNT(*)::int FROM watches w WHERE w.repo_id=r.id) AS watchers
-       FROM repos r JOIN users u ON u.id=r.owner_id
+       FROM repos r JOIN users u ON u.id=r.owner_id LEFT JOIN orgs o ON o.id=r.org_id
        ${where.length ? "WHERE " + where.join(" AND ") : ""}
        ORDER BY ${order} LIMIT $${i} OFFSET $${i + 1}`,
       [...params, limit, offset],
@@ -385,7 +390,13 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const { owner, repo: repoName } = req.params as { owner: string; repo: string };
     const repo = await getRepo(owner, repoName);
     if (!repo) return reply.code(404).send({ error: "Repository not found" });
-    if (user.id !== repo.owner_id && !user.is_admin) {
+    // Admin bar: site admin, the repo creator, or an org Admin (org owner
+    // or a team with Admin permission). KEPUTUSAN YANG DIDOKUMENTASIKAN:
+    // keeping the creator (owner_id) as Admin deviates from GitHub — on
+    // GitHub a creator without an org role is not automatically a repo
+    // admin — but removing it would be a regression for existing org
+    // repos whose creator relies on it, so it stays in this minimal fix.
+    if (!(user.is_admin || user.id === repo.owner_id || (await orgRoleFor(repo, user.id)) === "Admin")) {
       return reply.code(403).send({ error: "Only the repository owner can change settings" });
     }
     const body = (req.body || {}) as {
@@ -425,7 +436,9 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const { owner, repo: repoName } = req.params as { owner: string; repo: string };
     const repo = await getRepo(owner, repoName);
     if (!repo) return reply.code(404).send({ error: "Repository not found" });
-    if (user.id !== repo.owner_id && !user.is_admin) {
+    // Same Admin bar as PATCH above (site admin / creator / org Admin);
+    // see the documented decision there on keeping the creator.
+    if (!(user.is_admin || user.id === repo.owner_id || (await orgRoleFor(repo, user.id)) === "Admin")) {
       return reply.code(403).send({ error: "Only the repository owner can delete it" });
     }
     const body = (req.body || {}) as { name?: string };

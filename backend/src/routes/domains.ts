@@ -53,13 +53,13 @@ import type { FastifyInstance } from "fastify";
 import { pool } from "../db";
 import {
   audit,
-  canReadRepoAsync,
   canWriteRepo,
   errMessage,
   getRepo,
   requireAuth,
   type DbRepo,
 } from "../util";
+import { requireRepoRoleOr404 } from "../collab-shared";
 import * as railway from "../domains/railway";
 import * as cloudflare from "../domains/cloudflare";
 import { resolvePagesRepo } from "../domains/host";
@@ -319,16 +319,13 @@ export function registerDomainRoutes(app: FastifyInstance): void {
 }
 
 function registerOnBase(app: FastifyInstance, base: string): void {
-  // ---- Daftar domain repo ini (butuh akses baca repo) ----
+  // ---- Daftar domain repo ini (Admin saja: daftar ini memuat
+  // verification_token + provider_id + dns_records + info kuota, jadi
+  // anon di repo publik — dan kolaborator non-Admin — mendapat 404
+  // gaya GitHub, bukan 403, supaya keberadaan datanya tersembunyi) ----
   app.get(base, async (req, reply) => {
     const p = req.params as { owner: string; repo: string };
-    const repo = await getRepo(p.owner, p.repo);
-    if (!repo) return reply.code(404).send({ error: "Repository not found" });
-    const user = await requireAuth(req, reply);
-    if (!user) return;
-    if (!(await canReadRepoAsync(user, repo))) {
-      return reply.code(404).send({ error: "Repository not found" });
-    }
+    const { repo } = await requireRepoRoleOr404(req, p.owner, p.repo, "Admin");
     const { rows } = await pool.query<DomainRow>(
       "SELECT * FROM custom_domains WHERE repo_id=$1 ORDER BY created_at",
       [repo.id],
@@ -486,16 +483,10 @@ function registerOnBase(app: FastifyInstance, base: string): void {
     });
   });
 
-  // ---- Status satu domain ----
+  // ---- Status satu domain (Admin saja, alasan sama seperti daftar) ----
   app.get(`${base}/:id`, async (req, reply) => {
     const p = req.params as { owner: string; repo: string; id: string };
-    const repo = await getRepo(p.owner, p.repo);
-    if (!repo) return reply.code(404).send({ error: "Repository not found" });
-    const user = await requireAuth(req, reply);
-    if (!user) return;
-    if (!(await canReadRepoAsync(user, repo))) {
-      return reply.code(404).send({ error: "Repository not found" });
-    }
+    const { repo } = await requireRepoRoleOr404(req, p.owner, p.repo, "Admin");
     const row = await findDomain(repo.id, p.id);
     if (!row) return reply.code(404).send({ error: "Domain not found" });
     return { domain: domainJson(row) };
