@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { api, apiText, canAdminRole, canWriteRole, commitDate, getStoredUser, goLogin, listOf, repoViewerRole, starCount, forkCount, unwrapRepo, type Commit, type Contributor, type Release, type Repo, type TreeEntry } from '../lib/api';
 import { useApi } from '../lib/hooks';
 import { Badge, Button, Card, Empty, ErrorBox, Loading, Markdown, Select, timeAgo } from '../components/ui';
+import { VerifiedBadge, type VerificationInfo } from '../components/VerifiedBadge';
 
 /** Warna bar bahasa ala GitHub (yang umum saja; sisanya abu-abu). */
 const LANG_COLORS: Record<string, string> = {
@@ -96,6 +97,14 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
   const entries = listOf<TreeEntry>(tree.data);
   const commitList = listOf<Commit>(commits.data);
   const latest = commitList[0];
+  // Badge "Verified" (T-8) untuk commit terbaru — fetch tunggal, hanya
+  // bila ada commit; tanpa tanda tangan komponen tidak merender apa pun.
+  const latestVer = useApi(
+    () => latest
+      ? api<VerificationInfo>(`/api/v1/repos/${owner}/${repo}/git/commits/${latest.sha}/verification`)
+      : Promise.resolve(null),
+    [latest?.sha],
+  );
   // Ronde 5: total commit dari backend (rev-list --count) — sebelumnya
   // halaman menampilkan jumlah hasil fetch (maks 5).
   const totalCommits = typeof (commits.data as { total?: unknown } | null)?.total === 'number'
@@ -334,7 +343,13 @@ git push -u origin ${currentRef}`}</pre>
           <Card>
             <div className="flex items-center justify-between gap-2 border-b border-[#30363d] px-4 py-2 text-sm">
               <span className="min-w-0 truncate">
-                {latest ? <>{latest.author_name ?? latest.author ?? ''} — {latest.message}</> : 'No commits yet'}
+                {latest ? <>{latest.author_name ?? latest.author ?? ''} — {latest.message} {latestVer.data && (
+                  <VerifiedBadge
+                    status={latestVer.data.status}
+                    fingerprint={latestVer.data.fingerprint ?? null}
+                    signer={latestVer.data.signer ?? null}
+                  />
+                )}</> : 'No commits yet'}
               </span>
               {latest && (
                 <span className="ml-2 flex shrink-0 items-center gap-2 text-xs">
