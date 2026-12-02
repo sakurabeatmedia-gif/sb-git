@@ -25,6 +25,25 @@ if [ -n "${SBGIT_ADMIN_EMAIL:-}" ] && [ -n "${SBGIT_ADMIN_PASSWORD:-}" ]; then
   SBGIT_ADMIN_EMAIL="$SBGIT_ADMIN_EMAIL" SBGIT_ADMIN_PASSWORD="$SBGIT_ADMIN_PASSWORD" npm run seed || echo "[railway-start] WARNING: seed failed, continuing to start."
 fi
 
+# Actions runner: the runner is a separate process that polls
+# GET /api/v1/actions/jobs/next. Without it, workflow runs sit in
+# `queued` forever (the backend only queues, it never executes).
+# Run it in the background of this same container so no second Railway
+# service is needed. It shares this script's env, so the token below is
+# identical for backend and runner. If RUNNER_TOKEN is already set in
+# Railway variables, that value is used as-is.
+if [ -z "${RUNNER_TOKEN:-}" ]; then
+  RUNNER_TOKEN="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
+  export RUNNER_TOKEN
+  echo "[railway-start] RUNNER_TOKEN not set — generated an ephemeral one for this container (backend + runner share it)"
+fi
+if [ -f dist/runner.js ]; then
+  echo "[railway-start] starting Actions runner in background (polls /api/v1/actions/jobs/next every 5s)"
+  node dist/runner.js &
+else
+  echo "[railway-start] WARNING: dist/runner.js not found — Actions runner will not start."
+fi
+
 # Railway terminates TLS and sets PORT itself. The backend serves the
 # dashboard from dashboard/dist at / and answers /health for Railway.
 exec node dist/index.js

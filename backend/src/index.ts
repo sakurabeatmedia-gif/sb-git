@@ -28,7 +28,11 @@ import { contentTypeFor } from "./util";
 loadEnv();
 
 export function buildApp(): FastifyInstance {
-  const app = Fastify({ logger: false, bodyLimit: 50 * 1024 * 1024 });
+  // trustProxy: Railway terminates TLS and forwards the real client IP in
+  // X-Forwarded-For. Without it, req.ip is the Railway proxy for every
+  // user, so the global rate limit (300 req/min) is shared by ALL users
+  // and git clone/push eats the same bucket -> mass 429.
+  const app = Fastify({ logger: false, trustProxy: true, bodyLimit: 50 * 1024 * 1024 });
 
   app.register(cors, { origin: true, credentials: true });
   app.register(rateLimit, {
@@ -126,8 +130,10 @@ async function main(): Promise<void> {
   const tls = tlsFiles();
   if (tls) {
     // Second app instance with the same routes, served over TLS.
+    // trustProxy: see buildApp — same shared-bucket rate-limit problem.
     const httpsApp = Fastify({
       logger: false,
+      trustProxy: true,
       bodyLimit: 50 * 1024 * 1024,
       https: {
         key: fs.readFileSync(tls.key),
