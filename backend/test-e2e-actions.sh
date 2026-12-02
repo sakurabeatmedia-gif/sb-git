@@ -160,6 +160,18 @@ if ss -ltn 2>/dev/null | grep -q ":3001 "; then
   exit 1
 fi
 echo "== starting backend (PORT 3001) + runner =="
+# Throwaway JWT secret: collab-shared.ts requireSecret() reads
+# process.env.ADMIN_JWT_SECRET directly at module load and throws when
+# it is missing/shorter than 32 chars — env.ts ALLOW_INSECURE_DEFAULTS
+# only fills its own config object and never writes process.env, so a
+# fresh clone + clean env crashes the backend (and the runner, which
+# also imports collab-shared) at startup. Generate a random per-run
+# throwaway secret when none is supplied; it is never written to a
+# file. A caller-supplied ADMIN_JWT_SECRET is respected as-is.
+if [ -z "${ADMIN_JWT_SECRET:-}" ]; then
+  ADMIN_JWT_SECRET="$(openssl rand -hex 32)"
+fi
+export ADMIN_JWT_SECRET
 PORT=3001 DATABASE_URL="$E2E_DATABASE_URL" REPOS_DIR="$E2E_REPOS_DIR" RELEASES_DIR="$E2E_RELEASES_DIR" \
   RUNNER_TOKEN="actions-e2e-runner-token" ALLOW_INSECURE_DEFAULTS=true PUBLIC_URL="http://127.0.0.1:3001" \
   RATE_LIMIT_GLOBAL=10000 ACTIONS_CACHE_DIR="$E2E_CACHE_DIR" ACTIONS_ARTIFACTS_DIR="$E2E_ARTIFACTS_DIR" \

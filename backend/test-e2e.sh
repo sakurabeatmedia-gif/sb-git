@@ -70,8 +70,9 @@ cd "$BACKEND" || exit 1
 [ -f dist/index.js ] || { echo "dist/index.js missing — run 'npm run build' first"; exit 1; }
 
 # Local HTTPS cert for the 3443 tests (self-signed, local only).
+# (via bash: script disimpan 644 di git seperti semua .sh lain.)
 if [ ! -f "$ROOT/data/tls/cert.pem" ]; then
-  "$ROOT/scripts/gen-local-cert.sh" || { echo "FAIL: could not generate local TLS cert"; exit 1; }
+  bash "$ROOT/scripts/gen-local-cert.sh" || { echo "FAIL: could not generate local TLS cert"; exit 1; }
 fi
 
 # --- E2E isolation: never touch the seed/production database or repos ---
@@ -120,6 +121,18 @@ for _port in 3001 3443; do
     exit 1
   fi
 done
+# Throwaway JWT secret (same defect as test-e2e-actions.sh): env.ts
+# ALLOW_INSECURE_DEFAULTS only fills its own config, never
+# process.env — collab-shared.ts requireSecret() reads process.env
+# directly at module load and throws without a real >=32-char secret,
+# so a fresh clone + clean env crashes the backend at startup.
+# Generate a random per-run throwaway secret when none is supplied
+# (never written to a file); a caller-supplied ADMIN_JWT_SECRET is
+# respected as-is.
+if [ -z "${ADMIN_JWT_SECRET:-}" ]; then
+  ADMIN_JWT_SECRET="$(openssl rand -hex 32)"
+fi
+export ADMIN_JWT_SECRET
 PORT=3001 DATABASE_URL="$E2E_DATABASE_URL" REPOS_DIR="$E2E_REPOS_DIR" RELEASES_DIR="$E2E_RELEASES_DIR" RATE_LIMIT_GLOBAL=10000 node dist/index.js >"$WORK/backend.log" 2>&1 &
 BACKEND_PID=$!
 for i in $(seq 1 30); do
