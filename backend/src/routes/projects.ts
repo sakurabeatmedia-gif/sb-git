@@ -2,13 +2,21 @@
  * SB Git — Projects: board + table views, custom fields, items
  * (issue / PR / draft), filter/sort (collab agent).
  *
- * Dua level, seperti GitHub:
+ * Tiga level, seperti GitHub:
  *  - level repo:  /api/v1/repos/:owner/:repo/projects... (sudah ada)
  *  - level org:   /api/v1/orgs/:slug/projects... (ronde 6, P1-B)
  *    Proyek org memakai kolom projects.org_id (ada sejak migrasi 002)
  *    dengan repo_id NULL, dan bisa mengumpulkan issue/PR dari repo
  *    mana pun di organisasi itu. Proyek repo yang sudah ada tidak
  *    diubah perilakunya — handler repo + org berbagi helper di bawah.
+ *  - level user:  /api/v1/user/projects... dan
+ *    /api/v1/users/:username/projects... (Tim SB Git Parity, J-3)
+ *    Proyek user memakai kolom projects.owner_id (ada sejak 002)
+ *    dengan repo_id NULL dan org_id NULL. Profil SB Git selalu publik
+ *    (tidak ada konsep profil privat), jadi daftar + detail proyek user
+ *    bisa dibaca siapa pun seperti profilnya; yang menulis hanya pemilik.
+ * Automation (J-4) tinggal di backend/src/projects-automation.ts dan
+ * diekspos lewat /api/v1/projects/:id/rules... untuk ketiga level.
  */
 import type { FastifyInstance } from "fastify";
 import { pool } from "../collab-shared";
@@ -16,6 +24,11 @@ import {
   badRequest, notFound, forbidden, requireAuth, requireRepoRead, requireRepoRole,
   logActivity, auditLog, resolveRepo, type RepoRow,
 } from "../collab-shared";
+import {
+  applyRulesOnLoad, applyRulesToItem, autoAddRepoInScope, createProjectRule,
+  deleteProjectRule, listProjectRules, resolveAutoAddRepo, runProjectRules,
+  updateProjectRule, validateRuleConfig, type RuleType,
+} from "../projects-automation";
 
 const STATUSES = ["Todo", "In Progress", "Done"];
 
@@ -39,6 +52,9 @@ interface ProjectRow {
 async function projectDetail(projectId: string, q: { view?: string; status?: string; sort?: string }) {
   const { rows } = await pool.query("SELECT * FROM projects WHERE id=$1", [projectId]);
   if (!rows.length) throw notFound("project not found");
+  // J-4 (a): board dimuat → jalankan aturan otomatis yang aktif
+  // (best-effort; tidak ada aturan = tidak ada query tulis).
+  await applyRulesOnLoad(projectId);
   const project = rows[0] as ProjectRow;
   const fields = await pool.query("SELECT * FROM project_fields WHERE project_id=$1 ORDER BY created_at", [projectId]);
   const where = ["i.project_id = $1"];
@@ -151,6 +167,82 @@ async function loadOrgProject(slug: string, id: string): Promise<{ org: Record<s
   return { org: orgRows[0], project: rows[0] as ProjectRow };
 }
 
+// -------------------------------------------------------- user level (J-3) ---
+/** Muat proyek user berdasarkan username + id (publik, seperti profil). */
+async function loadUserProject(username: string, id: string): Promise<{ userId: string; project: ProjectRow }> {
+  const { rows: urows } = await pool.query("SELECT id FROM users WHERE lower(username)=lower($1)", [username]);
+  if (!urows.length) throw notFound(`user not found: ${username}`);
+  const { rows } = await pool.query(
+    "SELECT * FROM projects WHERE id=$1 AND owner_id=$2 AND repo_id IS NULL AND org_id IS NULL",
+    [id, urows[0].id],
+  );
+  if (!rows.length) throw notFound("project not found");
+  return { userId: urows[0].id as string, project: rows[0] as ProjectRow };
+}
+
+/** Muat proyek user milik pemanggil (untuk tulis); 403 bila bukan miliknya. */
+async function requireOwnUserProject(req: import("fastify").FastifyRequest, id: string) {
+  const user = await requireAuth(req);
+  const { rows } = await pool.query(
+    "SELECT * FROM projects WHERE id=$1 AND owner_id=$2 AND repo_id IS NULL AND org_id IS NULL",
+    [id, user.id],
+  );
+  if (!rows.length) throw notFound("project not found");
+  return { user, project: rows[0] as ProjectRow };
+}
+
+// ------------------------------------------------- rules scope (J-4, semua level) ---
+async function loadProjectRow(id: string): Promise<ProjectRow> {
+  const { rows } = await pool.query("SELECT * FROM projects WHERE id=$1", [id]);
+  if (!rows.length) throw notFound("project not found");
+  return rows[0] as ProjectRow;
+}
+
+/** Izin baca aturan proyek, mengikuti level proyek (repo/org/user). */
+async function requireProjectRead(req: import("fastify").FastifyRequest, project: ProjectRow): Promise<void> {
+  if (project.repo_id) {
+    const { rows } = await pool.query(
+      `SELECT r.*, COALESCE(u.username, o.slug) AS owner_name FROM repos r
+         LEFT JOIN users u ON u.id=r.owner_id AND r.org_id IS NULL
+         LEFT JOIN orgs o ON o.id=r.org_id WHERE r.id=$1`,
+      [project.repo_id],
+    );
+    if (!rows.length) throw notFound("project not found");
+    await requireRepoRead(req, rows[0].owner_name as string, rows[0].name as string);
+    return;
+  }
+  if (project.org_id) {
+    const { rows } = await pool.query("SELECT slug FROM orgs WHERE id=$1", [project.org_id]);
+    if (!rows.length) throw notFound("project not found");
+    await requireOrgMember(req, rows[0].slug as string);
+    return;
+  }
+  // Proyek user: publik seperti profil pemiliknya — baca bebas.
+}
+
+/** Izin tulis aturan proyek, mengikuti level proyek (repo/org/user). */
+async function requireProjectWrite(req: import("fastify").FastifyRequest, project: ProjectRow): Promise<void> {
+  if (project.repo_id) {
+    const { rows } = await pool.query(
+      `SELECT r.*, COALESCE(u.username, o.slug) AS owner_name FROM repos r
+         LEFT JOIN users u ON u.id=r.owner_id AND r.org_id IS NULL
+         LEFT JOIN orgs o ON o.id=r.org_id WHERE r.id=$1`,
+      [project.repo_id],
+    );
+    if (!rows.length) throw notFound("project not found");
+    await requireRepoRole(req, rows[0].owner_name as string, rows[0].name as string, "Write");
+    return;
+  }
+  if (project.org_id) {
+    const { rows } = await pool.query("SELECT slug FROM orgs WHERE id=$1", [project.org_id]);
+    if (!rows.length) throw notFound("project not found");
+    await requireOrgMember(req, rows[0].slug as string);
+    return;
+  }
+  const user = await requireAuth(req);
+  if (project.owner_id !== user.id) throw forbidden("only the project owner can manage this project");
+}
+
 export function registerProjectRoutes(app: FastifyInstance): void {
   // ---------------------------------------------------------- repo level ---
   app.get("/api/v1/repos/:owner/:repo/projects", async (req) => {
@@ -204,6 +296,8 @@ export function registerProjectRoutes(app: FastifyInstance): void {
     const { rows } = await pool.query("SELECT * FROM projects WHERE id=$1 AND repo_id=$2", [p.id, repo.id]);
     if (!rows.length) throw notFound("project not found");
     const item = await addProjectItem(rows[0] as ProjectRow, b, async () => repo);
+    // J-4 (c): aturan label/closed/merged langsung diterapkan ke item baru.
+    await applyRulesToItem(rows[0].id, item.id);
     await logActivity(repo.id, user.id, "project_item_added", `Item added to project ${rows[0].title}`, { project_id: p.id });
     return { item };
   });
@@ -315,6 +409,8 @@ export function registerProjectRoutes(app: FastifyInstance): void {
       }
       return itemRepo;
     });
+    // J-4 (c): aturan label/closed/merged langsung diterapkan ke item baru.
+    await applyRulesToItem(project.id, item.id);
     await auditLog(user.id, "org.project.item.add", "project", project.id, { item_id: item.id }, org.id, null);
     return { item };
   });
@@ -358,5 +454,185 @@ export function registerProjectRoutes(app: FastifyInstance): void {
     if (!rowCount) throw notFound("project not found");
     await auditLog(user.id, "org.project.delete", "project", project.id, { title: project.title }, org.id, null);
     return { ok: true };
+  });
+
+  // ---------------------------------------------------------- user level ---
+  // GitHub parity (J-3): pengguna punya Projects sendiri, seperti org —
+  // board + table + custom field, mengumpulkan issue/PR dari repo mana
+  // pun yang bisa dibaca pemiliknya. Profil SB Git selalu publik, jadi
+  // daftar + detail proyek user bisa dibaca siapa pun (anon sekalipun);
+  // membuat/mengubah/menghapus hanya pemilik proyek.
+  app.get("/api/v1/users/:username/projects", async (req) => {
+    const p = req.params as { username: string };
+    const { rows: urows } = await pool.query("SELECT id FROM users WHERE lower(username)=lower($1)", [p.username]);
+    if (!urows.length) throw notFound(`user not found: ${p.username}`);
+    const { rows } = await pool.query(
+      `SELECT pr.*, (SELECT count(*)::int FROM project_items i WHERE i.project_id=pr.id) AS items_count
+         FROM projects pr WHERE pr.owner_id=$1 AND pr.repo_id IS NULL AND pr.org_id IS NULL ORDER BY pr.created_at`,
+      [urows[0].id],
+    );
+    return { projects: rows };
+  });
+
+  app.get("/api/v1/users/:username/projects/:id", async (req) => {
+    const p = req.params as { username: string; id: string };
+    const { project } = await loadUserProject(p.username, p.id);
+    const q = req.query as { view?: string; status?: string; sort?: string };
+    return projectDetail(project.id, q);
+  });
+
+  app.get("/api/v1/users/:username/projects/:id/items", async (req) => {
+    const p = req.params as { username: string; id: string };
+    const { project } = await loadUserProject(p.username, p.id);
+    const d = await projectDetail(project.id, { view: "table" });
+    return { items: (d as { items?: unknown[] }).items ?? [] };
+  });
+
+  app.get("/api/v1/user/projects", async (req) => {
+    const user = await requireAuth(req);
+    const { rows } = await pool.query(
+      `SELECT pr.*, (SELECT count(*)::int FROM project_items i WHERE i.project_id=pr.id) AS items_count
+         FROM projects pr WHERE pr.owner_id=$1 AND pr.repo_id IS NULL AND pr.org_id IS NULL ORDER BY pr.created_at`,
+      [user.id],
+    );
+    return { projects: rows };
+  });
+
+  app.post("/api/v1/user/projects", async (req) => {
+    const user = await requireAuth(req);
+    const b = (req.body || {}) as { title?: string; description?: string };
+    if (!b.title) throw badRequest("title is required");
+    const { rows } = await pool.query(
+      "INSERT INTO projects (owner_id, title, description) VALUES ($1,$2,$3) RETURNING *",
+      [user.id, b.title, b.description || ""],
+    );
+    await createDefaultStatusField(rows[0].id);
+    await auditLog(user.id, "user.project.create", "project", rows[0].id, { title: b.title }, null, null);
+    return { project: rows[0] };
+  });
+
+  app.get("/api/v1/user/projects/:id", async (req) => {
+    const p = req.params as { id: string };
+    const { project } = await requireOwnUserProject(req, p.id);
+    const q = req.query as { view?: string; status?: string; sort?: string };
+    return projectDetail(project.id, q);
+  });
+
+  app.get("/api/v1/user/projects/:id/items", async (req) => {
+    const p = req.params as { id: string };
+    const { project } = await requireOwnUserProject(req, p.id);
+    const d = await projectDetail(project.id, { view: "table" });
+    return { items: (d as { items?: unknown[] }).items ?? [] };
+  });
+
+  app.post("/api/v1/user/projects/:id/items", async (req) => {
+    const p = req.params as { id: string };
+    const { user, project } = await requireOwnUserProject(req, p.id);
+    const b = (req.body || {}) as { type?: string; number?: number; title?: string; status?: string; repo?: string };
+    const item = await addProjectItem(project, b, async (ref) => {
+      // Proyek user mengumpulkan issue/PR dari repo mana pun yang bisa
+      // dibaca pemiliknya (publik, milik sendiri, atau kolaborator).
+      if (!ref || typeof ref !== "string" || !ref.includes("/")) {
+        throw badRequest("repo is required for a user project item (owner/name)");
+      }
+      const [owner, name] = ref.split("/", 2);
+      const { repo } = await requireRepoRead(req, owner, name);
+      return repo;
+    });
+    // J-4 (c): aturan label/closed/merged langsung diterapkan ke item baru.
+    await applyRulesToItem(project.id, item.id);
+    await auditLog(user.id, "user.project.item.add", "project", project.id, { item_id: item.id }, null, null);
+    return { item };
+  });
+
+  app.patch("/api/v1/user/projects/:id/items/:item", async (req) => {
+    const p = req.params as { id: string; item: string };
+    await requireOwnUserProject(req, p.id);
+    const b = (req.body || {}) as { status?: string; column?: string; title?: string; field_values?: Record<string, unknown>; position?: number };
+    return { item: await updateProjectItem(p.id, p.item, b) };
+  });
+
+  app.delete("/api/v1/user/projects/:id/items/:item", async (req) => {
+    const p = req.params as { id: string; item: string };
+    await requireOwnUserProject(req, p.id);
+    const { rowCount } = await pool.query("DELETE FROM project_items WHERE id=$1 AND project_id=$2", [p.item, p.id]);
+    if (!rowCount) throw notFound("project item not found");
+    return { ok: true };
+  });
+
+  app.post("/api/v1/user/projects/:id/fields", async (req) => {
+    const p = req.params as { id: string };
+    await requireOwnUserProject(req, p.id);
+    const b = (req.body || {}) as { name?: string; type?: string; options?: string[] };
+    if (!b.name) throw badRequest("name is required");
+    if (b.type && !["text", "number", "date", "single_select"].includes(b.type)) throw badRequest("invalid field type");
+    const { rows } = await pool.query(
+      "INSERT INTO project_fields (project_id, name, type, options) VALUES ($1,$2,$3,$4) RETURNING *",
+      [p.id, b.name, b.type || "text", JSON.stringify(b.options || [])],
+    );
+    return { field: rows[0] };
+  });
+
+  app.delete("/api/v1/user/projects/:id", async (req) => {
+    const p = req.params as { id: string };
+    const { user, project } = await requireOwnUserProject(req, p.id);
+    const { rowCount } = await pool.query(
+      "DELETE FROM projects WHERE id=$1 AND owner_id=$2 AND repo_id IS NULL AND org_id IS NULL",
+      [project.id, user.id],
+    );
+    if (!rowCount) throw notFound("project not found");
+    await auditLog(user.id, "user.project.delete", "project", project.id, { title: project.title }, null, null);
+    return { ok: true };
+  });
+
+  // ------------------------------------------------- automation rules (J-4) ---
+  // Satu namespace /api/v1/projects/:id/rules untuk ketiga level proyek
+  // (repo/org/user) — izin baca/tulis mengikuti level proyeknya.
+  app.get("/api/v1/projects/:id/rules", async (req) => {
+    const p = req.params as { id: string };
+    const project = await loadProjectRow(p.id);
+    await requireProjectRead(req, project);
+    return { rules: await listProjectRules(project.id) };
+  });
+
+  app.post("/api/v1/projects/:id/rules", async (req) => {
+    const p = req.params as { id: string };
+    const project = await loadProjectRow(p.id);
+    await requireProjectWrite(req, project);
+    const b = (req.body || {}) as { type?: string; config?: Record<string, unknown> };
+    if (!b.type) throw badRequest("type is required");
+    const config = b.config || {};
+    validateRuleConfig(b.type, config);
+    if (b.type === "auto_add") {
+      const repo = await resolveAutoAddRepo(config.repo);
+      if (!(await autoAddRepoInScope(project, repo))) {
+        throw badRequest(`repository ${String(config.repo)} is out of scope for this project`);
+      }
+    }
+    return { rule: await createProjectRule(project.id, b.type as RuleType, config) };
+  });
+
+  app.patch("/api/v1/projects/:id/rules/:ruleId", async (req) => {
+    const p = req.params as { id: string; ruleId: string };
+    const project = await loadProjectRow(p.id);
+    await requireProjectWrite(req, project);
+    const b = (req.body || {}) as { enabled?: boolean };
+    if (typeof b.enabled !== "boolean") throw badRequest("enabled (boolean) is required");
+    return { rule: await updateProjectRule(project.id, p.ruleId, { enabled: b.enabled }) };
+  });
+
+  app.delete("/api/v1/projects/:id/rules/:ruleId", async (req) => {
+    const p = req.params as { id: string; ruleId: string };
+    const project = await loadProjectRow(p.id);
+    await requireProjectWrite(req, project);
+    await deleteProjectRule(project.id, p.ruleId);
+    return { ok: true };
+  });
+
+  app.post("/api/v1/projects/:id/rules/run", async (req) => {
+    const p = req.params as { id: string };
+    const project = await loadProjectRow(p.id);
+    await requireProjectWrite(req, project);
+    return runProjectRules(project.id);
   });
 }

@@ -4,6 +4,7 @@ import { useApi } from '../lib/hooks';
 import { Button, Card, Empty, ErrorBox, Loading, PageTitle, timeAgo } from '../components/ui';
 import { repoUrl } from '../lib/router';
 import { OrgPage } from './Orgs';
+import { UserProjectsPage } from './Projects';
 
 export default function ProfilePage({ username, tab }: { username: string; tab: string }) {
   const me = getStoredUser();
@@ -59,6 +60,7 @@ export default function ProfilePage({ username, tab }: { username: string; tab: 
   const tabs = [
     { key: 'overview', label: 'Overview' },
     { key: 'repositories', label: 'Repositories' },
+    { key: 'projects', label: 'Projects' },
     { key: 'stars', label: 'Stars' },
     { key: 'followers', label: 'Followers' },
     { key: 'following', label: 'Following' },
@@ -120,6 +122,7 @@ export default function ProfilePage({ username, tab }: { username: string; tab: 
             </>
           )}
           {tab === 'repositories' && <RepoList repos={repoList} showPin={isOwnProfile} pinnedNames={pinnedNames} onTogglePin={togglePin} />}
+          {tab === 'projects' && <UserProjectsPage username={username} />}
           {tab === 'stars' && <StarList data={{ starred: (profile.data as { starred?: unknown } | null)?.starred ?? [] }} loading={profile.loading} error={null} reload={profile.reload} />}
           {tab === 'followers' && <UserList data={followers.data} loading={followers.loading} error={followers.error} reload={followers.reload} empty="No followers yet." />}
           {tab === 'following' && <UserList data={followingList.data} loading={followingList.loading} error={followingList.error} reload={followingList.reload} empty="Not following anyone yet." />}
