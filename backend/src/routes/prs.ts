@@ -12,7 +12,7 @@ import {
   badRequest, forbidden, notFound, requireAuth, requireRepoRead,
   requireRepoRole, nextNumber, notify, notifyMentions, notifyRepoWatchers, subscribe,
   logActivity, dispatchWebhooks, git, gitOk, refSha, refExists, repoBarePath, requireRepoInteract,
-  showFile, listTreeFiles, roleFor, ApiError, authorEmailForUser, type RepoRow,
+  showFile, listTreeFiles, roleFor, resolveRepo, ROLE_RANK, ApiError, authorEmailForUser, type RepoRow,
 } from "../collab-shared";
 import { closeIssuesFromMessage } from "./issues";
 import { triggerPullRequestRuns, triggerPushRuns, type TriggerRepo } from "../actions-trigger";
@@ -41,6 +41,101 @@ interface PrRow extends Record<string, unknown> {
   draft: boolean; base_branch: string; head_branch: string; head_sha: string | null;
   base_sha: string | null; mergeable: boolean | null; author_id: string;
   created_at: string; updated_at: string; merged_at: string | null;
+  /** P-9: NULL = head branch di repo yang sama (perilaku lama). */
+  head_repo_id?: string | null; head_repo_full_name?: string | null;
+}
+
+/** Label head ala GitHub: `user:branch` untuk PR lintas fork, nama branch saja untuk PR se-repo. */
+export function headLabel(row: PrRow): string {
+  if (row.head_repo_full_name) {
+    const owner = row.head_repo_full_name.split("/")[0] || "";
+    return owner ? `${owner}:${row.head_branch}` : row.head_branch;
+  }
+  return row.head_branch;
+}
+
+/**
+ * P-9 — parse spesifikasi head PR ala GitHub.
+ *
+ * Bentuk yang diterima:
+ *   - `feature`                    → branch di repo yang sama
+ *   - `user:feature`               → branch `feature` di fork milik `user`
+ *                                    (repo fork bernama sama dengan repo ini)
+ *   - head_repo=`owner/repo` + head=`feature` → fork eksplisit
+ *   - head_repo=`owner/repo` + head=`user:feature` → prefix harus cocok
+ *     dengan owner head_repo, bila tidak: error.
+ * Branch boleh mengandung `/`, tapi tidak `:` — pemisah hanya `:` pertama.
+ */
+export function parseHeadSpec(
+  head: string, headRepo?: string | null,
+): { branch: string; headOwner: string | null; headRepoRef: string | null } {
+  const colon = head.indexOf(":");
+  let headOwner: string | null = null;
+  let branch = head;
+  if (colon >= 0) {
+    // `:` pemisah owner:branch; branch git tidak boleh mengandung `:`
+    // (git check-ref-format), jadi `:` di posisi mana pun = pemisah.
+    headOwner = colon === 0 ? "" : head.slice(0, colon);
+    branch = head.slice(colon + 1);
+  }
+  if (!branch || branch.includes(":")) throw badRequest("head branch is required");
+  if (colon === 0) throw badRequest("head owner is required before ':'");
+  if (headRepo) {
+    const owner = headRepo.split("/")[0] || "";
+    if (headOwner && headOwner.toLowerCase() !== owner.toLowerCase()) {
+      throw badRequest(`head owner "${headOwner}" does not match head_repo "${headRepo}"`);
+    }
+    return { branch, headOwner: owner || null, headRepoRef: headRepo };
+  }
+  return { branch, headOwner, headRepoRef: headOwner ? `${headOwner}/${""}` : null };
+}
+
+/** Bare path sebuah RepoRow (fork maupun upstream). */
+function bareForRepo(repo: RepoRow): string {
+  return repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
+}
+
+/**
+ * P-9 — resolve repo head sebuah PR. Mengembalikan repo head + apakah
+ * ia fork (langsung atau berantai) dari `upstream`. Repo yang sama
+ * diterima sebagai head (PR se-repo, perilaku lama). Repo yang tidak
+ * berhubungan ditolak: GitHub hanya mengizinkan PR lintas repo dari
+ * fork — PR dari repo acak yang kebetulan punya commit sama tidak bisa
+ * dibuka ke upstream.
+ */
+export async function resolveHeadRepo(
+  upstream: RepoRow, spec: { branch: string; headOwner: string | null; headRepoRef: string | null },
+): Promise<{ headRepo: RepoRow; isFork: boolean }> {
+  if (!spec.headOwner && !spec.headRepoRef) return { headRepo: upstream, isFork: false };
+  const ref = spec.headRepoRef && spec.headRepoRef.endsWith("/")
+    ? `${spec.headOwner}/${upstream.name}`
+    : spec.headRepoRef || `${spec.headOwner}/${upstream.name}`;
+  const [owner, name] = ref.split("/");
+  if (!owner || !name) throw badRequest(`invalid head repository: ${ref}`);
+  let headRepo: RepoRow;
+  try {
+    headRepo = await resolveRepo(owner, name);
+  } catch {
+    throw badRequest(`head repository not found: ${ref}`);
+  }
+  if (headRepo.id === upstream.id) return { headRepo, isFork: false };
+  // Telusuri rantai forked_from (fork dari fork tetap sah) dengan CTE
+  // rekursif — satu query, tanpa N+1, tanpa butuh owner_name baris antara.
+  const { rows: chain } = await pool.query(
+    `WITH RECURSIVE up(id, forked_from) AS (
+       SELECT id, forked_from FROM repos WHERE id=$1
+       UNION ALL SELECT r.id, r.forked_from FROM repos r JOIN up ON up.forked_from = r.id
+     ) SELECT id FROM up WHERE id=$2`,
+    [headRepo.id, upstream.id],
+  );
+  if (chain.length) return { headRepo, isFork: true };
+  throw badRequest(`head repository ${ref} is not a fork of ${upstream.owner_name}/${upstream.name}`);
+}
+
+/** Fetch head branch fork ke dalam clone temp upstream sebagai `forkhead/<branch>`. */
+async function fetchForkHead(dir: string, forkBare: string, headBranch: string): Promise<string> {
+  await gitIn(dir, ["fetch", "--quiet", forkBare, `refs/heads/${headBranch}:refs/remotes/forkhead/${headBranch}`]);
+  return `forkhead/${headBranch}`;
 }
 
 async function prJson(repo: RepoRow, row: PrRow): Promise<Record<string, unknown>> {
@@ -52,7 +147,10 @@ async function prJson(repo: RepoRow, row: PrRow): Promise<Record<string, unknown
   return {
     id: row.id, number: row.number, title: row.title, body: row.body,
     state: row.state, draft: row.draft, base_branch: row.base_branch,
-    head_branch: row.head_branch, head_sha: row.head_sha, base_sha: row.base_sha,
+    head_branch: row.head_branch, head: headLabel(row),
+    head_repo_id: row.head_repo_id ?? null,
+    head_repo: row.head_repo_full_name ?? null,
+    head_sha: row.head_sha, base_sha: row.base_sha,
     mergeable: row.mergeable, author: author.rows[0]?.username || null,
     reviews: reviews.rows, merged_at: row.merged_at,
     created_at: row.created_at, updated_at: row.updated_at,
@@ -60,14 +158,30 @@ async function prJson(repo: RepoRow, row: PrRow): Promise<Record<string, unknown
   };
 }
 
-/** 3-dot diff: merge-base(base, head) ... head. */
-async function diff3dot(bare: string, base: string, head: string) {
-  const mb = await git(["merge-base", base, head], bare);
+/** 3-dot diff: merge-base(base, head) ... head. Bila headBare diberikan
+ *  dan berbeda dari bare (PR lintas fork), diff dihitung di clone temp
+ *  upstream setelah head fork di-fetch sebagai remote `forkhead` —
+ *  objek fork tidak pernah ditulis ke bare upstream sebelum merge. */
+async function diff3dot(bare: string, base: string, head: string, headBare?: string) {
+  if (headBare && headBare !== bare) {
+    return withTempClone(bare, async (dir) => {
+      await gitIn(dir, ["fetch", "--quiet", "origin"]);
+      const forkRef = await fetchForkHead(dir, headBare, head.replace(/^refs\/heads\//, ""));
+      const baseRef = `origin/${base.replace(/^refs\/heads\//, "")}`;
+      return diff3dotIn(dir, baseRef, forkRef);
+    });
+  }
+  return diff3dotIn(bare, base, head);
+}
+
+/** Inti diff 3-dot; `cwd` bisa bare repo maupun working clone. */
+async function diff3dotIn(cwd: string, base: string, head: string) {
+  const mb = await git(["merge-base", base, head], cwd);
   const baseSha = mb.stdout.trim();
-  const headSha = (await refSha(bare, head)) || head;
-  const num = await git(["diff", "--numstat", `${baseSha}...${head}`], bare).catch(() => ({ stdout: "", stderr: "" }));
+  const headSha = (await refSha(cwd, head)) || head;
+  const num = await git(["diff", "--numstat", `${baseSha}...${head}`], cwd).catch(() => ({ stdout: "", stderr: "" }));
   const files: { path: string; additions: number; deletions: number; status: string }[] = [];
-  const statusOut = await git(["diff", "--name-status", `${baseSha}...${head}`], bare).catch(() => ({ stdout: "", stderr: "" }));
+  const statusOut = await git(["diff", "--name-status", `${baseSha}...${head}`], cwd).catch(() => ({ stdout: "", stderr: "" }));
   const numMap = new Map<string, { a: number; d: number }>();
   for (const line of num.stdout.split("\n")) {
     const [a, d, f] = line.split("\t");
@@ -79,20 +193,24 @@ async function diff3dot(bare: string, base: string, head: string) {
     const n = numMap.get(f) || { a: 0, d: 0 };
     files.push({ path: f, additions: n.a, deletions: n.d, status: st });
   }
-  const commitsOut = await git(["log", "--format=%H%x00%an%x00%ae%x00%at%x00%s", `${baseSha}..${head}`], bare).catch(() => ({ stdout: "", stderr: "" }));
+  const commitsOut = await git(["log", "--format=%H%x00%an%x00%ae%x00%at%x00%s", `${baseSha}..${head}`], cwd).catch(() => ({ stdout: "", stderr: "" }));
   const commits = commitsOut.stdout.split("\n").filter(Boolean).map((line) => {
     const [sha, author, email, at, subject] = line.split("\x00");
     return { sha, author, email, date: new Date(Number(at) * 1000).toISOString(), subject };
   });
-  const diffText = await git(["diff", `${baseSha}...${head}`], bare).catch(() => ({ stdout: "", stderr: "" }));
+  const diffText = await git(["diff", `${baseSha}...${head}`], cwd).catch(() => ({ stdout: "", stderr: "" }));
   return { merge_base: baseSha, head_sha: headSha, files, commits, diff: diffText.stdout };
 }
 
-async function computeMergeable(bare: string, base: string, head: string): Promise<boolean | null> {
+async function computeMergeable(bare: string, base: string, head: string, headBare?: string): Promise<boolean | null> {
   try {
     return await withTempClone(bare, async (dir) => {
       await gitIn(dir, ["fetch", "--quiet", "origin"]);
-      const { stdout } = await gitIn(dir, ["merge-tree", "--write-tree", `origin/${base}`, `origin/${head}`]);
+      // PR lintas fork: head diambil dari bare fork, bukan origin.
+      const headRef = (headBare && headBare !== bare)
+        ? await fetchForkHead(dir, headBare, head)
+        : `origin/${head}`;
+      const { stdout } = await gitIn(dir, ["merge-tree", "--write-tree", `origin/${base}`, headRef]);
       const first = stdout.trim().split("\n")[0] || "";
       // merge-tree prints the tree OID, then "conflicted file info" if conflicts.
       return !stdout.includes("conflicted file info") && /^[0-9a-f]{40}$/.test(first);
@@ -151,6 +269,23 @@ export async function codeownersForFiles(
   return [...owners];
 }
 
+/** Bare repo head sebuah PR tersimpan (fork atau se-repo). */
+async function prHeadTarget(
+  repo: RepoRow, pr: PrRow,
+): Promise<{ headBare: string; isFork: boolean }> {
+  const upstreamBare = bareForRepo(repo);
+  if (!pr.head_repo_id) return { headBare: upstreamBare, isFork: false };
+  const { rows } = await pool.query(
+    `SELECT r.*, CASE WHEN r.org_id IS NULL THEN u.username ELSE o.slug END AS owner_name
+       FROM repos r LEFT JOIN users u ON u.id = r.owner_id LEFT JOIN orgs o ON o.id = r.org_id
+      WHERE r.id = $1`,
+    [pr.head_repo_id],
+  );
+  if (!rows.length) return { headBare: upstreamBare, isFork: false };
+  const headRepo = rows[0] as RepoRow;
+  return { headBare: bareForRepo(headRepo), isFork: true };
+}
+
 /** Check branch protection merge gates. Returns blocking reasons (empty = clear). */
 export async function mergeBlockers(
   repo: RepoRow, pr: PrRow, headSha: string | null,
@@ -192,6 +327,20 @@ export async function mergeBlockers(
       else if (latest.conclusion !== "success") blockers.push(`status checks failed for the head commit (${latest.conclusion})`);
     }
   }
+  // B-4: require_conversation_resolution — merge ditolak selama masih
+  // ada komentar PR yang belum resolved (pr_comments.resolved, migrasi
+  // 011). Review approve/request_changes bukan "percakapan": sudah
+  // ditangani require_reviews di atas.
+  if (prot.require_conversation_resolution) {
+    const { rows: unres } = await pool.query(
+      "SELECT count(*)::int AS c FROM pr_comments WHERE pr_id=$1 AND resolved=false",
+      [pr.id],
+    );
+    const n = Number(unres[0]?.c || 0);
+    if (n > 0) {
+      blockers.push(`${n} unresolved conversation${n === 1 ? "" : "s"} — resolve them before merging`);
+    }
+  }
   return blockers;
 }
 
@@ -214,25 +363,43 @@ export function registerPrRoutes(app: FastifyInstance): void {
   app.post("/api/v1/repos/:owner/:repo/pulls", async (req) => {
     const p = req.params as { owner: string; repo: string };
     const { repo, user } = await requireRepoInteract(req, p.owner, p.repo);
-    const b = (req.body || {}) as { base?: string; head?: string; title?: string; body?: string; draft?: boolean };
+    const b = (req.body || {}) as { base?: string; head?: string; head_repo?: string; title?: string; body?: string; draft?: boolean };
     if (!b.base || !b.head || !b.title) throw badRequest("base, head and title are required");
+    // P-9: head boleh `branch` (se-repo), `user:branch`, atau
+    // head_repo=`owner/repo` + branch. Head repo harus fork dari repo ini.
+    const spec = parseHeadSpec(b.head, b.head_repo || null);
+    const { headRepo, isFork } = await resolveHeadRepo(repo, spec);
+    if (isFork) {
+      // Fork privat yang bukan milik pembuka PR tidak boleh dibaca —
+      // oracle: jawab 404 seperti repo tak ada.
+      const headRole = await roleFor(user.id, headRepo);
+      if (headRepo.visibility !== "public" && !headRole) throw notFound(`head repository not found: ${headRepo.owner_name}/${headRepo.name}`);
+    }
     const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
+    const headBare = bareForRepo(headRepo);
     if (!(await refExists(bare, `refs/heads/${b.base}`))) throw badRequest(`base branch not found: ${b.base}`);
-    if (!(await refExists(bare, `refs/heads/${b.head}`))) throw badRequest(`head branch not found: ${b.head}`);
-    if (b.base === b.head) throw badRequest("base and head must differ");
-    const headSha = await refSha(bare, `refs/heads/${b.head}`);
+    if (!(await refExists(headBare, `refs/heads/${spec.branch}`))) {
+      throw badRequest(isFork
+        ? `head branch not found in fork ${headRepo.owner_name}/${headRepo.name}: ${spec.branch}`
+        : `head branch not found: ${spec.branch}`);
+    }
+    if (!isFork && b.base === spec.branch) throw badRequest("base and head must differ");
+    const headSha = await refSha(headBare, `refs/heads/${spec.branch}`);
     const baseSha = await refSha(bare, `refs/heads/${b.base}`);
     const n = await nextNumber("prs", repo.id);
     const { rows } = await pool.query(
-      `INSERT INTO prs (repo_id, number, title, body, draft, base_branch, head_branch, head_sha, base_sha, author_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
-      [repo.id, n, b.title, b.body || "", !!b.draft, b.base, b.head, headSha, baseSha, user.id],
+      `INSERT INTO prs (repo_id, number, title, body, draft, base_branch, head_branch, head_sha, base_sha, author_id, head_repo_id, head_repo_full_name)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
+      [repo.id, n, b.title, b.body || "", !!b.draft, b.base, spec.branch, headSha, baseSha, user.id,
+       isFork ? headRepo.id : null, isFork ? `${headRepo.owner_name}/${headRepo.name}` : null],
     );
     const pr = rows[0] as PrRow;
     // CODEOWNERS: auto-request review from owners of changed paths.
     try {
-      const d = await diff3dot(bare, `refs/heads/${b.base}`, `refs/heads/${b.head}`);
-      const owners = await codeownersForFiles(bare, `refs/heads/${b.head}`, d.files.map((f) => f.path));
+      const d = await diff3dot(bare, `refs/heads/${b.base}`, `refs/heads/${spec.branch}`, isFork ? headBare : undefined);
+      // CODEOWNERS dibaca dari head: se-repo dari bare upstream, fork
+      // dari bare fork (showFile butuh bare yang benar).
+      const owners = await codeownersForFiles(headBare, `refs/heads/${spec.branch}`, d.files.map((f) => f.path));
       for (const name of owners) {
         const u = await pool.query("SELECT id FROM users WHERE lower(username)=lower($1)", [name]);
         if (u.rows.length && u.rows[0].id !== user.id) {
@@ -254,7 +421,7 @@ export function registerPrRoutes(app: FastifyInstance): void {
     await dispatchWebhooks(repo.id, "pull_request", { action: "opened", pull_request: await prJson(repo, pr), repository: `${repo.owner_name}/${repo.name}` });
     // Actions: PR dibuka = event pull_request (opened). Best-effort —
     // kegagalan trigger tidak boleh menggagalkan pembuatan PR.
-    await triggerPullRequestRuns({ repo: triggerRepoOf(repo), number: n, baseBranch: b.base, headBranch: b.head, headSha: headSha || "", action: "opened", actorId: user.id }).catch(() => undefined);
+    await triggerPullRequestRuns({ repo: triggerRepoOf(repo), number: n, baseBranch: b.base, headBranch: spec.branch, headSha: headSha || "", action: "opened", actorId: user.id }).catch(() => undefined);
     return { pull: await prJson(repo, pr) };
   });
 
@@ -265,8 +432,9 @@ export function registerPrRoutes(app: FastifyInstance): void {
     if (!rows.length) throw notFound("pull request not found");
     const pr = rows[0] as PrRow;
     const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
-    const d = await diff3dot(bare, `refs/heads/${pr.base_branch}`, `refs/heads/${pr.head_branch}`);
-    const mergeable = await computeMergeable(bare, pr.base_branch, pr.head_branch);
+    const { headBare } = await prHeadTarget(repo, pr);
+    const d = await diff3dot(bare, `refs/heads/${pr.base_branch}`, `refs/heads/${pr.head_branch}`, headBare);
+    const mergeable = await computeMergeable(bare, pr.base_branch, pr.head_branch, headBare);
     if (mergeable !== pr.mergeable) {
       await pool.query("UPDATE prs SET mergeable=$1 WHERE id=$2", [mergeable, pr.id]);
       pr.mergeable = mergeable;
@@ -314,6 +482,35 @@ export function registerPrRoutes(app: FastifyInstance): void {
     return { comment: { ...c[0], author: user.username } };
   });
 
+  // B-4 — Resolve/Unresolve percakapan PR ala GitHub. Yang boleh:
+  // penulis komentar, penulis PR, atau peran Write ke atas. Tanpa ini
+  // require_conversation_resolution tidak bisa dipenuhi dari UI/API.
+  app.post("/api/v1/repos/:owner/:repo/pulls/:n/comments/:id/resolve", async (req) => {
+    const p = req.params as { owner: string; repo: string; n: string; id: string };
+    const { repo, user, role } = await requireRepoInteract(req, p.owner, p.repo);
+    const b = (req.body || {}) as { resolved?: boolean };
+    const resolved = b.resolved !== false;
+    const { rows } = await pool.query("SELECT * FROM prs WHERE repo_id=$1 AND number=$2", [repo.id, Number(p.n)]);
+    if (!rows.length) throw notFound("pull request not found");
+    const pr = rows[0] as PrRow;
+    const { rows: c } = await pool.query(
+      "SELECT * FROM pr_comments WHERE id=$1 AND pr_id=$2", [p.id, pr.id],
+    );
+    if (!c.length) throw notFound("pull request comment not found");
+    const comment = c[0];
+    const canResolve = comment.author_id === user.id || pr.author_id === user.id
+      || (role && (ROLE_RANK[role] ?? 0) >= ROLE_RANK.Write);
+    if (!canResolve) throw forbidden("only the comment author, the pull request author, or a user with Write access can resolve this conversation");
+    const { rows: u } = await pool.query(
+      `UPDATE pr_comments SET resolved=$1, resolved_by=$2, resolved_at=$3 WHERE id=$4 RETURNING *`,
+      [resolved, resolved ? user.id : null, resolved ? new Date().toISOString() : null, p.id],
+    );
+    await logActivity(repo.id, user.id, resolved ? "pr_comment_resolved" : "pr_comment_unresolved",
+      `PR #${pr.number} comment ${resolved ? "resolved" : "reopened"}`, { number: pr.number });
+    const author = await pool.query("SELECT username FROM users WHERE id=$1", [comment.author_id]);
+    return { comment: { ...u[0], author: author.rows[0]?.username || null } };
+  });
+
   app.post("/api/v1/repos/:owner/:repo/pulls/:n/merge", async (req) => {
     const p = req.params as { owner: string; repo: string; n: string };
     const { repo, user } = await requireRepoRole(req, p.owner, p.repo, "Write");
@@ -326,10 +523,11 @@ export function registerPrRoutes(app: FastifyInstance): void {
     if (pr.state !== "open") throw badRequest(`pull request is ${pr.state}, not open`);
     if (pr.draft) throw badRequest("draft pull requests cannot be merged");
     const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
-    const headSha = await refSha(bare, `refs/heads/${pr.head_branch}`);
+    const { headBare, isFork } = await prHeadTarget(repo, pr);
+    const headSha = await refSha(headBare, `refs/heads/${pr.head_branch}`);
     const blockers = await mergeBlockers(repo, pr, headSha);
     if (blockers.length) throw new ApiError(409, `merge blocked: ${blockers.join("; ")}`);
-    const mergeable = await computeMergeable(bare, pr.base_branch, pr.head_branch);
+    const mergeable = await computeMergeable(bare, pr.base_branch, pr.head_branch, headBare);
     if (mergeable === false) throw new ApiError(409, "merge conflicts: resolve conflicts before merging");
 
     const authorName = user.username;
@@ -345,17 +543,22 @@ export function registerPrRoutes(app: FastifyInstance): void {
         await gitIn(dir, ["config", "user.email", authorEmail]);
         await gitIn(dir, ["checkout", pr.base_branch]);
         await gitIn(dir, ["pull", "--quiet", "origin", pr.base_branch]).catch(() => undefined);
+        // P-9: head fork di-fetch dari bare fork sebagai forkhead/<branch>;
+        // objek fork masuk ke upstream HANYA lewat push hasil merge ini.
+        const headRef = isFork
+          ? await fetchForkHead(dir, headBare, pr.head_branch)
+          : `origin/${pr.head_branch}`;
         if (method === "merge") {
-          await gitIn(dir, ["merge", "--no-ff", "-m", b.message || `Merge pull request #${pr.number} from ${pr.head_branch}`, `origin/${pr.head_branch}`]);
+          await gitIn(dir, ["merge", "--no-ff", "-m", b.message || `Merge pull request #${pr.number} from ${headLabel(pr)}`, headRef]);
         } else if (method === "squash") {
-          await gitIn(dir, ["merge", "--squash", `origin/${pr.head_branch}`]);
+          await gitIn(dir, ["merge", "--squash", headRef]);
           await gitIn(dir, ["commit", "-m", b.message || `${pr.title} (#${pr.number})`]);
         } else {
           // rebase: replay head commits onto base, then fast-forward base.
-          await gitIn(dir, ["checkout", pr.head_branch]);
+          await gitIn(dir, ["checkout", "-b", "pr-head", headRef]);
           await gitIn(dir, ["rebase", pr.base_branch]);
           await gitIn(dir, ["checkout", pr.base_branch]);
-          await gitIn(dir, ["merge", "--ff-only", pr.head_branch]);
+          await gitIn(dir, ["merge", "--ff-only", "pr-head"]);
         }
         const { stdout: logOut } = await gitIn(dir, ["log", "--format=%B%x1e", `origin/${pr.base_branch}..HEAD`]);
         mergedMessages = logOut;
@@ -439,6 +642,11 @@ export function registerPrRoutes(app: FastifyInstance): void {
     if (!rows.length) throw notFound("pull request not found");
     const pr = rows[0] as PrRow;
     if (pr.state !== "open") throw badRequest("pull request is not open");
+    // P-9: PR lintas fork tidak bisa di-resolve dari upstream — branch
+    // head tinggal di fork dan hanya pemilik fork yang boleh menulis ke
+    // sana (GitHub: "Allow edits from maintainers" tidak diimplementasi
+    // di sini). Dorong perbaikan ke fork, bukan ke upstream.
+    if (pr.head_repo_id) throw badRequest("cannot resolve conflicts for a cross-fork pull request from the upstream repository — push the fix to the fork instead");
     const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
     const newSha = await withTempClone(bare, async (dir) => {
       await gitIn(dir, ["config", "user.name", user.username]);
@@ -515,8 +723,9 @@ export function registerPrRoutes(app: FastifyInstance): void {
     if (!rows.length) throw notFound("pull request not found");
     const pr = rows[0] as PrRow;
     const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
-    const d = await diff3dot(bare, `refs/heads/${pr.base_branch}`, `refs/heads/${pr.head_branch}`);
-    const owners = await codeownersForFiles(bare, `refs/heads/${pr.head_branch}`, d.files.map((f) => f.path));
+    const { headBare } = await prHeadTarget(repo, pr);
+    const d = await diff3dot(bare, `refs/heads/${pr.base_branch}`, `refs/heads/${pr.head_branch}`, headBare);
+    const owners = await codeownersForFiles(headBare, `refs/heads/${pr.head_branch}`, d.files.map((f) => f.path));
     return { codeowners: owners };
   });
 }

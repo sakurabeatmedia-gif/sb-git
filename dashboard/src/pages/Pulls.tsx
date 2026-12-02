@@ -56,6 +56,12 @@ export function NewPullPage({ owner, repo }: { owner: string; repo: string }) {
   const [draft, setDraft] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  // P-9: head repo — repo ini sendiri (default) atau salah satu fork-nya.
+  // Daftar fork dari GET /forks (repoJson membawa full_name "owner/repo").
+  const forksRes = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/forks`), []);
+  const forks = listOf<Record<string, unknown>>(forksRes.data);
+  const [headRepo, setHeadRepo] = useState('');
+  const headRepoFull = headRepo || `${owner}/${repo}`;
   // Template PR ala GitHub (ronde 6, P2-A / D-2): bila repo punya file
   // .github/PULL_REQUEST_TEMPLATE*, isinya dipakai mengisi badan PR —
   // otomatis bila hanya ada satu, pemilih bila ada beberapa.
@@ -68,8 +74,8 @@ export function NewPullPage({ owner, repo }: { owner: string; repo: string }) {
     setTplApplied(templates[0].path);
   }, [templates, tplApplied]);
   const compare = useApi(
-    () => head ? api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/git/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`) : Promise.resolve(null),
-    [base, head],
+    () => head && !headRepo ? api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/git/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`) : Promise.resolve(null),
+    [base, head, headRepo],
   );
 
   async function submit(e: React.FormEvent) {
@@ -77,7 +83,9 @@ export function NewPullPage({ owner, repo }: { owner: string; repo: string }) {
     setBusy(true);
     setError('');
     try {
-      const r = await api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/pulls`, { body: { base, head, title, body, draft } });
+      // P-9: bila head repo adalah fork, kirim head_repo="owner/repo"
+      // (boleh juga menulis head "user:branch" — backend menerima keduanya).
+      const r = await api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/pulls`, { body: { base, head, ...(headRepo ? { head_repo: headRepo } : {}), title, body, draft } });
       const created = unwrap<PullRequest>(r, 'pull');
       if (!created?.number) throw new Error('Pull request created, but the server did not return its number.');
       navigate(`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${created.number}`);
@@ -90,8 +98,18 @@ export function NewPullPage({ owner, repo }: { owner: string; repo: string }) {
         <form onSubmit={submit} className="space-y-4">
           <div className="flex gap-2">
             <label className="block flex-1 text-sm"><span className="mb-1 block">Base</span><Input value={base} onChange={(e) => setBase(e.target.value)} required /></label>
-            <label className="block flex-1 text-sm"><span className="mb-1 block">Head</span><Input value={head} onChange={(e) => setHead(e.target.value)} required placeholder="feature-branch" /></label>
+            <label className="block flex-1 text-sm"><span className="mb-1 block">Head repository</span>
+              <Select value={headRepo} onChange={(e) => setHeadRepo(e.target.value)}>
+                <option value="">{owner}/{repo} (this repository)</option>
+                {forks.map((f) => {
+                  const full = String(f.full_name ?? '');
+                  return <option key={full} value={full}>{full} (fork)</option>;
+                })}
+              </Select>
+            </label>
+            <label className="block flex-1 text-sm"><span className="mb-1 block">Head branch</span><Input value={head} onChange={(e) => setHead(e.target.value)} required placeholder="feature-branch" /></label>
           </div>
+          <p className="text-xs text-[#7d8590]">Comparing {base} ← {headRepoFull}:{head || '…'}{headRepo ? ' (cross-fork pull request)' : ''}</p>
           {compare.data && (
             <Card className="max-h-48 overflow-auto p-3">
               <pre className="whitespace-pre-wrap text-xs">{JSON.stringify(compare.data, null, 2)}</pre>
@@ -135,6 +153,20 @@ export function PullDetailPage({ owner, repo, number }: { owner: string; repo: s
   const prComments: IssueComment[] = Array.isArray((pr.data as { comments?: unknown } | null)?.comments)
     ? (pr.data as { comments: IssueComment[] }).comments
     : [];
+  // B-4: merge_blockers dari GET /pulls/:number (termasuk blocker
+  // percakapan belum resolved) — sebelumnya tidak ditampilkan.
+  const mergeBlockers: string[] = Array.isArray((pr.data as { merge_blockers?: unknown } | null)?.merge_blockers)
+    ? (pr.data as { merge_blockers: string[] }).merge_blockers
+    : [];
+
+  async function resolveComment(id: string | undefined, resolved: boolean) {
+    if (!id) return;
+    try {
+      await api(`/api/v1/repos/${owner}/${repo}/pulls/${number}/comments/${id}/resolve`, { body: { resolved } });
+      setMsg(resolved ? 'Conversation resolved.' : 'Conversation reopened.');
+      pr.reload();
+    } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
+  }
 
   async function review(e: React.FormEvent) {
     e.preventDefault();
@@ -211,13 +243,23 @@ export function PullDetailPage({ owner, repo, number }: { owner: string; repo: s
               </Card>
               <h3 className="mb-2 mt-6 text-base font-semibold">Comments ({prComments.length})</h3>
               <ul className="space-y-3">
-                {prComments.map((c, i) => (
+                {prComments.map((c, i) => {
+                  const resolved = (c as IssueComment & { resolved?: boolean }).resolved === true;
+                  return (
                   <Card key={String(c.id ?? i)} className="p-4">
-                    <p className="text-xs text-[#7d8590]">{c.author ?? c.user ?? ''} · {timeAgo(c.created_at)}</p>
+                    <p className="text-xs text-[#7d8590]">{c.author ?? c.user ?? ''} · {timeAgo(c.created_at)}{resolved ? ' · Resolved' : ''}</p>
                     <div className="mt-1"><Markdown source={c.body} /></div>
-                    <Reactions owner={owner} repo={repo} subjectType="pr_comment" subjectId={c.id ? String(c.id) : null} />
+                    <div className="mt-2 flex items-center gap-2">
+                      <Reactions owner={owner} repo={repo} subjectType="pr_comment" subjectId={c.id ? String(c.id) : null} />
+                      {me && p.state === 'open' && (
+                        <Button variant="ghost" onClick={() => resolveComment(c.id ? String(c.id) : undefined, !resolved)}>
+                          {resolved ? 'Reopen conversation' : 'Resolve conversation'}
+                        </Button>
+                      )}
+                    </div>
                   </Card>
-                ))}
+                  );
+                })}
                 {prComments.length === 0 && <li className="text-sm text-[#7d8590]">No comments yet.</li>}
               </ul>
             </>
@@ -277,7 +319,14 @@ export function PullDetailPage({ owner, repo, number }: { owner: string; repo: s
             {mergeable === false && (
               <p className="mt-1 text-sm text-[#f85149]">Cannot merge: {blocked ?? 'merge conflicts or failing checks'}. Resolve conflicts first (see below).</p>
             )}
-            {mergeable === true && <p className="mt-1 text-sm text-[#3fb950]">No conflicts. This branch can be merged.</p>}
+            {mergeBlockers.length > 0 && (
+              <ul className="mt-2 space-y-1">
+                {mergeBlockers.map((b, i) => (
+                  <li key={i} className="text-sm text-[#f85149]">Merge blocked: {b}</li>
+                ))}
+              </ul>
+            )}
+            {mergeable === true && mergeBlockers.length === 0 && <p className="mt-1 text-sm text-[#3fb950]">No conflicts. This branch can be merged.</p>}
             {me ? (
               <div className="mt-3 space-y-2">
                 <Select value={mergeMethod} onChange={(e) => setMergeMethod(e.target.value as typeof mergeMethod)} className="w-full">
