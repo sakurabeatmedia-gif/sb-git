@@ -346,11 +346,15 @@ function EnvironmentsSection({ owner, repo }: { owner: string; repo: string }) {
 }
 
 type PagesSource = 'gh-pages' | 'docs';
-type DomainStatus = 'pending' | 'verified' | 'active';
+// Raw status values the API may return: the original contract used
+// pending/verified/active; the automatic-provisioning flow expands that to
+// unverified / waiting-for-certificate / active / failed (+ reason).
+type DomainStatus = 'pending' | 'verified' | 'active' | 'unverified' | 'waiting_certificate' | 'certificate_pending' | 'failed';
 
 interface CustomDomain {
   domain: string;
   status: DomainStatus;
+  reason?: string;
   created_at?: string;
 }
 
@@ -363,19 +367,48 @@ interface PagesSettings {
 interface DomainVerification {
   method?: string;
   instructions?: string | string[];
+  /** CNAME target the system asks the domain to point at, when provided. */
+  target?: string;
 }
 
 interface AddDomainResponse {
   domain: string;
   status: DomainStatus;
+  reason?: string;
   verification?: DomainVerification;
 }
 
-const DOMAIN_STATUS_COLORS: Record<DomainStatus, string> = {
-  pending: '#d29922',
-  verified: '#58a6ff',
-  active: '#3fb950',
+/** The four user-facing domain states: unverified / waiting for the
+ * certificate / active / failed (with a reason). */
+type DomainState = 'unverified' | 'waiting' | 'active' | 'failed';
+
+function normalizeDomainStatus(status: string): DomainState {
+  switch (status) {
+    case 'active': return 'active';
+    case 'failed': case 'error': return 'failed';
+    case 'verified': case 'waiting_certificate': case 'certificate_pending': case 'provisioning': case 'issuing': return 'waiting';
+    default: return 'unverified'; // pending, unverified, or anything unknown
+  }
+}
+
+const DOMAIN_STATE_LABELS: Record<DomainState, string> = {
+  unverified: 'Belum terverifikasi',
+  waiting: 'Menunggu sertifikat',
+  active: 'Aktif',
+  failed: 'Gagal',
 };
+
+const DOMAIN_STATE_COLORS: Record<DomainState, string> = {
+  unverified: '#d29922',
+  waiting: '#58a6ff',
+  active: '#3fb950',
+  failed: '#f85149',
+};
+
+/** Hostname-safe slug for the automatic wildcard Pages address. */
+function slugPart(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'repo';
+}
 
 function PagesSection({ owner, repo }: { owner: string; repo: string }) {
   const base = `/api/v1/repos/${owner}/${repo}/settings`;
@@ -407,7 +440,11 @@ function PagesSection({ owner, repo }: { owner: string; repo: string }) {
   const domains = domainsFromList.length > 0
     ? domainsFromList
     : (res.data?.pages.custom_domains ?? []);
-  const activeDomain = domains.find((d) => d.status === 'active');
+
+  // Automatic wildcard address: every repo gets one, no setup needed.
+  // Served by the single *.pages.sbmedia.my.id certificate.
+  const wildcardHost = `${slugPart(owner)}-${slugPart(repo)}.pages.sbmedia.my.id`;
+  const wildcardUrl = `https://${wildcardHost}`;
 
   function reloadAll() {
     res.reload();
@@ -437,7 +474,7 @@ function PagesSection({ owner, repo }: { owner: string; repo: string }) {
     try {
       const created = await api<AddDomainResponse>(`${base}/domains`, { body: { domain } });
       setNewDomain('');
-      setOkMsg(`Domain ${created.domain ?? domain} added (status: ${created.status ?? 'pending'}).`);
+      setOkMsg(`Domain ${created.domain ?? domain} added (status: ${DOMAIN_STATE_LABELS[normalizeDomainStatus(created.status ?? 'pending')]}).`);
       if (created.verification) {
         setLastVerification({ domain: created.domain ?? domain, verification: created.verification });
       }
@@ -465,7 +502,13 @@ function PagesSection({ owner, repo }: { owner: string; repo: string }) {
     <div className="max-w-2xl space-y-4">
       <Card className="p-5">
         <h2 className="mb-2 text-base font-semibold">Pages &amp; Domain Custom</h2>
-        <p className="mb-3 text-sm text-[#7d8590]">Static site served from the gh-pages branch or the /docs folder, at /pages/{owner}/{repo}/ — or on your own domain below.</p>
+        <p className="mb-2 text-sm text-[#7d8590]">Static site served from the gh-pages branch or the /docs folder. Every repository automatically gets its own address — no setup needed:</p>
+        <p className="mb-3 text-sm">
+          <a href={wildcardUrl} target="_blank" rel="noreferrer">{wildcardUrl}</a>
+          <span className="text-[#7d8590]"> (also reachable at </span>
+          <a href={`/pages/${owner}/${repo}/`} target="_blank" rel="noreferrer">/pages/{owner}/{repo}/</a>
+          <span className="text-[#7d8590]">)</span>
+        </p>
         {res.loading && <Loading />}
         {res.error && <ErrorBox err={res.error} onRetry={reloadAll} />}
         {res.data && (
@@ -485,18 +528,6 @@ function PagesSection({ owner, repo }: { owner: string; repo: string }) {
         )}
         {msg && <p className="mt-3 text-sm text-[#f85149]">{msg}</p>}
         {okMsg && <p className="mt-3 text-sm text-[#3fb950]">{okMsg}</p>}
-        {res.data?.pages.enabled && (
-          <p className="mt-3 text-sm">
-            Published at{' '}
-            <a href={`/pages/${owner}/${repo}/`} target="_blank" rel="noreferrer">/pages/{owner}/{repo}/</a>
-            {activeDomain && (
-              <>
-                {' '}·{' '}
-                <a href={`https://${activeDomain.domain}`} target="_blank" rel="noreferrer">https://{activeDomain.domain}</a>
-              </>
-            )}
-          </p>
-        )}
       </Card>
 
       <Card className="p-5">
@@ -506,21 +537,29 @@ function PagesSection({ owner, repo }: { owner: string; repo: string }) {
           <p className="text-sm text-[#7d8590]">Could not load the domain list ({domainsRes.error.message}). The list below comes from the Pages settings instead.</p>
         )}
         <ul className="space-y-2">
-          {domains.map((d) => (
-            <li key={d.domain} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#30363d] p-3 text-sm">
-              <span>
-                <span className="font-mono text-xs">{d.domain}</span>{' '}
-                <Badge color={DOMAIN_STATUS_COLORS[d.status] ?? '#7d8590'}>{d.status}</Badge>
-                {d.created_at && <span className="ml-2 text-xs text-[#7d8590]">added {d.created_at.slice(0, 10)}</span>}
-              </span>
-              <Button
-                variant={confirmDelete === d.domain ? 'danger' : 'ghost'}
-                onClick={() => removeDomain(d.domain)}
-              >
-                {confirmDelete === d.domain ? 'Click again to confirm removal' : 'Remove'}
-              </Button>
-            </li>
-          ))}
+          {domains.map((d) => {
+            const state = normalizeDomainStatus(d.status);
+            return (
+              <li key={d.domain} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#30363d] p-3 text-sm">
+                <span>
+                  {state === 'active' ? (
+                    <a href={`https://${d.domain}`} target="_blank" rel="noreferrer" className="font-mono text-xs">{d.domain}</a>
+                  ) : (
+                    <span className="font-mono text-xs">{d.domain}</span>
+                  )}{' '}
+                  <Badge color={DOMAIN_STATE_COLORS[state]}>{DOMAIN_STATE_LABELS[state]}</Badge>
+                  {state === 'failed' && d.reason && <span className="ml-2 text-xs text-[#f85149]">{d.reason}</span>}
+                  {d.created_at && <span className="ml-2 text-xs text-[#7d8590]">added {d.created_at.slice(0, 10)}</span>}
+                </span>
+                <Button
+                  variant={confirmDelete === d.domain ? 'danger' : 'ghost'}
+                  onClick={() => removeDomain(d.domain)}
+                >
+                  {confirmDelete === d.domain ? 'Click again to confirm removal' : 'Remove'}
+                </Button>
+              </li>
+            );
+          })}
           {domains.length === 0 && !domainsRes.loading && (
             <li className="text-sm text-[#7d8590]">No custom domain yet. Add one below to serve this Pages site on your own domain.</li>
           )}
@@ -542,6 +581,9 @@ function PagesSection({ owner, repo }: { owner: string; repo: string }) {
             {lastVerification.verification.method && (
               <p className="mt-1 text-xs text-[#7d8590]">Method: {lastVerification.verification.method}</p>
             )}
+            {lastVerification.verification.target && (
+              <p className="mt-1">Point your domain at (CNAME target): <code>{lastVerification.verification.target}</code></p>
+            )}
             {typeof lastVerification.verification.instructions === 'string' && (
               <p className="mt-1 whitespace-pre-wrap">{lastVerification.verification.instructions}</p>
             )}
@@ -556,13 +598,21 @@ function PagesSection({ owner, repo }: { owner: string; repo: string }) {
         <div className="mt-4 rounded-md border border-[#30363d] p-3 text-sm">
           <p className="font-semibold">DNS setup</p>
           <p className="mt-1 text-[#7d8590]">
-            At your DNS provider, create a <code>CNAME</code> record pointing your domain to{' '}
-            <code className="text-[#e6edf3]">git.sbmedia.my.id</code> (for example, host <code>docs</code> →{' '}
-            <code className="text-[#e6edf3]">git.sbmedia.my.id</code> for docs.example.com). The domain stays{' '}
-            <em>pending</em> until DNS propagates and SB Git verifies it, then it becomes{' '}
-            <em>active</em>. Apex domains (example.com without a subdomain) cannot use CNAME — use an{' '}
-            <code>ALIAS</code> record to git.sbmedia.my.id if your provider supports it, or point a{' '}
-            <code>www</code> subdomain instead.
+            {lastVerification
+              ? 'Follow the verification instructions above when the system provides them. Otherwise, use the generic setup below.'
+              : 'Point your domain at this site with a '}
+            {!lastVerification && (
+              <>
+                <code>CNAME</code> record to <code className="text-[#e6edf3]">{wildcardHost}</code> (for example,
+                host <code>docs</code> → <code className="text-[#e6edf3]">{wildcardHost}</code> for
+                docs.example.com). SB Git then verifies the DNS record and issues the HTTPS certificate
+                automatically — nothing needs to be added by hand anywhere else. While the certificate is
+                being issued the domain shows “Menunggu sertifikat”; once it is live it shows “Aktif”.
+                If verification fails it shows “Gagal” with the reason. Apex domains (example.com without
+                a subdomain) cannot use CNAME — use an <code>ALIAS</code> record
+                to {wildcardHost} if your provider supports it, or point a <code>www</code> subdomain instead.
+              </>
+            )}
           </p>
         </div>
       </Card>
