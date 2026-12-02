@@ -357,6 +357,26 @@ export async function roleFor(userId: string | null, repo: RepoRow): Promise<str
       for (const r of t.rows) {
         if (!best || ROLE_RANK[r.permission] > ROLE_RANK[best]) best = r.permission;
       }
+      // Baris collaborator eksplisit JUGA berlaku untuk anggota org
+      // (jalur migrasi 3b: pembuat repo org yang didemosi lalu diberi
+      // Admin eksplisit — lihat settings.ts). Sebelum perbaikan ini
+      // cabang anggota org langsung return di sini dan TIDAK PERNAH
+      // membaca collaborators, sehingga Admin eksplisit itu mati di
+      // semua route collab (requireRepoRole/requireRepoRoleOr404:
+      // settings, webhooks, branch protection, dll. — pembuat
+      // mendapat 404/403) padahal PATCH/DELETE repos.ts — yang memakai
+      // collaboratorRole langsung — menerimanya. Ambil yang tertinggi
+      // dari tim vs collaborator, sama seperti canReadRepoAsync/
+      // canWriteRepo di util.ts yang selalu mengecek keduanya.
+      // Pencabutan saat keluar org tetap berlaku: revokeOrgAccess
+      // (orgs.ts) menghapus baris collaborators itu, jadi mantan
+      // anggota tidak bisa memakai jalur ini lagi.
+      const c = await pool.query(
+        "SELECT role FROM collaborators WHERE repo_id = $1 AND user_id = $2",
+        [repo.id, userId],
+      );
+      const collabRole = c.rows.length ? (c.rows[0].role as string) : null;
+      if (collabRole && best && ROLE_RANK[collabRole] > ROLE_RANK[best]) best = collabRole;
       return best;
     }
   }
