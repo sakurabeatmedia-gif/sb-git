@@ -88,10 +88,20 @@ export function registerGitRoutes(app: FastifyInstance): void {
     const service = query.service || "";
     const isPush =
       kind === "receive-pack" || service === "git-receive-pack";
-    const isRead =
-      kind === "upload-pack" || service === "git-upload-pack" || kind === "info-refs";
 
     const user = await gitAuth(req);
+    // Aturan oracle repo privat (Tim SB Git Lanjutan, 3a) — sama seperti
+    // loadRepoOr404 di routes/repos.ts: siapa pun yang tidak berhak
+    // MEMBACA repo mendapat 404 "Repository not found", tanpa header
+    // WWW-Authenticate, baik anon maupun login. 401/403 di sini dulu
+    // mengonfirmasi keberadaan repo privat hanya dari statusnya.
+    // Perilaku ini sama dengan GitHub (clone repo privat tanpa akses
+    // menjawab 404). 403/401 tetap dipakai bila pemanggil SUDAH bisa
+    // membaca repo tapi tidak boleh menulis: di sana keberadaan repo
+    // sudah sah diketahui, jadi bukan oracle lagi.
+    if (!(await canReadRepoAsync(user, repo))) {
+      return reply.code(404).send({ error: "Repository not found" });
+    }
     if (isPush) {
       if (!user) {
         reply.header("WWW-Authenticate", 'Basic realm="SB Git"');
@@ -99,14 +109,6 @@ export function registerGitRoutes(app: FastifyInstance): void {
       }
       if (!(await canWriteRepo(user, repo))) {
         return reply.code(403).send({ error: "You do not have Write access to this repository" });
-      }
-    } else if (isRead) {
-      if (!(await canReadRepoAsync(user, repo))) {
-        if (!user) {
-          reply.header("WWW-Authenticate", 'Basic realm="SB Git"');
-          return reply.code(401).send({ error: "Authentication required for this private repository" });
-        }
-        return reply.code(403).send({ error: "You do not have access to this repository" });
       }
     }
 
@@ -235,7 +237,11 @@ export function registerGitRoutes(app: FastifyInstance): void {
     if (!repo) return reply.code(404).send({ error: "Repository not found" });
     const user = await gitAuth(req);
     if (!(await canReadRepoAsync(user, repo))) {
-      return reply.code(401).send({ error: "Authentication required" });
+      // Aturan oracle repo privat (Tim SB Git Lanjutan, 3a): sama seperti
+      // handle() di atas — tanpa hak baca, jawab 404 tanpa WWW-Authenticate,
+      // jangan 401. Dulu HEAD selalu 401 bila tak bisa baca, yang
+      // mengonfirmasi keberadaan repo privat.
+      return reply.code(404).send({ error: "Repository not found" });
     }
     return reply.type("text/plain").send(`ref: refs/heads/${repo.default_branch}\n`);
   });

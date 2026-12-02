@@ -490,6 +490,70 @@ expect "org audit log has entries" 200 "$BASE/api/v1/orgs/$ORG/audit-log" -H "Au
 expect_json "audit log non-empty" '.audit_log | length >= 3'
 expect "get org profile" 200 "$BASE/api/v1/orgs/$ORG" -H "Authorization: Bearer $T1"
 
+# --- 3b: org-repo creator is NOT automatically Admin ---
+# U1 created the org and the org repos above, so U1 is creator + org
+# owner. Demote U1 to plain member (U2 must be owner first to do the
+# demotion), then U1 must lose every Admin power while keeping member
+# Read access; removing U1 from the org must remove private-repo read
+# too. The existing org-repo is public, so the fixture below is a
+# second, private org repo.
+expect "create private org repo (3b fixture)" 200 -X POST "$BASE/api/v1/orgs/$ORG/repos" \
+  -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' \
+  -d '{"name":"org-priv","visibility":"private"}'
+expect "creator+owner can PATCH private org repo (baseline)" 200 -X PATCH "$BASE/api/v1/repos/$ORG/org-priv" \
+  -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' \
+  -d '{"description":"baseline"}'
+expect "promote user2 to org owner" 200 -X POST "$BASE/api/v1/orgs/$ORG/members" \
+  -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' \
+  -d "{\"username\":\"$U2\",\"role\":\"owner\"}"
+expect "org owner demotes creator to plain member" 200 -X POST "$BASE/api/v1/orgs/$ORG/members" \
+  -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' \
+  -d "{\"username\":\"$U1\",\"role\":\"member\"}"
+expect "demoted creator cannot PATCH private org repo" 403 -X PATCH "$BASE/api/v1/repos/$ORG/org-priv" \
+  -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' \
+  -d '{"description":"should fail"}'
+expect "demoted creator cannot PATCH public org repo either" 403 -X PATCH "$BASE/api/v1/repos/$ORG/org-repo" \
+  -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' \
+  -d '{"description":"should fail"}'
+expect "demoted creator gets 404 on settings features (Admin-gated)" 404 "$BASE/api/v1/repos/$ORG/org-priv/settings/features" \
+  -H "Authorization: Bearer $T1"
+expect "demoted creator cannot DELETE org repo" 403 -X DELETE "$BASE/api/v1/repos/$ORG/org-priv" \
+  -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' \
+  -d '{"name":"org-priv"}'
+expect "demoted creator cannot transfer org repo" 403 -X POST "$BASE/api/v1/repos/$ORG/org-priv/transfer" \
+  -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' \
+  -d "{\"owner\":\"$U1\"}"
+expect "demoted creator still READS private org repo (member baseline)" 200 "$BASE/api/v1/repos/$ORG/org-priv" \
+  -H "Authorization: Bearer $T1"
+expect "org owner can still PATCH org repo" 200 -X PATCH "$BASE/api/v1/repos/$ORG/org-priv" \
+  -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' \
+  -d '{"description":"owner still admin"}'
+expect "org owner adds demoted creator as explicit collaborator Admin" 200 -X POST "$BASE/api/v1/repos/$ORG/org-priv/settings/collaborators" \
+  -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' \
+  -d "{\"username\":\"$U1\",\"role\":\"Admin\"}"
+expect "explicit collaborator Admin can PATCH again" 200 -X PATCH "$BASE/api/v1/repos/$ORG/org-priv" \
+  -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' \
+  -d '{"description":"explicit admin"}'
+expect "org owner removes explicit collaborator row" 200 -X DELETE "$BASE/api/v1/repos/$ORG/org-priv/settings/collaborators/$U1" \
+  -H "Authorization: Bearer $T2"
+expect "creator without explicit row cannot PATCH again" 403 -X PATCH "$BASE/api/v1/repos/$ORG/org-priv" \
+  -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' \
+  -d '{"description":"should fail again"}'
+expect "org owner removes creator from org entirely" 200 -X DELETE "$BASE/api/v1/orgs/$ORG/members/$U1" \
+  -H "Authorization: Bearer $T2"
+# INTERAKSI 3a×3b (digabung 2026-12-02): perbaikan oracle 3a membuat
+# loadRepoOr404 menjawab 404 — bukan 403 — untuk user login tanpa hak
+# baca pada repo privat. Removed creator sudah tidak punya hak baca
+# apa pun (bukan anggota org lagi), jadi GET repo privat = 404.
+# (PATCH di bawah tetap 403: route PATCH repo memakai getRepo + cek
+# Admin langsung, tanpa gerbang oracle — itu perilaku route tersebut,
+# bukan hak baca.)
+expect "removed creator cannot READ private org repo anymore" 404 "$BASE/api/v1/repos/$ORG/org-priv" \
+  -H "Authorization: Bearer $T1"
+expect "removed creator cannot PATCH private org repo" 403 -X PATCH "$BASE/api/v1/repos/$ORG/org-priv" \
+  -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' \
+  -d '{"description":"should fail"}'
+
 # --- search qualifiers ---
 expect "search repos stars qualifier" 200 "$BASE/api/v1/search?q=collab&type=repos" -H "Authorization: Bearer $T1"
 expect "search issues is:closed" 200 "$BASE/api/v1/search?q=is:closed&type=issues&repo=$U1/collab" -H "Authorization: Bearer $T1"

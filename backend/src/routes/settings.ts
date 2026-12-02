@@ -101,7 +101,11 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
     if (!b.username || !b.role || !ROLES.includes(b.role)) throw badRequest("username and a valid role (Read|Triage|Write|Maintain|Admin) are required");
     const target = await getUserByUsername(b.username);
     if (!target) throw badRequest(`unknown user: ${b.username}`);
-    if (target.id === repo.owner_id) throw badRequest("the owner already has Admin access");
+    // Personal repos only: the owner already has Admin access. For org
+    // repos the creator is NOT automatically an Admin (see roleFor in
+    // collab-shared.ts), so they may be added here explicitly — that is
+    // the migration path for a creator who still needs access.
+    if (!repo.org_id && target.id === repo.owner_id) throw badRequest("the owner already has Admin access");
     // Org repos: the org owner already has Admin via their org role
     // (orgRoleFor in util.ts), so adding them as a repo collaborator
     // would be redundant — same bar as the creator check above.

@@ -265,7 +265,13 @@ export async function roleFor(userId: string | null, repo: RepoRow): Promise<str
     [userId],
   );
   if (u.rows[0]?.is_admin) return "Admin";
-  if (repo.owner_id === userId) return "Admin";
+  // Personal repos only: the creator (owner_id) is the owner and is
+  // Admin. For org repos the creator is NOT automatically an Admin —
+  // org access flows from org membership / team roles in the branch
+  // below, so an org owner can revoke a former creator by removing
+  // or demoting them (GitHub parity). A creator who still needs
+  // access must be added explicitly as a collaborator or via a team.
+  if (!repo.org_id && repo.owner_id === userId) return "Admin";
   if (repo.org_id) {
     const { rows } = await pool.query(
       "SELECT role FROM org_members WHERE org_id = $1 AND user_id = $2",
@@ -328,6 +334,17 @@ export async function requireRepoRole(
   const user = await requireAuth(req);
   const repo = await resolveRepo(owner, name);
   const role = await roleFor(user.id, repo);
+  // Aturan oracle repo privat (Tim SB Git Lanjutan, 3a): pemanggil login
+  // yang sama sekali tidak punya role pada repo PRIVAT mendapat 404,
+  // bukan 403 — dulu selisih 404 (repo tak ada) vs 403 (repo privat ada)
+  // mengonfirmasi keberadaan repo. 403 tetap dipakai bila pemanggil
+  // SUDAH bisa membaca repo (repo publik, atau punya role tapi rank-nya
+  // kurang): di sana keberadaan repo sudah sah diketahui, jadi 403
+  // bukan oracle. Anon tidak sampai ke sini (requireAuth dulu → 401
+  // baik repo ada maupun tidak, jadi tidak ada oracle untuk anon).
+  if (!role && repo.visibility !== "public") {
+    throw notFound(`repository not found: ${owner}/${name}`);
+  }
   if (!role || ROLE_RANK[role] < ROLE_RANK[minRole]) {
     throw forbidden(`requires ${minRole} access on ${owner}/${name}`);
   }

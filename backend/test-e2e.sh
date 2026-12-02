@@ -271,6 +271,34 @@ step "archive ZIP is a real zip" bash -c "unzip -l '$WORK/hello.zip' | grep -q h
 expect "Pages serves docs/index.html" 200 "$BASE/pages/$USER/hello/"
 grep -q 'SB Git Pages' "$WORK/resp.json" || { echo "FAIL: Pages body mismatch"; FAIL=$((FAIL+1)); }
 
+# --- Pages repo org (Opsi 1): slug kanonis <org>-<repo>, slug-pembuat 404 ---
+# Buat org + repo org publik + repo org privat, publish gh-pages ke repo
+# org lewat git HTTP (pembuat org = owner_id repo org, jadi PAT-nya bisa
+# push), lalu curl subdomain org-slug (200) dan creator-slug (404).
+ORG="e2eorg$SUFFIX"
+expect "create org $ORG" 200 -X POST "$BASE/api/v1/orgs" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d "{\"slug\":\"$ORG\",\"name\":\"E2E Org Pages\"}"
+expect "create org repo site (public)" 200 -X POST "$BASE/api/v1/orgs/$ORG/repos" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"site","visibility":"public"}'
+expect "create org repo rahasia (private)" 200 -X POST "$BASE/api/v1/orgs/$ORG/repos" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"rahasia","visibility":"private"}'
+step "publish gh-pages to org repo via HTTP" bash -c "
+  rm -rf '$WORK/org-pages' && git clone -q '$BASE/$ORG/site.git' '$WORK/org-pages' \
+  && cd '$WORK/org-pages' && git config user.name '$USER' && git config user.email '$EMAIL' \
+  && git checkout -q --orphan gh-pages && (git rm -q -rf . 2>/dev/null || true) \
+  && echo '<h1>ORG PAGES $ORG/site</h1>' > index.html && git add index.html \
+  && git commit -qm 'Publish Pages' \
+  && git -c http.extraHeader='$AUTH_HEADER' push -q origin gh-pages"
+expect "Pages org-slug <org>-<repo> serves gh-pages" 200 -H "Host: $ORG-site.pages.sbmedia.my.id" "$BASE/"
+grep -q "ORG PAGES $ORG/site" "$WORK/resp.json" || { echo "FAIL: org Pages body mismatch"; FAIL=$((FAIL+1)); }
+expect "Pages creator-slug repo org -> 404" 404 -H "Host: $USER-site.pages.sbmedia.my.id" "$BASE/"
+grep -q 'Site not found' "$WORK/resp.json" || { echo "FAIL: creator-slug body is not Site not found"; FAIL=$((FAIL+1)); }
+expect "Pages org privat -> 404" 404 -H "Host: $ORG-rahasia.pages.sbmedia.my.id" "$BASE/"
+grep -q 'Site not found' "$WORK/resp.json" || { echo "FAIL: private org body is not Site not found"; FAIL=$((FAIL+1)); }
+
 # --- secret scanning: a push containing a fake AWS key must be rejected ---
 step "secret push is blocked by pre-receive hook" bash -c "
   cd '$WORK/hello-http' && git pull -q origin main \
@@ -423,6 +451,36 @@ expect "make second repo private" 200 -X PATCH "$BASE/api/v1/repos/$USER/second"
   -d '{"visibility":"private"}'
 step "private repo clone without auth fails" bash -c "! git clone -q '$BASE/$USER/second.git' '$WORK/second-private' 2>/dev/null"
 step "private repo clone with PAT works" bash -c "git -c http.extraHeader='$AUTH_HEADER' clone -q '$BASE/$USER/second.git' '$WORK/second-private-auth'"
+
+# --- matriks oracle repo privat 3x3 (Tim SB Git Lanjutan, 3a) ---
+# {anon, login non-kolaborator (sbmedia), pemilik} x {repo tak ada, repo
+# privat (second), repo publik (hello)}. Semua sel "tak berhak baca"
+# harus 404 (dulu 401 anon / 403 login); semua sel "berhak" tetap 200.
+# FIXTURE_TOKEN = sbmedia, pemilik forgebase publik, bukan kolaborator
+# repo privat second milik USER.
+expect "matriks anon GET repo tak ada is 404" 404 "$BASE/api/v1/repos/$USER/no-such-repo-xyz"
+expect "matriks anon GET repo privat is 404 (dulu 401)" 404 "$BASE/api/v1/repos/$USER/second"
+expect "matriks anon GET repo publik is 200" 200 "$BASE/api/v1/repos/$USER/hello"
+expect "matriks luar GET repo tak ada is 404" 404 "$BASE/api/v1/repos/$USER/no-such-repo-xyz" -H "Authorization: Bearer $FIXTURE_TOKEN"
+expect "matriks luar GET repo privat is 404 (dulu 403)" 404 "$BASE/api/v1/repos/$USER/second" -H "Authorization: Bearer $FIXTURE_TOKEN"
+expect "matriks luar GET repo publik is 200" 200 "$BASE/api/v1/repos/$USER/hello" -H "Authorization: Bearer $FIXTURE_TOKEN"
+expect "matriks owner GET repo privat is 200" 200 "$BASE/api/v1/repos/$USER/second" -H "Authorization: Bearer $TOKEN"
+expect "matriks anon git/tree privat is 404" 404 "$BASE/api/v1/repos/$USER/second/git/tree?ref=main"
+expect "matriks luar git/tree privat is 404" 404 "$BASE/api/v1/repos/$USER/second/git/tree?ref=main" -H "Authorization: Bearer $FIXTURE_TOKEN"
+expect "matriks owner git/tree privat is 200" 200 "$BASE/api/v1/repos/$USER/second/git/tree?ref=main" -H "Authorization: Bearer $TOKEN"
+step "matriks anon info-refs privat is 404" bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' '$BASE/$USER/second.git/info/refs?service=git-upload-pack')\" = 404"
+step "matriks luar info-refs privat is 404" bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer $FIXTURE_TOKEN' '$BASE/$USER/second.git/info/refs?service=git-upload-pack')\" = 404"
+step "matriks anon info-refs privat tanpa WWW-Authenticate" bash -c "curl -s -D - -o /dev/null '$BASE/$USER/second.git/info/refs?service=git-upload-pack' | grep -qi 'www-authenticate' && exit 1 || exit 0"
+step "matriks anon HEAD privat is 404" bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' '$BASE/$USER/second.git/HEAD')\" = 404"
+step "matriks anon ls-remote privat gagal 'not found'" bash -c "git ls-remote '$BASE/$USER/second.git' >'$WORK/lsr.out' 2>'$WORK/lsr.err'; rc=\$?; grep -qi 'not found' '$WORK/lsr.err' && test \$rc -ne 0"
+expect "matriks luar PATCH settings/general privat is 404 (dulu 403)" 404 -X PATCH "$BASE/api/v1/repos/$USER/second/settings/general" \
+  -H "Authorization: Bearer $FIXTURE_TOKEN" -H 'Content-Type: application/json' -d '{}'
+expect "matriks luar PATCH settings/general publik is 403 (tetap)" 403 -X PATCH "$BASE/api/v1/repos/$USER/hello/settings/general" \
+  -H "Authorization: Bearer $FIXTURE_TOKEN" -H 'Content-Type: application/json' -d '{}'
+expect "matriks luar POST settings/domains privat is 404 (dulu 403)" 404 -X POST "$BASE/api/v1/repos/$USER/second/settings/domains" \
+  -H "Authorization: Bearer $FIXTURE_TOKEN" -H 'Content-Type: application/json' -d '{"hostname":"not a host!!"}'
+expect "matriks luar POST settings/domains publik is 403 (tetap)" 403 -X POST "$BASE/api/v1/repos/$USER/hello/settings/domains" \
+  -H "Authorization: Bearer $FIXTURE_TOKEN" -H 'Content-Type: application/json' -d '{"hostname":"not a host!!"}'
 
 echo
 echo "== E2E RESULT: $PASS passed, $FAIL failed =="

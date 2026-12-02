@@ -53,6 +53,7 @@ import type { FastifyInstance } from "fastify";
 import { pool } from "../db";
 import {
   audit,
+  canReadRepoAsync,
   canWriteRepo,
   errMessage,
   getRepo,
@@ -432,6 +433,12 @@ function registerOnBase(app: FastifyInstance, base: string): void {
     if (!repo) return reply.code(404).send({ error: "Repository not found" });
     const user = await requireAuth(req, reply);
     if (!user) return;
+    // Aturan oracle repo privat (Tim SB Git Lanjutan, 3a): repo privat
+    // yang tak bisa dibaca pemanggil menjawab 404 seperti repo tak ada,
+    // bukan 403. Bisa baca tapi tak bisa tulis → tetap 403.
+    if (repo.visibility !== "public" && !(await canReadRepoAsync(user, repo))) {
+      return reply.code(404).send({ error: "Repository not found" });
+    }
     if (!(await canWriteRepo(user, repo))) {
       return reply.code(403).send({ error: "Only the repo owner or a collaborator with Write access can add domains" });
     }
@@ -591,6 +598,11 @@ function registerOnBase(app: FastifyInstance, base: string): void {
     if (!repo) return reply.code(404).send({ error: "Repository not found" });
     const user = await requireAuth(req, reply);
     if (!user) return;
+    // Aturan oracle repo privat (Tim SB Git Lanjutan, 3a): lihat POST
+    // di atas — privat tak terbaca → 404, bukan 403.
+    if (repo.visibility !== "public" && !(await canReadRepoAsync(user, repo))) {
+      return reply.code(404).send({ error: "Repository not found" });
+    }
     if (!(await canWriteRepo(user, repo))) {
       return reply.code(403).send({ error: "Only the repo owner or a collaborator with Write access can remove domains" });
     }

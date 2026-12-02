@@ -9,6 +9,12 @@
  *   repo fixture `sbmedia/sb-cloud` (publik, berisi /docs/STATUS.md)
  *   masih ada di DB + disk. Bila salah satu tidak ada, skrip ini SKIP
  *   dengan exit code 3 (bukan gagal) dan mencetak alasannya.
+ *   Fixture org (butir 11) TIDAK butuh sb-cloud: ia membuat user/org/
+ *   repo sendiri lewat API + git CLI (lihat scripts/org-pages-fixture.ts)
+ *   dan membersihkannya lagi di akhir. ADMIN_JWT_SECRET diisi default
+ *   test-only bila kosong (collab-shared menolak secret pendek);
+ *   REPOS_DIR default ../data/repos — direktori fixture dihapus lagi
+ *   setelah tes (best effort).
  *
  * Menguji lewat app.inject() (tanpa listen port) pada buildPagesApp():
  *   1. GET /health -> 200 { ok, db: true, service: "sbgit-pages" }.
@@ -24,9 +30,21 @@
  *   7. Apex pages.sbmedia.my.id -> 404 HTML.
  *   8. Jalur edge Cloudflare (X-SbGit-Original-Host + secret benar)
  *      lewat service Pages -> menyajikan repo; secret salah -> 404.
- *   9. Permukaan Pages-only: /api/... dan /pages/... berbasis path
+ *   9. Jalur edge Cloudflare (X-SbGit-Original-Host + secret benar)
+ *      lewat service Pages -> menyajikan repo; secret salah -> 404.
+ *  10. Permukaan Pages-only: /api/... dan /pages/... berbasis path
  *      TIDAK dilayani (404) — itu tetap tugas service aplikasi.
- *  10. Regresi: buildApp() penuh tetap menyajikan wildcard yang sama.
+ *  11. Repo ORG (Opsi 1, resolvePagesRepo cabang org — lihat
+ *      scripts/org-pages-fixture.ts): (a) repo org publik tersaji di
+ *      `<org>-<repo>.pages.sbmedia.my.id` (200, isi repo org);
+ *      (b) repo org privat -> 404; (c) slug pembuat repo org
+ *      (`<creator>-<repo>`) -> 404 Site not found (slug-pembuat
+ *      dihentikan); (d) tabrakan slug org-repo vs personal
+ *      (`<acme>-web` cocok di dua cabang) -> 404 + log
+ *      `[pages] ambiguous Pages slug`; (e) custom domain repo org
+ *      tetap jalan (200, isi repo org); (f) repo personal tidak
+ *      berubah (200, isi repo personal).
+ *  12. Regresi: buildApp() penuh tetap menyajikan wildcard yang sama.
  *
  * TIDAK menguji DNS/sertifikat Railway (itu langkah dashboard, lihat
  * docs/pages-service-split.md) dan TIDAK menguji pendaftaran domain
@@ -37,6 +55,11 @@ const path = require("path");
 process.env.ALLOW_INSECURE_DEFAULTS = "true";
 process.env.PAGES_SERVICE = "1";
 process.env.SBGIT_EDGE_SECRET = "test-edge-secret-0123456789abcdef";
+// buildApp() memuat collab-shared yang menolak secret < 32 karakter
+// (tidak kenal ALLOW_INSECURE_DEFAULTS) — default test-only lokal.
+if (!process.env.ADMIN_JWT_SECRET) {
+  process.env.ADMIN_JWT_SECRET = "test-only-local-secret-0123456789abcdef0123456789abcdef";
+}
 
 const SECRET = "test-edge-secret-0123456789abcdef";
 
@@ -84,6 +107,22 @@ async function main(): Promise<void> {
   check("config.pagesService true saat PAGES_SERVICE=1", config.pagesService === true);
 
   const app = buildPagesApp();
+  // Aplikasi penuh dipakai untuk fixture org via API (route /api/v1/orgs
+  // tidak ada di service Pages-only) dan untuk regresi butir 12.
+  const full = buildApp();
+
+  // 11. Fixture org (Opsi 1) — setup sekali, dipakai butir 11a-11f.
+  // Bila setup gagal, laporkan sebagai SATU FAIL dan lanjutkan cek lain
+  // (bukan crash) supaya hasil parsial tetap terlihat.
+  let orgFx: import("./org-pages-fixture").OrgPagesFixture | null = null;
+  let orgFxError = "";
+  try {
+    const { setupOrgPagesFixture } = require(path.join(__dirname, "org-pages-fixture"));
+    orgFx = await setupOrgPagesFixture(full, db, config);
+  } catch (e) {
+    orgFxError = (e as Error).message;
+  }
+  check("fixture org Pages siap (user/org/repo via API + gh-pages)", orgFx !== null, orgFxError);
 
   // 1. /health
   let r = await app.inject({ method: "GET", url: "/health" });
@@ -226,14 +265,75 @@ async function main(): Promise<void> {
     `status=${r.statusCode} body=${r.body.slice(0, 120)}`,
   );
 
-  // 11. Regresi: service aplikasi penuh tetap menyajikan wildcard yang sama.
-  const full = buildApp();
+  // 11. Repo ORG (Opsi 1) — hanya bila fixture siap.
+  if (orgFx) {
+    // Tangkap console.error selama cek ini untuk asersi log tabrakan (d).
+    const errLines: string[] = [];
+    const origErr = console.error;
+    // eslint-disable-next-line no-console
+    console.error = (...a: unknown[]) => { errLines.push(a.map(String).join(" ")); origErr(...a); };
+    try {
+      const orgHost = `${orgFx.org}-site.pages.sbmedia.my.id`;
+      r = await app.inject({ method: "GET", url: "/", headers: { host: orgHost } });
+      check(
+        "(11a) org publik <org>-<repo> -> 200 isi repo org",
+        r.statusCode === 200 && r.body.includes(`ORG SITE ${orgFx.org}/site`),
+        `status=${r.statusCode} body=${r.body.slice(0, 120)}`,
+      );
+      r = await app.inject({ method: "GET", url: "/", headers: { host: `${orgFx.org}-rahasia.pages.sbmedia.my.id` } });
+      check(
+        "(11b) org privat <org>-<repo> -> 404",
+        r.statusCode === 404,
+        `status=${r.statusCode} body=${r.body.slice(0, 120)}`,
+      );
+      r = await app.inject({ method: "GET", url: "/", headers: { host: `${orgFx.creator}-site.pages.sbmedia.my.id` } });
+      check(
+        "(11c) slug-pembuat repo org -> 404 Site not found",
+        r.statusCode === 404 && r.body.includes("Site not found"),
+        `status=${r.statusCode} body=${r.body.slice(0, 120)}`,
+      );
+      r = await app.inject({ method: "GET", url: "/", headers: { host: `${orgFx.acme}-web.pages.sbmedia.my.id` } });
+      check(
+        "(11d) tabrakan slug org-repo vs personal -> 404 + log ambiguous",
+        r.statusCode === 404 && r.body.includes("Site not found") &&
+          errLines.some((l) => l.includes(`ambiguous Pages slug "${orgFx!.acme}-web"`)),
+        `status=${r.statusCode} err=${JSON.stringify(errLines)}`,
+      );
+      r = await app.inject({ method: "GET", url: "/", headers: { host: orgFx.customHost } });
+      check(
+        "(11e) custom domain repo org tetap jalan -> 200 isi repo org",
+        r.statusCode === 200 && r.body.includes(`ORG SITE ${orgFx.org}/site`),
+        `status=${r.statusCode} body=${r.body.slice(0, 120)}`,
+      );
+      r = await app.inject({ method: "GET", url: "/", headers: { host: `${orgFx.creator}-personal-site.pages.sbmedia.my.id` } });
+      check(
+        "(11f) repo personal tidak berubah -> 200 isi repo personal",
+        r.statusCode === 200 && r.body.includes(`PERSONAL ${orgFx.creator}/personal-site`),
+        `status=${r.statusCode} body=${r.body.slice(0, 120)}`,
+      );
+    } finally {
+      // eslint-disable-next-line no-console
+      console.error = origErr;
+    }
+  }
+
+  // 12. Regresi: service aplikasi penuh tetap menyajikan wildcard yang sama.
   r = await full.inject({ method: "GET", url: "/STATUS.md", headers: { host: CLOUD_HOST } });
   check(
     "regresi buildApp: wildcard sbmedia-sb-cloud /STATUS.md -> 200",
     r.statusCode === 200 && r.body.includes("SB Cloud — status"),
     `status=${r.statusCode} body=${r.body.slice(0, 120)}`,
   );
+
+  // Bersihkan fixture org (best effort) sebelum ringkasan.
+  if (orgFx) {
+    try {
+      const { cleanupOrgPagesFixture } = require(path.join(__dirname, "org-pages-fixture"));
+      await cleanupOrgPagesFixture(db, orgFx);
+    } catch (e) {
+      console.log(`  (cleanup fixture org gagal, abaikan: ${(e as Error).message})`);
+    }
+  }
 
   console.log(`\nSMOKE-PAGES-SERVICE: ${pass} lolos, ${fail} gagal`);
   await db.pool.end().catch(() => undefined);

@@ -33,6 +33,7 @@ import {
   authenticate,
   canReadRepoAsync,
   canWriteRepo,
+  collaboratorRole,
   contentTypeFor,
   errMessage,
   getRepo,
@@ -137,7 +138,19 @@ async function loadRepoOr404(
   }
   const user = await authenticate(req);
   if (!(await canReadRepoAsync(user, repo))) {
-    reply.code(user ? 403 : 401).send({ error: "You do not have access to this repository" });
+    // Aturan oracle repo privat (Tim SB Git Lanjutan, 3a): pemanggil
+    // yang tidak berhak membaca repo — anon maupun login — mendapat 404
+    // yang sama persis dengan repo yang memang tidak ada, bukan 401/403.
+    // Selisih status itu sendiri adalah oracle: dari 401/403 penyerang
+    // bisa memastikan repo privat itu ada hanya dengan menebak nama.
+    // Ini menyamakan jalur CORE dengan jalur collab yang sudah benar
+    // (requireRepoRead / requireRepoRoleOr404 di collab-shared.ts).
+    // Siapa yang berhak baca TIDAK berubah (canReadRepoAsync) — hanya
+    // status yang dikembalikan. 403 tetap dipakai di bawah, setelah
+    // loadRepoOr404 lolos, untuk aksi yang butuh lebih dari sekadar baca
+    // (mis. pin/branch/tag): di sana keberadaan repo sudah sah diketahui
+    // pemanggil, jadi 403 tidak lagi menjadi oracle.
+    reply.code(404).send({ error: "Repository not found" });
     return null;
   }
   return { repo, user };
@@ -390,13 +403,27 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const { owner, repo: repoName } = req.params as { owner: string; repo: string };
     const repo = await getRepo(owner, repoName);
     if (!repo) return reply.code(404).send({ error: "Repository not found" });
-    // Admin bar: site admin, the repo creator, or an org Admin (org owner
-    // or a team with Admin permission). KEPUTUSAN YANG DIDOKUMENTASIKAN:
-    // keeping the creator (owner_id) as Admin deviates from GitHub — on
-    // GitHub a creator without an org role is not automatically a repo
-    // admin — but removing it would be a regression for existing org
-    // repos whose creator relies on it, so it stays in this minimal fix.
-    if (!(user.is_admin || user.id === repo.owner_id || (await orgRoleFor(repo, user.id)) === "Admin")) {
+    // Admin bar: site admin, the repo owner (personal repos only), or
+    // an org Admin (org owner or a team with Admin permission). For org
+    // repos the creator (owner_id) is NOT automatically an Admin — on
+    // GitHub a creator without an org role is not a repo admin, and an
+    // org owner must be able to revoke a former creator's access.
+    // (Keputusan lama yang mempertahankan creator sebagai Admin dicabut
+    // 2026-12-02: audit live menunjukkan 0 repo org, jadi tidak ada
+    // regresi untuk repo yang sudah ada. Pembuat yang masih butuh
+    // akses harus ditambahkan eksplisit sebagai collaborator atau
+    // via team — lihat settings.ts.)
+    // INTEGRASI 3b (2026-12-02): baris collaborator eksplisit JUGA
+    // memberi Admin — orgRoleFor hanya membaca org_members + team_repos,
+    // jadi tanpa ini jalur migrasi 3b ("tambah creator sebagai
+    // collaborator Admin") mati untuk PATCH/DELETE. roleFor di
+    // collab-shared.ts sudah mencakup collaborators; bar ini
+    // menyamakannya.
+    const isRepoAdmin = repo.org_id
+      ? (await orgRoleFor(repo, user.id)) === "Admin" ||
+        (await collaboratorRole(repo.id, user.id)) === "Admin"
+      : user.id === repo.owner_id;
+    if (!(user.is_admin || isRepoAdmin)) {
       return reply.code(403).send({ error: "Only the repository owner can change settings" });
     }
     const body = (req.body || {}) as {
@@ -436,9 +463,15 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const { owner, repo: repoName } = req.params as { owner: string; repo: string };
     const repo = await getRepo(owner, repoName);
     if (!repo) return reply.code(404).send({ error: "Repository not found" });
-    // Same Admin bar as PATCH above (site admin / creator / org Admin);
-    // see the documented decision there on keeping the creator.
-    if (!(user.is_admin || user.id === repo.owner_id || (await orgRoleFor(repo, user.id)) === "Admin")) {
+    // Same Admin bar as PATCH above (site admin / personal owner /
+    // org Admin); the creator of an org repo is not automatically an
+    // Admin — see PATCH for the reasoning. Seperti PATCH, baris
+    // collaborator Admin eksplisit juga dihitung (integrasi 3b).
+    const isRepoAdmin = repo.org_id
+      ? (await orgRoleFor(repo, user.id)) === "Admin" ||
+        (await collaboratorRole(repo.id, user.id)) === "Admin"
+      : user.id === repo.owner_id;
+    if (!(user.is_admin || isRepoAdmin)) {
       return reply.code(403).send({ error: "Only the repository owner can delete it" });
     }
     const body = (req.body || {}) as { name?: string };

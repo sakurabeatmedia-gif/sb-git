@@ -21,6 +21,7 @@ process.env.DATABASE_URL =
 
 const host = require(path.join(__dirname, "..", "src", "domains", "host"));
 const routes = require(path.join(__dirname, "..", "src", "routes", "domains"));
+const util = require(path.join(__dirname, "..", "src", "util"));
 
 let pass = 0;
 let fail = 0;
@@ -164,6 +165,28 @@ console.log("== siteNotFoundHtml ==");
 const html = host.siteNotFoundHtml('"><script>alert(1)</script>');
 check("hostname di-escape (tidak ada <script> mentah)", html.includes("<script>alert(1)"), false);
 check("mengandung judul", html.includes("Site not found"), true);
+
+console.log("== canReadRepo: creator Admin/read only for personal repos (3b) ==");
+// canReadRepo murni/sinkron (tanpa DB): objek DbUser/DbRepo palsu cukup.
+// canWriteRepo (async, butuh DB untuk collaboratorRole/orgRoleFor)
+// tercakup lewat e2e PATCH/DELETE/transfer di test-e2e-collab.sh.
+const creator = { id: "u-creator", is_admin: false };
+const stranger = { id: "u-stranger", is_admin: false };
+const siteAdmin = { id: "u-admin", is_admin: true };
+function repoFixture(over: Record<string, unknown>): Record<string, unknown> {
+  return {
+    id: "r-1", owner_id: "u-creator", org_id: null, owner_type: "user",
+    name: "demo", description: null, website: null, visibility: "private",
+    default_branch: "main", ...over,
+  };
+}
+check("personal private: creator can read", util.canReadRepo(creator, repoFixture({})), true);
+check("personal private: stranger cannot read", util.canReadRepo(stranger, repoFixture({})), false);
+check("org private: creator (not a member) cannot read", util.canReadRepo(creator, repoFixture({ org_id: "o-1", owner_type: "org" })), false);
+check("org public: anyone can read", util.canReadRepo(stranger, repoFixture({ org_id: "o-1", owner_type: "org", visibility: "public" })), true);
+check("org private: site admin can read", util.canReadRepo(siteAdmin, repoFixture({ org_id: "o-1", owner_type: "org" })), true);
+check("anon cannot read private", util.canReadRepo(null, repoFixture({})), false);
+check("anon can read public", util.canReadRepo(null, repoFixture({ visibility: "public" })), true);
 
 console.log(`\nSMOKE-PURE: ${pass} ok, ${fail} gagal`);
 if (fail > 0) process.exit(1);

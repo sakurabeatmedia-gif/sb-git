@@ -304,9 +304,12 @@ export function canReadRepo(user: DbUser | null, repo: DbRepo): boolean {
   // (owner_id) and site admins only. Org membership / team roles are
   // NOT checked here — use canReadRepoAsync for those (it falls back to
   // orgRoleFor). Callers that cannot hit the DB keep the old behaviour.
+  // NOTE: owner_id grants read only for PERSONAL repos. For org repos
+  // the creator is not automatically a reader — org access flows from
+  // orgRoleFor / collaboratorRole in canReadRepoAsync.
   if (repo.visibility === "public") return true;
   if (!user) return false;
-  if (user.id === repo.owner_id || user.is_admin) return true;
+  if ((!repo.org_id && user.id === repo.owner_id) || user.is_admin) return true;
   return false;
 }
 
@@ -327,7 +330,9 @@ export async function canWriteRepo(
   repo: DbRepo,
 ): Promise<boolean> {
   if (!user) return false;
-  if (user.id === repo.owner_id || user.is_admin) return true;
+  // owner_id grants write only for PERSONAL repos (see canReadRepo);
+  // org repos go through collaboratorRole / orgRoleFor below.
+  if ((!repo.org_id && user.id === repo.owner_id) || user.is_admin) return true;
   const role = await collaboratorRole(repo.id, user.id);
   if (role !== null && WRITE_ROLES.has(role)) return true;
   // Org access: Write only via a team (Write/Maintain/Admin); plain org

@@ -31,6 +31,18 @@
  *      (tabrakan), kembalikan null + log error — jangan sajikan salah
  *      satu secara acak. `parsePagesSubdomain` tetap ada sebagai helper
  *      murni (untuk tes + display), bukan sebagai penentu routing.
+ * D4a — Repo ORG (Opsi 1, 2026-12-02): format kanonis repo org adalah
+ *      `<org>-<repo>` (slug org, BUKAN username pembuatnya). Cabang
+ *      personal `resolvePagesRepo` difilter `r.org_id IS NULL`
+ *      sehingga repo org TIDAK PERNAH lagi tersaji lewat slug
+ *      pembuat (`<creator>-<repo>` -> 404); cabang org baru JOIN
+ *      `orgs` dan memakai `o.slug` sebagai owner_username (konsisten
+ *      dengan getRepoById / COALESCE(o.slug, u.username), jadi path
+ *      disk Pages tetap `data/repos/<org-slug>/<repo>.git`). Aturan
+ *      tabrakan D4 kini mencakup tabrakan LINTAS cabang: bila slug
+ *      yang sama cocok di kedua cabang (mis. user `acme` + repo
+ *      `web` vs org `acme` + repo `web`), total baris > 1 -> null +
+ *      log error, jangan sajikan satu pun.
  */
 import type { FastifyRequest, FastifyReply } from "fastify";
 import { pool } from "../db";
@@ -116,24 +128,42 @@ export function parsePagesSubdomain(hostname: string): { owner: string; repo: st
  * aktif. Repo privat TIDAK PERNAH dilayani lewat hostname (konsisten
  * dengan canReadRepoAsync di route Pages: request anonim dari subdomain
  * publik tidak membawa sesi).
+ * Jalur A, dua cabang (lihat D4a): repo personal dicocokkan sebagai
+ * `<username>-<repo>` dengan filter `r.org_id IS NULL` — repo org
+ * TIDAK tersaji lewat slug pembuatnya; repo org dicocokkan sebagai
+ * `<org-slug>-<repo>` lewat JOIN orgs (owner_username = o.slug).
+ * Bila kedua cabang bersama-sama cocok > 1 baris (tabrakan lintas
+ * cabang), kembalikan null + log error, jangan sajikan satu pun.
  */
 export async function resolvePagesRepo(hostname: string): Promise<DbRepo | null> {
   const suffix = `.${config.pagesSuffix}`;
   if (hostname.endsWith(suffix)) {
     const slug = hostname.slice(0, -suffix.length).toLowerCase();
     if (slug && !slug.includes(".")) {
-      const r = await pool.query<DbRepo>(
+      // Cabang personal: org_id IS NULL — repo org tidak pernah
+      // tersaji lewat slug pembuat (owner_id repo org adalah user
+      // yang membuatnya, bukan org). Lihat D4a.
+      const personal = await pool.query<DbRepo>(
         `SELECT r.*, u.username AS owner_username FROM repos r
          JOIN users u ON u.id = r.owner_id
-         WHERE LOWER(u.username || '-' || r.name) = $1 AND r.visibility = 'public'`,
+         WHERE r.org_id IS NULL AND LOWER(u.username || '-' || r.name) = $1 AND r.visibility = 'public'`,
         [slug],
       );
-      if (r.rows.length > 1) {
+      // Cabang org: format kanonis <org>-<repo>; o.slug sebagai
+      // owner_username agar konsisten dengan getRepoById.
+      const org = await pool.query<DbRepo>(
+        `SELECT r.*, o.slug AS owner_username FROM repos r
+         JOIN orgs o ON o.id = r.org_id
+         WHERE LOWER(o.slug || '-' || r.name) = $1 AND r.visibility = 'public'`,
+        [slug],
+      );
+      const rows = [...personal.rows, ...org.rows];
+      if (rows.length > 1) {
         // eslint-disable-next-line no-console
-        console.error(`[pages] ambiguous Pages slug "${slug}" matches ${r.rows.length} repos; refusing to serve any`);
+        console.error(`[pages] ambiguous Pages slug "${slug}" matches ${rows.length} repos; refusing to serve any`);
         return null;
       }
-      if (r.rows.length === 1) return r.rows[0];
+      if (rows.length === 1) return rows[0];
       return null;
     }
     return null;
