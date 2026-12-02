@@ -68,6 +68,14 @@ export const config = {
   pagesSuffix: process.env.SB_GIT_PAGES_SUFFIX || "pages.sbmedia.my.id",
   pagesOriginHost: process.env.SB_GIT_PAGES_ORIGIN_HOST || "pages-origin.sbmedia.my.id",
   edgeSecret: process.env.SBGIT_EDGE_SECRET || "",
+  // Mode service Pages-only (jalur A — pisah service Railway, lihat
+  // docs/pages-service-split.md). PAGES_SERVICE=1: binary yang sama
+  // jalan sebagai service Pages saja (hanya /health + host-routing
+  // Pages; tanpa dashboard/API/git/domain-sync). Default 0: service
+  // aplikasi penuh seperti sekarang.
+  pagesService:
+    process.env.PAGES_SERVICE === "1" ||
+    (process.env.PAGES_SERVICE || "").toLowerCase() === "true",
   rateLimitAuth: Number(process.env.RATE_LIMIT_AUTH || 100),
   rateLimitGlobal: Number(process.env.RATE_LIMIT_GLOBAL || 300),
   // TLS for the local HTTPS listener (3443). Real deployments terminate

@@ -15,7 +15,17 @@ cd "$ROOT/backend"
 
 # Migrations are idempotent (IF NOT EXISTS). The backend itself also runs
 # them on startup; doing it here first surfaces a bad DATABASE_URL early.
+# Dijalankan juga di mode Pages-only (PAGES_SERVICE=1): service Pages
+# membaca tabel repos + custom_domains, jadi ia butuh migrasi teraplikasi.
 node dist/migrate.js || echo "[railway-start] WARNING: migration failed, continuing to start."
+
+# Mode Pages-only (PAGES_SERVICE=1, jalur A — pisah service, lihat
+# docs/pages-service-split.md): service ini tidak punya dashboard/API/git,
+# jadi admin seed + Actions runner dilewati. Domain-sync juga dilewati
+# di dalam proses backend (service aplikasi pemiliknya).
+if [ "${PAGES_SERVICE:-}" = "1" ] || [ "${PAGES_SERVICE:-}" = "true" ]; then
+  echo "[railway-start] PAGES_SERVICE=$PAGES_SERVICE — Pages-only mode: skipping admin seed and Actions runner"
+else
 
 # First-admin seed: only when the seed credentials are set. Best-effort on
 # purpose — the ForgeBase import inside the seed is skipped on Railway
@@ -44,6 +54,10 @@ else
   echo "[railway-start] WARNING: dist/runner.js not found — Actions runner will not start."
 fi
 
-# Railway terminates TLS and sets PORT itself. The backend serves the
-# dashboard from dashboard/dist at / and answers /health for Railway.
+fi # end of: bukan mode Pages-only
+
+# Railway terminates TLS and sets PORT itself. Service aplikasi menyajikan
+# dashboard dari dashboard/dist di / dan menjawab /health untuk Railway;
+# service Pages (PAGES_SERVICE=1) hanya menjawab /health + host-routing
+# Pages (lihat backend/src/index.ts buildPagesApp).
 exec node dist/index.js

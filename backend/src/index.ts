@@ -22,7 +22,7 @@ import { registerSettingsRoutes } from "./routes/settings";
 import { registerDomainRoutes } from "./routes/domains";
 import { servePagesRepo } from "./routes/repos";
 import { startDomainSync } from "./domains/domain-sync";
-import { handlePagesByHostname } from "./domains/host";
+import { handlePagesByHostname, rawHost, siteNotFoundHtml } from "./domains/host";
 import { registerOrgRoutes } from "./routes/orgs";
 import { registerDiscussionRoutes } from "./routes/discussions";
 import { registerGistRoutes } from "./routes/gists";
@@ -132,11 +132,90 @@ export function buildApp(): FastifyInstance {
   return app;
 }
 
+/**
+ * Service Pages-only (PAGES_SERVICE=1, jalur A — pisah service Railway,
+ * docs/pages-service-split.md). Binary yang sama, tanpa satu pun route
+ * dashboard/API/git: hanya /health + host-routing Pages. Dipilih karena
+ * host-routing (domains/host.ts) sudah mengisolasi Pages dari aplikasi —
+ * service penuh juga bisa jalan di service kedua, tapi itu membiarkan
+ * seluruh permukaan API/git hidup di service yang tidak membutuhkannya
+ * (dan Actions runner + domain-sync akan jalan ganda). Mode ini membuat
+ * service Pages kecil, dan satu-satunya perilaku barunya adalah
+ * penanganan eksplisit host aplikasi (lihat di bawah).
+ *
+ * Perilaku per Host (efektif, setelah aturan edge-secret di host.ts):
+ *  - <owner>-<repo>.pages.sbmedia.my.id / domain custom aktif
+ *    -> konten Pages repo itu (sama seperti service aplikasi).
+ *  - Host tak dikenal / pages-origin tanpa header edge / apex
+ *    pages.sbmedia.my.id -> 404 HTML bermerek SB Git.
+ *  - git.sbmedia.my.id -> 308 ke https://git.sbmedia.my.id + path yang
+ *    sama. Dipilih redirect (bukan 404) karena pengunjung yang mengetik
+ *    host aplikasi di service Pages hampir pasti mencari aplikasinya;
+ *    redirect mempertahankan path+query. Bukan dashboard: service ini
+ *    memang tidak menyajikan dashboard.
+ */
+export function buildPagesApp(): FastifyInstance {
+  const app = Fastify({ logger: false, trustProxy: true, bodyLimit: 50 * 1024 * 1024 });
+  registerPagesOnlyRoutes(app);
+  app.setErrorHandler((err, _req, reply) => {
+    const status = (err as { statusCode?: number }).statusCode || 500;
+    if (status >= 500) {
+      // eslint-disable-next-line no-console
+      console.error("[sbgit-pages]", err);
+    }
+    const message = err instanceof Error ? err.message : "Internal error";
+    reply.code(status >= 400 ? status : 500).send({ error: message });
+  });
+  return app;
+}
+
+/** Route service Pages-only; dipakai buildPagesApp + listener HTTPS lokal. */
+function registerPagesOnlyRoutes(app: FastifyInstance): void {
+  app.register(cors, { origin: true, credentials: true });
+  app.register(rateLimit, {
+    global: true,
+    max: config.rateLimitGlobal,
+    timeWindow: "1 minute",
+    errorResponseBuilder: () => ({ error: "Too many requests, slow down" }),
+  });
+
+  app.get("/health", async () => {
+    let db = false;
+    try {
+      await pool.query("SELECT 1");
+      db = true;
+    } catch {
+      db = false;
+    }
+    // service "sbgit-pages" (bukan "sbgit") supaya healthcheck/log bisa
+    // membedakan service Pages dari service aplikasi.
+    return { ok: true, service: "sbgit-pages", version: "0.1.0", db };
+  });
+
+  app.get("/*", async (req, reply) => {
+    if (await handlePagesByHostname(req, reply, servePagesRepo)) return;
+    const host = rawHost(req);
+    if (host === "git.sbmedia.my.id") {
+      const rawUrl = req.raw.url || "/";
+      return reply.code(308).header("Location", `https://git.sbmedia.my.id${rawUrl}`).send();
+    }
+    return reply.code(404).type("text/html; charset=utf-8").send(siteNotFoundHtml(host));
+  });
+}
+
 async function main(): Promise<void> {
   await runMigrations();
-  const app = buildApp();
+  const app = config.pagesService ? buildPagesApp() : buildApp();
   await app.listen({ port: config.port, host: config.host });
-  startDomainSync(); // cron tiap 5 menit + backoff; no-op bila env provider kosong
+  if (config.pagesService) {
+    // Service Pages tidak menjalankan domain-sync: service aplikasi
+    // adalah satu-satunya pemilik worker itu (polling ganda memboroskan
+    // rate limit provider; advisory lock 727271 hanya pengaman darurat).
+    // eslint-disable-next-line no-console
+    console.log("[sbgit] PAGES_SERVICE=1 — Pages-only mode: domain-sync tidak dijalankan (dimiliki service aplikasi)");
+  } else {
+    startDomainSync(); // cron tiap 5 menit + backoff; no-op bila env provider kosong
+  }
   // eslint-disable-next-line no-console
   console.log(`[sbgit] HTTP listening on http://${config.host}:${config.port}`);
 
@@ -153,7 +232,8 @@ async function main(): Promise<void> {
         cert: fs.readFileSync(tls.cert),
       },
     });
-    registerHttpsRoutes(httpsApp);
+    if (config.pagesService) registerPagesOnlyRoutes(httpsApp);
+    else registerHttpsRoutes(httpsApp);
     await httpsApp.listen({ port: config.httpsPort, host: config.host });
     // eslint-disable-next-line no-console
     console.log(`[sbgit] HTTPS listening on https://${config.host}:${config.httpsPort}`);
