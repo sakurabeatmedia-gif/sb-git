@@ -52,6 +52,36 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
     return { repo: rows[0] };
   });
 
+  // ---- features ----
+  // GET /api/v1/repos/:owner/:repo/settings/features
+  // The dashboard's FeaturesSection (dashboard/src/pages/RepoSettings.tsx,
+  // General tab) GETs this and renders the whole response verbatim as
+  // JSON, so it reads no specific field — but the four flags are the
+  // contract: the same has_issues / has_projects / has_wiki /
+  // has_discussions columns PATCH /settings/general already writes (and
+  // GET /api/v1/repos/:owner/:repo returns), stored on repos since
+  // 001_init.sql (DEFAULT TRUE). No new table or migration: this GET is
+  // the read counterpart of that PATCH.
+  // Access follows this file's rule: Admin-only via requireRepoRoleOr404
+  // — anonymous callers (even on a public repo) and signed-in users
+  // below Admin get 404, same as the other Settings GETs; the Settings
+  // pages are admin pages.
+  app.get("/api/v1/repos/:owner/:repo/settings/features", async (req) => {
+    const p = req.params as { owner: string; repo: string };
+    const { repo } = await requireRepoRoleOr404(req, p.owner, p.repo, "Admin");
+    const { rows } = await pool.query(
+      "SELECT has_issues, has_projects, has_wiki, has_discussions FROM repos WHERE id=$1",
+      [repo.id],
+    );
+    if (!rows.length) throw notFound(`repository not found: ${p.owner}/${p.repo}`);
+    return {
+      has_issues: rows[0].has_issues,
+      has_projects: rows[0].has_projects,
+      has_wiki: rows[0].has_wiki,
+      has_discussions: rows[0].has_discussions,
+    };
+  });
+
   // ---- collaborators ----
   app.get("/api/v1/repos/:owner/:repo/settings/collaborators", async (req) => {
     const p = req.params as { owner: string; repo: string };
