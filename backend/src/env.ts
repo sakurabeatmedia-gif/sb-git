@@ -78,6 +78,21 @@ export const config = {
     (process.env.PAGES_SERVICE || "").toLowerCase() === "true",
   rateLimitAuth: Number(process.env.RATE_LIMIT_AUTH || 100),
   rateLimitGlobal: Number(process.env.RATE_LIMIT_GLOBAL || 300),
+  // Git-over-SSH transport (src/ssh.ts, ronde 6 G-1). Default port
+  // 2222: port 22 butuh root/bind istimewa dan di Railway tidak
+  // terekspos — jalankan SSH di 2222 dan publikasikan lewat
+  // ssh://git@host:2222/owner/repo.git, atau set SSH_PORT=22 bila
+  // deployment memang mendengarkan di 22. SSH_ENABLED=false mematikan
+  // listener SSH saja (HTTP tetap jalan).
+  sshPort: Number(process.env.SSH_PORT || 2222),
+  sshEnabled:
+    process.env.SSH_ENABLED !== "false" && process.env.SSH_ENABLED !== "0",
+  // Host key SSH: SSH_HOST_KEY_PATH menunjuk file kunci (default
+  // data/ssh/host_key, dibuat otomatis bila belum ada); SSH_HOST_KEY
+  // berisi PEM kunci itu sendiri (untuk pinning antar-deploy tanpa
+  // volume — ditulis ke SSH_HOST_KEY_PATH bila file belum ada).
+  sshHostKeyPath: process.env.SSH_HOST_KEY_PATH || "",
+  sshHostKey: process.env.SSH_HOST_KEY || "",
   // TLS for the local HTTPS listener (3443). Real deployments terminate
   // TLS at Caddy (see deploy/Caddyfile) and only need plain HTTP 3001.
   tlsCert: process.env.TLS_CERT || "",

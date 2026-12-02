@@ -684,7 +684,7 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
     const { repo } = await requireRepoRoleOr404(req, p.owner, p.repo, "Admin");
     await ensureDeployKeysTable();
     const { rows } = await pool.query("SELECT id, title, fingerprint, read_only, created_at FROM deploy_keys WHERE repo_id=$1 ORDER BY created_at", [repo.id]);
-    return { deploy_keys: rows, note: "Deploy keys are stored for future SSH transport; git-over-SSH is not yet implemented (see contract: SSH transport is v2)." };
+    return { deploy_keys: rows, note: "Deploy keys authenticate git-over-SSH for this repo only (read-only unless read_only=false)." };
   });
 
   app.post("/api/v1/repos/:owner/:repo/settings/deploy-keys", async (req) => {

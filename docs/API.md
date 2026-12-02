@@ -29,7 +29,7 @@ Clone URL shape: `http://127.0.0.1:3001/<owner>/<repo>.git`
 | `GET /api/v1/auth/tokens` | List tokens (never the token value) | Bearer |
 | `DELETE /api/v1/auth/tokens/:id` | Revoke a token | Bearer |
 | `GET /api/v1/settings/ssh-keys` | List SSH keys | Bearer |
-| `POST /api/v1/settings/ssh-keys` | `{title, key}` → stored with OpenSSH `SHA256:` fingerprint. Note: git-over-SSH is not implemented in v1 — keys are stored and shown in Settings; SSH transport answers honestly that it is unavailable. | Bearer |
+| `POST /api/v1/settings/ssh-keys` | `{title, key}` → stored with OpenSSH `SHA256:` fingerprint. Keys authenticate git-over-SSH (`git@host:owner/repo.git`, `SSH_PORT` default 2222). | Bearer |
 | `DELETE /api/v1/settings/ssh-keys/:id` | | Bearer |
 | `GET /api/v1/settings/gpg-keys` | List GPG keys with fingerprints | Bearer |
 | `POST /api/v1/settings/gpg-keys` | `{key}` (armored PGP public key). Fingerprint is read with `gpg --show-keys` when possible, otherwise a `SHA256:` digest of the key text. | Bearer |
@@ -367,7 +367,8 @@ request log). Traffic is counted from this server's own request log.
 | `GET /api/v1/repos/:owner/:repo/settings/webhooks/:id/deliveries` | Recent deliveries (status, response, success) | read |
 | `POST /api/v1/repos/:owner/:repo/settings/webhooks/:id/ping` | Sends a `ping` event; returns the delivery | Bearer (Admin) |
 | `POST /api/v1/repos/:owner/:repo/settings/webhooks/:id/deliveries/:did/redeliver` | Re-sends the stored payload with a fresh HMAC signature | Bearer (Admin) |
-| `GET /api/v1/repos/:owner/:repo/settings/deploy-keys` | Fingerprints only. Note: stored for future SSH transport; git-over-SSH is not implemented in v1. | read |
+| `GET /api/v1/ssh/info` | SSH transport status: `{enabled, port, host_key_fingerprint, user}` — public, no auth. | — |
+| `GET /api/v1/repos/:owner/:repo/settings/deploy-keys` | Fingerprints only. Deploy keys authenticate git-over-SSH for their own repo (read-only unless `read_only=false`). | read |
 | `POST /api/v1/repos/:owner/:repo/settings/deploy-keys` | `{title, key, read_only?}` — SSH public key, `SHA256:` fingerprint | Bearer (Admin) |
 | `DELETE /api/v1/repos/:owner/:repo/settings/deploy-keys/:id` | | Bearer (Admin) |
 

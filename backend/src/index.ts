@@ -28,6 +28,7 @@ import { registerOrgRoutes } from "./routes/orgs";
 import { registerDiscussionRoutes } from "./routes/discussions";
 import { registerGistRoutes } from "./routes/gists";
 import { registerSecurityRoutes } from "./routes/security";
+import { registerSshInfoRoute, startSshServer } from "./ssh";
 import { contentTypeFor } from "./util";
 
 loadEnv();
@@ -61,6 +62,7 @@ export function buildApp(): FastifyInstance {
   // Git smart HTTP transport (registered before the API routes so the
   // /:owner/:repo.git paths are never shadowed by a catch-all).
   registerGitRoutes(app);
+  registerSshInfoRoute(app);
   registerAuthRoutes(app);
   registerRepoRoutes(app);
   registerUserRoutes(app);
@@ -225,6 +227,21 @@ async function main(): Promise<void> {
   // eslint-disable-next-line no-console
   console.log(`[sbgit] HTTP listening on http://${config.host}:${config.port}`);
 
+  // Git-over-SSH (ronde 6, G-1): listener sekunder seperti HTTPS —
+  // bila gagal (mis. port sudah dipakai), server TIDAK boleh mati;
+  // HTTP sudah jalan dan tetap melayani. Dilewati di mode Pages-only
+  // (service itu tidak punya git transport sama sekali).
+  if (!config.pagesService) {
+    try {
+      await startSshServer();
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.warn(
+        `[sbgit] WARNING: SSH server failed to start (${(err as Error).message}) — continuing with HTTP only`,
+      );
+    }
+  }
+
   const tls = tlsFiles();
   if (tls) {
     // Second app instance with the same routes, served over TLS.
@@ -271,6 +288,7 @@ function registerHttpsRoutes(app: FastifyInstance): void {
   });
   app.get("/health", async () => ({ ok: true, service: "sbgit", version: "0.1.0", db: true }));
   registerGitRoutes(app);
+  registerSshInfoRoute(app);
   registerAuthRoutes(app);
   registerRepoRoutes(app);
   registerUserRoutes(app);

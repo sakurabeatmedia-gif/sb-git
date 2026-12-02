@@ -57,6 +57,10 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
   const tags = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/git/tags`));
   const releases = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/releases`));
   const contributors = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/insights/contributors`));
+  // Info transport SSH (ronde 6, G-1): port + fingerprint host key,
+  // supaya URL SSH yang ditampilkan benar di server ini (port 22 →
+  // bentuk scp-like ala GitHub, port lain → bentuk ssh://).
+  const sshInfo = useApi(() => api<Record<string, unknown>>('/api/v1/ssh/info'), []);
   const r = unwrapRepo(detail.data);
   const role = repoViewerRole(detail.data, owner, me);
   const canWrite = canWriteRole(role);
@@ -98,9 +102,14 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
     ? (commits.data as { total: number }).total
     : commitList.length;
   const base = window.location.origin;
-  const host = window.location.host;
+  const hostname = window.location.hostname;
   const httpsUrl = `${base}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git`;
-  const sshUrl = `git@${host}:${owner}/${repo}.git`;
+  const sshEnabled = sshInfo.data?.enabled === true;
+  const sshPort = typeof sshInfo.data?.port === 'number' ? (sshInfo.data.port as number) : null;
+  const sshFingerprint = typeof sshInfo.data?.host_key_fingerprint === 'string' ? (sshInfo.data.host_key_fingerprint as string) : '';
+  const sshUrl = sshEnabled && sshPort !== null && sshPort !== 22
+    ? `ssh://git@${hostname}:${sshPort}/${owner}/${repo}.git`
+    : `git@${hostname}:${owner}/${repo}.git`;
   const cliCommand = `gh repo clone ${owner}/${repo}`;
   const zipUrl = `/api/v1/repos/${owner}/${repo}/archive/${encodeURIComponent(currentRef)}.zip`;
   const langs = r ? languageRows(r) : [];
@@ -170,7 +179,11 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
   const crumbs = path ? path.split('/').filter(Boolean) : [];
   const cloneCommand = codeTab === 'https' ? `git clone ${httpsUrl}` : codeTab === 'ssh' ? `git clone ${sshUrl}` : cliCommand;
   const cloneNote = codeTab === 'ssh'
-    ? 'SSH transport is not active yet on SB Git — use HTTPS + personal access token for now.'
+    ? (!sshEnabled
+      ? 'SSH transport is not available on this SB Git server.'
+      : sshPort !== null && sshPort !== 22
+        ? `Clone & push with SSH on port ${sshPort} — add your SSH key in Settings → SSH keys first.`
+        : 'Clone & push with SSH — add your SSH key in Settings → SSH keys first.')
     : codeTab === 'cli'
       ? 'Requires the GitHub CLI (gh) — it works against any git remote once configured.'
       : 'Clone & push with HTTPS + personal access token.';
@@ -222,6 +235,9 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
                     <code className="min-w-0 flex-1 truncate rounded border border-[#30363d] bg-[#0d1117] px-2 py-1 text-xs">{cloneCommand}</code>
                     <Button onClick={() => copy('code', cloneCommand)}>{copied === 'code' ? 'Copied' : 'Copy'}</Button>
                   </div>
+                  {codeTab === 'ssh' && sshFingerprint && (
+                    <p className="mt-2 break-all text-xs text-[#7d8590]">Host key: <code>{sshFingerprint}</code></p>
+                  )}
                   <a className="mt-3 inline-block rounded-md border border-[#30363d] bg-[#21262d] px-3 py-1.5 text-sm text-[#e6edf3]" href={zipUrl}>Download ZIP of {currentRef}</a>
                 </div>
               </div>
@@ -429,7 +445,7 @@ git push -u origin ${currentRef}`}</pre>
 
         <Card className="mt-4 p-4">
           <h2 className="text-sm font-semibold">Clone</h2>
-          <p className="mt-1 text-xs text-[#7d8590]">HTTPS — clone &amp; push memakai HTTPS + personal access token.</p>
+          <p className="mt-1 text-xs text-[#7d8590]">HTTPS — clone &amp; push memakai HTTPS + personal access token. SSH — memakai SSH key dari Settings → SSH keys.</p>
           <div className="mt-2">
             <p className="text-xs text-[#7d8590]">HTTPS</p>
             <div className="flex gap-1">
@@ -437,6 +453,15 @@ git push -u origin ${currentRef}`}</pre>
               <Button onClick={() => copy('HTTPS', httpsUrl)}>{copied === 'HTTPS' ? 'Copied' : 'Copy'}</Button>
             </div>
           </div>
+          {sshEnabled && (
+            <div className="mt-2">
+              <p className="text-xs text-[#7d8590]">SSH</p>
+              <div className="flex gap-1">
+                <code className="min-w-0 flex-1 truncate rounded border border-[#30363d] bg-[#0d1117] px-2 py-1 text-xs">{sshUrl}</code>
+                <Button onClick={() => copy('SSH', sshUrl)}>{copied === 'SSH' ? 'Copied' : 'Copy'}</Button>
+              </div>
+            </div>
+          )}
           <pre className="mt-3 overflow-x-auto rounded border border-[#30363d] bg-[#0d1117] p-2 text-xs">git clone {httpsUrl}</pre>
           <a className="mt-2 inline-block text-sm" href={zipUrl}>Download ZIP of {currentRef}</a>
           <p className="mt-2 text-xs text-[#7d8590]">Push with HTTP Basic auth: any username, password = your personal access token (create one in Settings → Developer settings).</p>

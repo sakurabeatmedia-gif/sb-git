@@ -200,6 +200,19 @@ function SshSection() {
   const [msg, setMsg] = useState('');
   const res = useApi(() => api<Record<string, unknown>>('/api/v1/settings/ssh-keys'));
   const keys = listOf<SshKey>(res.data);
+  // Info transport SSH (ronde 6, G-1): contoh URL + perintah uji yang
+  // benar untuk server ini (port 22 → bentuk scp-like ala GitHub).
+  const sshInfo = useApi(() => api<Record<string, unknown>>('/api/v1/ssh/info'), []);
+  const sshEnabled = sshInfo.data?.enabled === true;
+  const sshPort = typeof sshInfo.data?.port === 'number' ? (sshInfo.data.port as number) : null;
+  const sshFingerprint = typeof sshInfo.data?.host_key_fingerprint === 'string' ? (sshInfo.data.host_key_fingerprint as string) : '';
+  const sshHost = window.location.hostname;
+  const sshExample = sshEnabled && sshPort !== null && sshPort !== 22
+    ? `ssh://git@${sshHost}:${sshPort}/username/repo.git`
+    : `git@${sshHost}:username/repo.git`;
+  const sshTestCommand = sshEnabled && sshPort !== null && sshPort !== 22
+    ? `ssh -T git@${sshHost} -p ${sshPort}`
+    : `ssh -T git@${sshHost}`;
   async function add(e: React.FormEvent) {
     e.preventDefault();
     try {
@@ -217,7 +230,14 @@ function SshSection() {
   return (
     <Card className="max-w-2xl p-5">
       <h2 className="mb-2 text-base font-semibold">SSH keys</h2>
-      <p className="mb-3 text-sm text-[#7d8590]">Keys are stored and shown here. Git-over-SSH transport is not implemented yet (the API returns 501 for it) — use HTTPS with a personal access token for now.</p>
+      {sshEnabled ? (
+        <p className="mb-3 text-sm text-[#7d8590]">These keys are used for git-over-SSH: <code className="text-xs">git clone {sshExample}</code>. Test your connection with <code className="text-xs">{sshTestCommand}</code>.</p>
+      ) : (
+        <p className="mb-3 text-sm text-[#7d8590]">SSH transport is not available on this SB Git server right now — use HTTPS with a personal access token.</p>
+      )}
+      {sshEnabled && sshFingerprint && (
+        <p className="mb-3 break-all text-sm text-[#7d8590]">Host key fingerprint: <code className="text-xs">{sshFingerprint}</code> — check it matches when SSH asks you to confirm the host.</p>
+      )}
       {res.loading && <Loading />}
       {res.error && <ErrorBox err={res.error} onRetry={res.reload} />}
       <ul className="space-y-2">

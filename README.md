@@ -92,9 +92,14 @@ Download a snapshot of any ref as a ZIP:
 GET /api/v1/repos/<owner>/<repo>/archive/<ref>.zip
 ```
 
-Git-over-SSH is **not** implemented yet — the API returns 501 for it and
-the dashboard says so honestly. SSH keys can already be stored in
-Settings; they will be used when SSH transport lands.
+Git-over-SSH is implemented (round 6, G-1): clone/fetch/push with
+`git@host:owner/repo.git` (or `ssh://git@host:PORT/owner/repo.git`
+when the server's SSH port is not 22), authenticating with an SSH key
+stored in Settings → SSH keys (or a repo deploy key). The SSH server
+listens on `SSH_PORT` (default 2222); `GET /api/v1/ssh/info` reports
+whether it is up, its port, and its host-key fingerprint. Public repos
+are readable by any registered key; private repos answer "not found"
+to keys without read access, exactly like the HTTPS transport.
 
 ## Features and status
 
@@ -125,7 +130,6 @@ Honest limits (stated in the UI where they apply):
 - Code search is scoped to the repo(s) you name; there is no global index.
 - Secret scanning is local regex/entropy patterns, not GitHub's partner catalogue.
 - No code-scanning engine is bundled; the Security page says so.
-- Git-over-SSH returns 501 until the transport is built.
 
 The full endpoint reference is `docs/API-CONTRACT.md` (frozen contract)
 and `docs/API.md` (REST reference).
@@ -173,5 +177,8 @@ be pushed.
 - **Honest limits (what SB Git does not do):** no cloud runner fleet
   (one local runner), code search is scoped to the repo(s) you name,
   secret scanning is local patterns only, no code-scanning engine is
-  bundled, and Git-over-SSH is not implemented (the API answers 501
-  for it). These limits are also stated in the UI where they apply.
+  bundled. These limits are also stated in the UI where they apply.
+  (Git-over-SSH used to be on this list; it is implemented since
+  round 6 — see "Git-over-SSH" above. The SSH listener defaults to
+  port 2222; set `SSH_PORT=22` when the deployment listens on 22, and
+  pin the host key across deploys with `SSH_HOST_KEY`.)
