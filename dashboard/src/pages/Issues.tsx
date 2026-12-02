@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { api, getStoredUser, goLogin, labelColor, labelName, listOf, unwrap, type Issue, type IssueComment, type Label, type Milestone } from '../lib/api';
+import { api, getStoredUser, goLogin, labelColor, labelName, listOf, unwrap, type Issue, type IssueComment, type Label, type Milestone, type RepoTemplate } from '../lib/api';
 import { useApi } from '../lib/hooks';
 import { Badge, Button, Card, Empty, ErrorBox, Input, Loading, Markdown, PageTitle, Select, SignInPrompt, StateBadge, Textarea, timeAgo } from '../components/ui';
 import { Reactions } from '../components/Reactions';
@@ -74,23 +74,89 @@ export function IssuesPage({ owner, repo }: { owner: string; repo: string }) {
 export function NewIssuePage({ owner, repo }: { owner: string; repo: string }) {
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
+  const [labels, setLabels] = useState<string[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  // Template issue ala GitHub (ronde 6, P2-A / D-2): bila repo punya
+  // file .github/ISSUE_TEMPLATE/*, tampilkan pemilih template dulu —
+  // isi template masuk ke judul + badan issue (label template ikut
+  // dikirim; hanya label yang sudah ada di repo yang diterapkan).
+  const [chosen, setChosen] = useState<RepoTemplate | 'blank' | null>(null);
+  const tpl = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/templates?kind=issue`), []);
+  const templates = listOf<RepoTemplate>(tpl.data);
+  const blankAllowed = (tpl.data as { blank_allowed?: unknown } | null)?.blank_allowed !== false;
+
+  function choose(t: RepoTemplate) {
+    setChosen(t);
+    if (t.title) setTitle(t.title);
+    setBody(t.body ?? '');
+    setLabels(t.labels ?? []);
+  }
+  function chooseBlank() {
+    setChosen('blank');
+    setTitle('');
+    setBody('');
+    setLabels([]);
+  }
+  function changeTemplate() {
+    setChosen(null);
+    setTitle('');
+    setBody('');
+    setLabels([]);
+  }
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
     setError('');
     try {
-      const r = await api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/issues`, { body: { title, body } });
+      const r = await api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/issues`, { body: { title, body, labels: labels.length ? labels : undefined } });
       const created = unwrap<Issue>(r, 'issue');
       if (!created?.number) throw new Error('Issue created, but the server did not return its number.');
       navigate(`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${created.number}`);
     } catch (err) { setError(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); }
   }
+  // Ada template tapi belum dipilih → halaman pilih template (ala GitHub).
+  if (templates.length > 0 && chosen === null) {
+    return (
+      <div className="max-w-2xl">
+        <PageTitle title="New issue" subtitle={`${owner}/${repo} — choose a template`} />
+        <div className="space-y-2">
+          {templates.map((t) => (
+            <Card key={t.path} className="flex items-start justify-between gap-3 px-4 py-3">
+              <div className="min-w-0">
+                <p className="text-sm font-semibold">{t.name}</p>
+                {t.about && <p className="mt-0.5 text-xs text-[#7d8590]">{t.about}</p>}
+                {t.is_form && <p className="mt-0.5 text-xs text-[#7d8590]">Issue form (YAML) — not yet supported by SB Git.</p>}
+                <p className="mt-0.5 text-xs text-[#7d8590]">{t.path}</p>
+              </div>
+              <Button disabled={!!t.is_form} onClick={() => choose(t)}>Use template</Button>
+            </Card>
+          ))}
+          {blankAllowed && (
+            <Card className="flex items-start justify-between gap-3 px-4 py-3">
+              <div>
+                <p className="text-sm font-semibold">Open a blank issue</p>
+                <p className="mt-0.5 text-xs text-[#7d8590]">No template — describe the issue freely.</p>
+              </div>
+              <Button onClick={chooseBlank}>Open a blank issue</Button>
+            </Card>
+          )}
+          {!blankAllowed && <p className="text-xs text-[#7d8590]">Blank issues are disabled for this repository (see .github/ISSUE_TEMPLATE/config.yml).</p>}
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="max-w-2xl">
       <PageTitle title="New issue" subtitle={`${owner}/${repo}`} />
       <Card className="p-5">
+        {chosen && chosen !== 'blank' && (
+          <p className="mb-3 text-sm text-[#7d8590]">
+            Using template: <span className="font-semibold text-[#e6edf3]">{chosen.name}</span>
+            {labels.length > 0 && <> · labels: {labels.join(', ')}</>}
+            {' '}<button type="button" className="text-[#58a6ff] underline" onClick={changeTemplate}>Change template</button>
+          </p>
+        )}
         <form onSubmit={submit} className="space-y-4">
           <label className="block text-sm"><span className="mb-1 block">Title *</span><Input value={title} onChange={(e) => setTitle(e.target.value)} required /></label>
           <label className="block text-sm"><span className="mb-1 block">Body (Markdown)</span><Textarea value={body} onChange={(e) => setBody(e.target.value)} rows={10} /></label>

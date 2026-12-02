@@ -283,11 +283,11 @@ export interface TriggerPrOpts {
   baseBranch: string;
   headBranch: string;
   headSha: string;
-  action: "opened" | "synchronize" | "reopened";
+  action: "opened" | "synchronize" | "reopened" | "ready_for_review";
   actorId?: string | null;
 }
 
-/** pull_request event for one PR (opened / synchronize / reopened). */
+/** pull_request event for one PR (opened / synchronize / reopened / ready_for_review). */
 export async function triggerPullRequestRuns(opts: TriggerPrOpts): Promise<string[]> {
   const bare = repoBarePath(opts.repo.owner, opts.repo.name, opts.repo.isOrg);
   const changedFiles = await changedFilesForPr(bare, opts.baseBranch, opts.headBranch);

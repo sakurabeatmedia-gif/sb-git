@@ -27,6 +27,7 @@ import { handlePagesByHostname, rawHost, siteNotFoundHtml } from "./domains/host
 import { registerOrgRoutes } from "./routes/orgs";
 import { registerDiscussionRoutes } from "./routes/discussions";
 import { registerReactionRoutes } from "./routes/reactions";
+import { registerTemplateRoutes } from "./routes/templates";
 import { registerGistRoutes } from "./routes/gists";
 import { registerSecurityRoutes } from "./routes/security";
 import { registerGraphqlRoutes } from "./routes/graphql";
@@ -87,6 +88,7 @@ export function buildApp(): FastifyInstance {
   registerOrgRoutes(app);
   registerDiscussionRoutes(app);
   registerReactionRoutes(app);
+  registerTemplateRoutes(app);
   registerGistRoutes(app);
   registerSecurityRoutes(app);
   registerGraphqlRoutes(app);

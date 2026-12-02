@@ -946,6 +946,13 @@ export function registerRepoRoutes(app: FastifyInstance): void {
       return reply.code(400).send({ error: "Cannot delete the default branch" });
     }
     const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name, !!loaded.repo.org_id);
+    // Ronde 6, P2-A: pola bug yang sama seperti hapus tag sebelum
+    // diperbaiki (P1-A) — `git update-ref -d` mengembalikan 0 WALAU ref
+    // tidak ada (hapus ref yang tak ada = no-op sukses), jadi keberadaan
+    // branch harus dicek dulu, kalau tidak DELETE branch yang sudah
+    // hilang akan salah menjawab 200.
+    const exists = await runOk("git", ["--git-dir", barePath, "show-ref", "--verify", `refs/heads/${name}`]);
+    if (exists.code !== 0) return reply.code(404).send({ error: "Branch not found" });
     const r = await runOk("git", ["--git-dir", barePath, "update-ref", "-d", `refs/heads/${name}`]);
     if (r.code !== 0) return reply.code(404).send({ error: "Branch not found" });
     return reply.send({ ok: true });

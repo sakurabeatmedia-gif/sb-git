@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { api, getStoredUser, goLogin, listOf, unwrap, type IssueComment, type PullRequest } from '../lib/api';
+import { useEffect, useState } from 'react';
+import { api, getStoredUser, goLogin, listOf, unwrap, type IssueComment, type PullRequest, type RepoTemplate } from '../lib/api';
 import { useApi } from '../lib/hooks';
 import { Button, Card, Empty, ErrorBox, Input, Loading, Markdown, PageTitle, Select, SignInPrompt, StateBadge, Textarea, timeAgo } from '../components/ui';
 import { Reactions } from '../components/Reactions';
@@ -56,6 +56,17 @@ export function NewPullPage({ owner, repo }: { owner: string; repo: string }) {
   const [draft, setDraft] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  // Template PR ala GitHub (ronde 6, P2-A / D-2): bila repo punya file
+  // .github/PULL_REQUEST_TEMPLATE*, isinya dipakai mengisi badan PR —
+  // otomatis bila hanya ada satu, pemilih bila ada beberapa.
+  const tpl = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/templates?kind=pr`), []);
+  const templates = listOf<RepoTemplate>(tpl.data);
+  const [tplApplied, setTplApplied] = useState('');
+  useEffect(() => {
+    if (tplApplied || templates.length !== 1) return;
+    setBody(templates[0].body ?? '');
+    setTplApplied(templates[0].path);
+  }, [templates, tplApplied]);
   const compare = useApi(
     () => head ? api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/git/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`) : Promise.resolve(null),
     [base, head],
@@ -88,6 +99,15 @@ export function NewPullPage({ owner, repo }: { owner: string; repo: string }) {
           )}
           {compare.error && <p className="text-sm text-[#7d8590]">Compare unavailable: {compare.error instanceof Error ? compare.error.message : ''}</p>}
           <label className="block text-sm"><span className="mb-1 block">Title *</span><Input value={title} onChange={(e) => setTitle(e.target.value)} required /></label>
+          {templates.length > 1 && (
+            <label className="block text-sm"><span className="mb-1 block">Template</span>
+              <Select value={tplApplied} onChange={(e) => { const t = templates.find((x) => x.path === e.target.value); if (t) { setBody(t.body ?? ''); setTplApplied(t.path); } }}>
+                <option value="">Choose a template…</option>
+                {templates.map((t) => <option key={t.path} value={t.path}>{t.name}</option>)}
+              </Select>
+            </label>
+          )}
+          {templates.length === 1 && tplApplied && <p className="text-xs text-[#7d8590]">Using pull request template: {templates[0].name}</p>}
           <label className="block text-sm"><span className="mb-1 block">Body (Markdown)</span><Textarea value={body} onChange={(e) => setBody(e.target.value)} rows={8} /></label>
           <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={draft} onChange={(e) => setDraft(e.target.checked)} /> Create as draft pull request</label>
           {error && <p className="text-sm text-[#f85149]">{error}</p>}
@@ -153,6 +173,14 @@ export function PullDetailPage({ owner, repo, number }: { owner: string; repo: s
       setMsg(r.number ? `Revert pull request #${r.number} created.` : 'Revert created (see new branch / pull request).');
     } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
   }
+  // Ronde 6, P2-A (D-1): draft PR → "Ready for review" ala GitHub.
+  async function readyForReview() {
+    try {
+      await api(`/api/v1/repos/${owner}/${repo}/pulls/${number}/ready`, { method: 'POST' });
+      setMsg('Pull request marked ready for review.');
+      pr.reload();
+    } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
+  }
 
   if (pr.loading) return <Loading />;
   if (pr.error) return <ErrorBox err={pr.error} onRetry={pr.reload} />;
@@ -165,7 +193,7 @@ export function PullDetailPage({ owner, repo, number }: { owner: string; repo: s
     <div>
       <PageTitle
         title={p.title}
-        subtitle={`#${p.number} · ${p.state} · ${p.base ?? p.base_branch ?? ''} ← ${p.head ?? p.head_branch ?? ''} · opened ${timeAgo(p.created_at)} by ${p.author ?? ''}`}
+        subtitle={`#${p.number} · ${p.draft ? 'Draft' : p.state} · ${p.base ?? p.base_branch ?? ''} ← ${p.head ?? p.head_branch ?? ''} · opened ${timeAgo(p.created_at)} by ${p.author ?? ''}`}
         actions={me ? <>{p.state === 'open' ? <Button onClick={() => closeReopen('close')}>Close</Button> : <Button onClick={() => closeReopen('reopen')}>Reopen</Button>}<Button onClick={revert}>Revert</Button></> : undefined}
       />
       <div className="mb-4 flex gap-1 border-b border-[#30363d]">
@@ -243,6 +271,9 @@ export function PullDetailPage({ owner, repo, number }: { owner: string; repo: s
             <h3 className="text-sm font-semibold">Merge</h3>
             {p.state !== 'open' && <p className="mt-1 text-sm text-[#7d8590]">This pull request is {p.state}.</p>}
             {p.draft && <p className="mt-1 text-sm text-[#f85149]">Draft pull requests cannot be merged.</p>}
+            {p.draft && p.state === 'open' && me && (
+              <Button variant="success" onClick={readyForReview} className="mt-2 w-full justify-center">Ready for review</Button>
+            )}
             {mergeable === false && (
               <p className="mt-1 text-sm text-[#f85149]">Cannot merge: {blocked ?? 'merge conflicts or failing checks'}. Resolve conflicts first (see below).</p>
             )}

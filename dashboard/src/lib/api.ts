@@ -266,6 +266,17 @@ export interface PullRequest {
   updated_at?: string;
 }
 
+export interface RepoTemplate {
+  name: string;
+  about?: string;
+  title?: string;
+  labels?: string[];
+  assignees?: string[];
+  path: string;
+  body?: string;
+  is_form?: boolean;
+}
+
 export interface Workflow {
   name: string;
   path?: string;
@@ -335,6 +346,7 @@ export interface Gist {
 
 export interface Discussion {
   id: string | number;
+  number?: number;
   title: string;
   body?: string;
   category?: string;

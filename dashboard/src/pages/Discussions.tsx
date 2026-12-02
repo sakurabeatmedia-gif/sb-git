@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { api, getStoredUser, goLogin, listOf, unwrap, type Discussion } from '../lib/api';
 import { useApi } from '../lib/hooks';
 import { Button, Card, Empty, ErrorBox, Input, Loading, Markdown, PageTitle, Select, SignInPrompt, Textarea, timeAgo } from '../components/ui';
+import { Reactions } from '../components/Reactions';
 
 const CATEGORIES = ['Announcements', 'Q&A', 'Ideas', 'General'];
 
@@ -42,7 +43,9 @@ export function DiscussionsPage({ owner, repo }: { owner: string; repo: string }
       <ul className="space-y-2">
         {list.map((d) => (
           <Card key={String(d.id)} className="px-4 py-3">
-            <a href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/discussions/${d.id}`} className="text-sm font-semibold">{d.title}</a>
+            {/* Rute detail diskusi memakai NUMBER (:n), bukan UUID id —
+                tautan lama (d.id) selalu mendarat di 404/NaN. */}
+            <a href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/discussions/${d.number ?? d.id}`} className="text-sm font-semibold">{d.title}</a>
             <p className="mt-0.5 text-xs text-[#7d8590]">
               {d.category ?? ''} · {d.author ?? ''} · {timeAgo(d.created_at)} · {d.upvotes ?? 0} upvotes · {d.comments_count ?? 0} comments
               {d.answer_id ? ' · Answered' : ''}
@@ -75,17 +78,18 @@ export function DiscussionDetailPage({ owner, repo, id }: { owner: string; repo:
   const [comment, setComment] = useState('');
   const [msg, setMsg] = useState('');
   const d = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/discussions/${id}`));
-  const comments = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/discussions/${id}/comments`));
-  // GET /discussions/:id mengembalikan {discussion, comments} — unwrap.
+  // GET /discussions/:n sudah mengembalikan {discussion, comments} —
+  // tidak ada endpoint GET .../comments terpisah (halaman ini dulu
+  // memanggilnya dan selalu 404, sehingga komentar tak pernah tampil).
   const disc = unwrap<Discussion>(d.data, 'discussion');
-  const clist = listOf<{ id: string | number; body: string; author?: string; created_at?: string }>(comments.data);
+  const clist = listOf<{ id: string | number; body: string; author?: string; created_at?: string }>((d.data as { comments?: unknown } | null)?.comments);
 
   async function postComment(e: React.FormEvent) {
     e.preventDefault();
     try {
       await api(`/api/v1/repos/${owner}/${repo}/discussions/${id}/comments`, { body: { body: comment } });
       setComment('');
-      comments.reload();
+      d.reload();
     } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
   }
   async function upvote() {
@@ -120,7 +124,12 @@ export function DiscussionDetailPage({ owner, repo, id }: { owner: string; repo:
         actions={<><Button onClick={upvote}>Upvote ({disc.upvotes ?? 0})</Button><Button onClick={convertToIssue}>Convert to issue</Button></>}
       />
       {msg && <p className="mb-3 text-sm text-[#7d8590]">{msg}</p>}
-      <Card className="p-4">{disc.body ? <Markdown source={disc.body} /> : <p className="text-sm text-[#7d8590]">No body.</p>}</Card>
+      <Card className="p-4">
+        {disc.body ? <Markdown source={disc.body} /> : <p className="text-sm text-[#7d8590]">No body.</p>}
+        {/* Reactions di Discussions (ronde 6, P2-A) — backend sudah
+            mendukung subjek discussion/discussion_comment sejak P1-A. */}
+        <Reactions owner={owner} repo={repo} subjectType="discussion" subjectId={disc.id ? String(disc.id) : null} />
+      </Card>
       <h2 className="mb-2 mt-6 text-base font-semibold">Comments</h2>
       <ul className="space-y-3">
         {clist.map((c) => (
@@ -130,12 +139,13 @@ export function DiscussionDetailPage({ owner, repo, id }: { owner: string; repo:
               {disc.answer_id && String(disc.answer_id) === String(c.id) ? ' · Marked as answer' : ''}
             </p>
             <div className="mt-1"><Markdown source={c.body} /></div>
+            <Reactions owner={owner} repo={repo} subjectType="discussion_comment" subjectId={c.id ? String(c.id) : null} />
             {me && disc.category === 'Q&A' && (
               <Button className="mt-2" variant="ghost" onClick={() => markAnswer(c.id)}>Mark as answer</Button>
             )}
           </Card>
         ))}
-        {clist.length === 0 && !comments.loading && <p className="text-sm text-[#7d8590]">No comments yet.</p>}
+        {clist.length === 0 && !d.loading && <p className="text-sm text-[#7d8590]">No comments yet.</p>}
       </ul>
       <Card className="mt-4 p-4">
         {me ? (

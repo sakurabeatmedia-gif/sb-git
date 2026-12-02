@@ -407,6 +407,27 @@ export function registerPrRoutes(app: FastifyInstance): void {
     return { ok: true };
   });
 
+  // Ronde 6, P2-A (D-1): draft PR bisa diubah jadi "Ready for review"
+  // ala GitHub — hanya penulis PR yang boleh (GitHub: hanya author).
+  // Sesudah ini PR bisa di-merge seperti biasa (merge tetap menolak
+  // draft — lihat endpoint merge di atas).
+  app.post("/api/v1/repos/:owner/:repo/pulls/:n/ready", async (req) => {
+    const p = req.params as { owner: string; repo: string; n: string };
+    const { repo, user } = await requireRepoRole(req, p.owner, p.repo, "Triage");
+    const { rows } = await pool.query("SELECT * FROM prs WHERE repo_id=$1 AND number=$2 AND state='open'", [repo.id, Number(p.n)]);
+    if (!rows.length) throw notFound("open pull request not found");
+    const pr = rows[0] as PrRow;
+    if (!pr.draft) throw badRequest("pull request is not a draft");
+    if (pr.author_id !== user.id) throw forbidden("only the pull request author can mark it ready for review");
+    await pool.query("UPDATE prs SET draft=false, updated_at=now() WHERE id=$1", [pr.id]);
+    const updated = { ...pr, draft: false };
+    await logActivity(repo.id, user.id, "pr_ready", `PR #${pr.number} marked ready for review`, { number: pr.number });
+    await dispatchWebhooks(repo.id, "pull_request", { action: "ready_for_review", pull_request: await prJson(repo, updated), repository: `${repo.owner_name}/${repo.name}` });
+    // Actions: PR siap review = event pull_request (ready_for_review).
+    await triggerPullRequestRuns({ repo: triggerRepoOf(repo), number: pr.number, baseBranch: pr.base_branch, headBranch: pr.head_branch, headSha: pr.head_sha || "", action: "ready_for_review", actorId: user.id }).catch(() => undefined);
+    return { pull: await prJson(repo, updated) };
+  });
+
   app.post("/api/v1/repos/:owner/:repo/pulls/:n/resolve", async (req) => {
     const p = req.params as { owner: string; repo: string; n: string };
     const { repo, user } = await requireRepoRole(req, p.owner, p.repo, "Write");
