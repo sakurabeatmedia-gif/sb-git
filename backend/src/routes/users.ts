@@ -325,9 +325,12 @@ export function registerUserRoutes(app: FastifyInstance): void {
   app.get("/api/v1/settings/emails", async (req: FastifyRequest, reply: FastifyReply) => {
     const user = await requireAuth(req, reply);
     if (!user) return;
-    // v1 has a single account email. There is no SMTP server configured
-    // on this instance, so verification links are not sent; the address
-    // is reported as unverified rather than faking a verified flag.
+    // Ronde 6, P1-B: status verifikasi kini mengikuti SMTP yang sebenarnya
+    // (dulu selalu "not_configured" karena memang belum ada SMTP). Nilai
+    // "available" HANYA berarti server SMTP terkonfigurasi — pengiriman
+    // tautan verifikasi sendiri belum diimplementasikan di versi ini.
+    const { isSmtpConfigured } = await import("../mail");
+    const verification = (await isSmtpConfigured()) ? "available" : "not_configured";
     const emails: Array<{ email: string; primary: boolean; verified: boolean }> = [
       { email: user.email, primary: true, verified: false },
     ];
@@ -345,7 +348,7 @@ export function registerUserRoutes(app: FastifyInstance): void {
     }
     return reply.send({
       emails,
-      verification: "not_configured",
+      verification,
     });
   });
 
@@ -377,10 +380,12 @@ export function registerUserRoutes(app: FastifyInstance): void {
       // L5: adding an email to an account is a security-relevant change —
       // record it in the audit trail (CORE audit_log, repo_id null).
       await audit(user.id, "user.email.add", null, { email: rows[0].email });
+      const { isSmtpConfigured } = await import("../mail");
+      const verification = (await isSmtpConfigured()) ? "available" : "not_configured";
       return reply.send({
         ok: true,
         email: { email: rows[0].email, verified: false, primary: false },
-        verification: "not_configured",
+        verification,
       });
     } catch (err) {
       if ((err as { code?: string }).code === "23505") {
@@ -388,6 +393,146 @@ export function registerUserRoutes(app: FastifyInstance): void {
       }
       throw err;
     }
+  });
+
+  /* ---------------- SMTP + email notifications (ronde 6, P1-B) -------- */
+
+  // Konfigurasi SMTP adalah pengaturan tingkat instance (bukan data repo
+  // pengguna): hanya is_admin yang boleh membaca/mengubahnya. is_admin
+  // TIDAK memberi hak atas repo orang lain (aturan ronde 4 tetap utuh) —
+  // gerbang ini hanya soal server mail instance ini.
+  async function requireSiteAdmin(req: FastifyRequest, reply: FastifyReply) {
+    const user = await requireAuth(req, reply);
+    if (!user) return null;
+    if (!user.is_admin) {
+      reply.code(403).send({ error: "only site admins can manage SMTP settings" });
+      return null;
+    }
+    return user;
+  }
+
+  // Status jujur yang boleh dibaca semua pengguna login — tanpa kredensial:
+  // dipakai UI untuk menyatakan email aktif atau belum, bukan mengklaim.
+  app.get("/api/v1/settings/smtp/status", async (req: FastifyRequest, reply: FastifyReply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const { isSmtpConfigured, smtpConfigSource } = await import("../mail");
+    return reply.send({ configured: await isSmtpConfigured(), source: await smtpConfigSource() });
+  });
+
+  app.get("/api/v1/settings/smtp", async (req: FastifyRequest, reply: FastifyReply) => {
+    const user = await requireSiteAdmin(req, reply);
+    if (!user) return;
+    const { getSmtpConfig, publicSmtpConfig, smtpConfigSource } = await import("../mail");
+    const cfg = await getSmtpConfig();
+    const source = await smtpConfigSource();
+    return reply.send({ ...publicSmtpConfig(cfg, source), editable: source !== "env" });
+  });
+
+  app.put("/api/v1/settings/smtp", async (req: FastifyRequest, reply: FastifyReply) => {
+    const user = await requireSiteAdmin(req, reply);
+    if (!user) return;
+    const { getSmtpConfig, setSmtpConfig, smtpConfigSource } = await import("../mail");
+    if ((await smtpConfigSource()) === "env") {
+      return reply.code(409).send({ error: "SMTP is configured through environment variables (SMTP_HOST) — change it there, not in Settings" });
+    }
+    const b = (req.body || {}) as { host?: string; port?: number; secure?: boolean; username?: string; password?: string; from?: string };
+    const host = (b.host || "").trim();
+    if (!host) {
+      await setSmtpConfig(null);
+      return reply.send({ configured: false, source: "none" });
+    }
+    if (host.length > 253 || /\s/.test(host)) {
+      return reply.code(400).send({ error: "host is not a valid hostname" });
+    }
+    const port = Number(b.port) || 587;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return reply.code(400).send({ error: "port must be 1–65535" });
+    }
+    const from = (b.from || "").trim() || "SB Git <noreply@localhost>";
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}>?$/.test(from.replace(/^.*</, ""))) {
+      return reply.code(400).send({ error: "from must be an email address, optionally as 'Name <email>'" });
+    }
+    const prev = await getSmtpConfig();
+    // Password yang tidak dikirim = password lama dipertahankan (UI hanya
+    // menampilkan has_password, tidak pernah nilai aslinya).
+    const password = b.password !== undefined && b.password !== "" ? b.password : (prev?.password || "");
+    await setSmtpConfig({
+      host, port, secure: !!b.secure,
+      username: (b.username || "").trim(), password, from,
+    });
+    await audit(user.id, "site.smtp.update", null, { host, port });
+    return reply.send({ configured: true, source: "db", host, port, secure: !!b.secure, username: (b.username || "").trim(), from, has_password: password.length > 0, editable: true });
+  });
+
+  app.post("/api/v1/settings/smtp/test", async (req: FastifyRequest, reply: FastifyReply) => {
+    const user = await requireSiteAdmin(req, reply);
+    if (!user) return;
+    const { getSmtpConfig, sendMailSmtp } = await import("../mail");
+    const cfg = await getSmtpConfig();
+    if (!cfg) {
+      return reply.code(400).send({ error: "no SMTP server configured — set host/port in Settings → SMTP first" });
+    }
+    const b = (req.body || {}) as { to?: string };
+    const to = ((b.to || "").trim() || user.email).toLowerCase();
+    if (!EMAIL_RE.test(to)) {
+      return reply.code(400).send({ error: "a valid recipient email is required" });
+    }
+    try {
+      await sendMailSmtp(cfg, {
+        to,
+        subject: "[SB Git] Test email",
+        text: "This is a test email from your SB Git instance. If you can read this, SMTP delivery works.\n",
+      });
+      return reply.send({ ok: true, to });
+    } catch (err) {
+      return reply.code(502).send({ error: `SMTP test failed: ${errMessage(err).slice(0, 300)}` });
+    }
+  });
+
+  app.get("/api/v1/settings/notifications/email", async (req: FastifyRequest, reply: FastifyReply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const { getEmailPrefs, isSmtpConfigured, EMAIL_EVENTS } = await import("../mail");
+    const prefs = await getEmailPrefs(user.id);
+    return reply.send({
+      email_enabled: prefs.email_enabled,
+      events: prefs.events,
+      smtp_configured: await isSmtpConfigured(),
+      available_events: EMAIL_EVENTS,
+    });
+  });
+
+  app.put("/api/v1/settings/notifications/email", async (req: FastifyRequest, reply: FastifyReply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const { setEmailPrefs, isSmtpConfigured, EMAIL_EVENTS } = await import("../mail");
+    const b = (req.body || {}) as { email_enabled?: boolean; events?: Record<string, boolean> };
+    if (b.email_enabled !== undefined && typeof b.email_enabled !== "boolean") {
+      return reply.code(400).send({ error: "email_enabled must be a boolean" });
+    }
+    if (b.events !== undefined && (typeof b.events !== "object" || b.events === null || Array.isArray(b.events))) {
+      return reply.code(400).send({ error: "events must be an object of event → boolean" });
+    }
+    const prefs = await setEmailPrefs(user.id, b);
+    return reply.send({
+      email_enabled: prefs.email_enabled,
+      events: prefs.events,
+      smtp_configured: await isSmtpConfigured(),
+      available_events: EMAIL_EVENTS,
+    });
+  });
+
+  app.get("/api/v1/settings/notifications/email/deliveries", async (req: FastifyRequest, reply: FastifyReply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const { rows } = await pool.query(
+      `SELECT d.id, d.to_email, d.subject, d.status, d.error, d.created_at, n.title AS notification_title
+         FROM email_deliveries d LEFT JOIN notifications n ON n.id = d.notification_id
+        WHERE d.user_id=$1 ORDER BY d.created_at DESC LIMIT 50`,
+      [user.id],
+    );
+    return reply.send({ deliveries: rows });
   });
 
   /* ---------------- organisations (list) ---------------- */

@@ -3,6 +3,7 @@ import { api, getStoredUser, goLogin, listOf, orgViewerRole, repoFull, repoName,
 import { useApi } from '../lib/hooks';
 import { Button, Card, Empty, ErrorBox, Input, Loading, PageTitle, Textarea, timeAgo } from '../components/ui';
 import { navigate, repoUrl } from '../lib/router';
+import { OrgProjectsPage } from './Projects';
 
 export function OrgsListPage() {
   // The API contract has no "list my organizations" endpoint (only create,
@@ -119,13 +120,14 @@ export function OrgPage({ org, page }: { org: string; page: string }) {
   const tabs = [
     { key: 'overview', label: 'Overview' },
     { key: 'repositories', label: 'Repositories' },
+    ...(isMember ? [{ key: 'projects', label: 'Projects' }] : []),
     ...(isMember ? [{ key: 'people', label: 'People' }] : []),
     ...(isMember ? [{ key: 'teams', label: 'Teams' }] : []),
     ...(canManage ? [{ key: 'audit', label: 'Audit log' }] : []),
     ...(canManage ? [{ key: 'settings', label: 'Settings' }] : []),
   ];
   // URL langsung ke tab yang bukan hak viewer: jelaskan, jangan render kosong.
-  const tabDenied = (page === 'people' || page === 'teams') ? !isMember : (page === 'audit' || page === 'settings') ? !canManage : false;
+  const tabDenied = (page === 'people' || page === 'teams' || page === 'projects') ? !isMember : (page === 'audit' || page === 'settings') ? !canManage : false;
 
   return (
     <div>
@@ -176,6 +178,7 @@ export function OrgPage({ org, page }: { org: string; page: string }) {
           {repoList.length === 0 && <Empty title="No repositories in this organization yet" />}
         </ul>
       )}
+      {!tabDenied && page === 'projects' && <OrgProjectsPage org={org} />}
       {!tabDenied && page === 'people' && (
         <Card className="max-w-2xl p-5">
           <h2 className="mb-2 text-base font-semibold">People</h2>

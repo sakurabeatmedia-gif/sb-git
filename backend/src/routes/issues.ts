@@ -7,7 +7,7 @@ import { pool } from "../collab-shared";
 import {
   ApiError, badRequest, forbidden, notFound,
   requireAuth, requireRepoRead, requireRepoRole, requireRepoInteract, resolveRepo,
-  nextNumber, notify, notifyMentions, subscribe, logActivity,
+  nextNumber, notify, notifyMentions, notifyRepoWatchers, subscribe, logActivity,
   dispatchWebhooks, roleFor, type RepoRow, type AuthUser,
 } from "../collab-shared";
 
@@ -243,6 +243,14 @@ export function registerIssueRoutes(app: FastifyInstance): void {
       await notify({ userId: assigneeId, repoId: repo.id, type: "issue", reason: "assign", title: `Assigned: ${issue.title} (#${n})`, url: `/api/v1/repos/${repo.owner_name}/${repo.name}/issues/${n}`, actorId: user.id, refType: "issue", refNumber: n });
     }
     await notifyMentions(b.body || "", repo, user.id, `/api/v1/repos/${repo.owner_name}/${repo.name}/issues/${n}`, "issue", n, `Mentioned in #${n}: ${issue.title}`);
+    // Ronde 6, P1-B: watcher repo diberitahu tentang issue baru (alasan
+    // email "new_issue") — sebelumnya hanya assignee + mention.
+    await notifyRepoWatchers(repo, user.id, {
+      type: "issue", reason: "new_issue",
+      title: `New issue #${n}: ${issue.title}`,
+      url: `/api/v1/repos/${repo.owner_name}/${repo.name}/issues/${n}`,
+      refType: "issue", refNumber: n,
+    });
     await logActivity(repo.id, user.id, "issue_opened", `Issue #${n}: ${issue.title}`, { number: n });
     await dispatchWebhooks(repo.id, "issues", { action: "opened", issue: await issueJson(repo, issue), repository: `${repo.owner_name}/${repo.name}` });
     return { issue: await issueJson(repo, issue) };

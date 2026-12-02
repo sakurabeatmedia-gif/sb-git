@@ -357,10 +357,52 @@ export interface ProjectItem {
   id: string | number;
   title?: string;
   type?: 'issue' | 'pr' | 'draft';
+  item_type?: 'issue' | 'pr' | 'draft';
   number?: number;
+  issue_number?: number;
+  pr_number?: number;
+  issue_title?: string;
+  pr_title?: string;
+  issue_repo_owner?: string;
+  issue_repo_name?: string;
+  pr_repo_owner?: string;
+  pr_repo_name?: string;
   status?: string;
   column?: string;
   body?: string;
+}
+
+/** Preferensi notifikasi email + status SMTP (ronde 6, P1-B). */
+export interface EmailPrefs {
+  email_enabled: boolean;
+  events: Record<string, boolean>;
+  smtp_configured: boolean;
+  available_events: { key: string; label: string }[];
+}
+
+export interface SmtpStatus {
+  configured: boolean;
+  source: 'db' | 'env' | 'none';
+}
+
+export interface SmtpConfig extends SmtpStatus {
+  host?: string;
+  port?: number;
+  secure?: boolean;
+  username?: string;
+  from?: string;
+  has_password?: boolean;
+  editable?: boolean;
+}
+
+export interface EmailDelivery {
+  id: string | number;
+  to_email?: string;
+  subject?: string;
+  status: 'sent' | 'failed' | 'skipped_no_smtp' | 'skipped_disabled';
+  error?: string;
+  created_at?: string;
+  notification_title?: string;
 }
 
 export interface WikiPage {

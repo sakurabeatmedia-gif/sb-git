@@ -632,9 +632,9 @@ export async function notify(input: NotifyInput): Promise<void> {
     );
     if (rows.length && rows[0].unsubscribed) return;
   }
-  await pool.query(
+  const { rows: inserted } = await pool.query(
     `INSERT INTO notifications (user_id, repo_id, type, reason, title, url, actor_id, ref_type, ref_number)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
     [
       input.userId,
       input.repoId || null,
@@ -647,6 +647,17 @@ export async function notify(input: NotifyInput): Promise<void> {
       input.refNumber || null,
     ],
   );
+  // Email (ronde 6, P1-B): fire-and-forget — SMTP yang lambat/rusak tidak
+  // boleh memblokir pembuatan issue/PR/komentar. deliverEmail... tidak
+  // pernah throw; tanpa SMTP, percobaan tercatat skipped_no_smtp.
+  const { deliverEmailForNotification } = await import("./mail");
+  void deliverEmailForNotification({
+    id: inserted[0].id as string,
+    userId: input.userId,
+    reason: input.reason,
+    title: input.title,
+    url: input.url || null,
+  }).catch(() => undefined);
 }
 
 export async function notifyMentions(
@@ -667,6 +678,34 @@ export async function notifyMentions(
         title, url, actorId, refType, refNumber,
       });
     }
+  }
+}
+
+/**
+ * Beri tahu para watcher repo (level 'all') + pelanggan notifikasi repo
+ * tentang issue/PR baru — perilaku GitHub untuk "Watching". Dipakai saat
+ * issue/PR dibuat (ronde 6, P1-B — sebelumnya hanya assignee + mention
+ * yang diberitahu, sehingga email "issue/PR baru di repo yang di-watch"
+ * tidak punya pemicu). Aktor sendiri tidak diberitahu; notify() tetap
+ * menghormati unsubscribe per repo.
+ */
+export async function notifyRepoWatchers(
+  repo: RepoRow,
+  actorId: string,
+  n: { type: string; reason: string; title: string; url: string; refType: string; refNumber: number },
+): Promise<void> {
+  const { rows } = await pool.query(
+    `SELECT user_id AS id FROM watches WHERE repo_id=$1 AND level='all'
+      UNION
+     SELECT user_id AS id FROM notification_subscriptions WHERE repo_id=$1 AND unsubscribed=false`,
+    [repo.id],
+  );
+  for (const r of rows) {
+    if (r.id === actorId) continue;
+    await notify({
+      userId: r.id as string, repoId: repo.id, type: n.type, reason: n.reason,
+      title: n.title, url: n.url, actorId, refType: n.refType, refNumber: n.refNumber,
+    });
   }
 }
 

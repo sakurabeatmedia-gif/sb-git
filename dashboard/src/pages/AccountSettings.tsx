@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { api, getStoredUser, listOf, setSession, unwrap, type PatToken, type SshKey, type User } from '../lib/api';
+import { api, getStoredUser, listOf, setSession, unwrap, type EmailDelivery, type EmailPrefs, type PatToken, type SmtpConfig, type SshKey, type User } from '../lib/api';
 import { useApi } from '../lib/hooks';
 import { Button, Card, ErrorBox, Input, Loading, PageTitle, Textarea, timeAgo } from '../components/ui';
 
-type Section = 'profile' | 'emails' | 'password' | 'twofa' | 'ssh' | 'gpg' | 'tokens' | 'apps' | 'sessions';
+type Section = 'profile' | 'emails' | 'notifications' | 'smtp' | 'password' | 'twofa' | 'ssh' | 'gpg' | 'tokens' | 'apps' | 'sessions';
 
 export default function AccountSettingsPage({ section }: { section?: string }) {
   const active = (section as Section) || 'profile';
@@ -11,6 +11,8 @@ export default function AccountSettingsPage({ section }: { section?: string }) {
   const tabs: { key: Section; label: string }[] = [
     { key: 'profile', label: 'Profile' },
     { key: 'emails', label: 'Emails' },
+    { key: 'notifications', label: 'Notifications' },
+    ...(user?.is_admin ? [{ key: 'smtp' as Section, label: 'SMTP' }] : []),
     { key: 'password', label: 'Password' },
     { key: 'twofa', label: 'Two-factor auth' },
     { key: 'ssh', label: 'SSH keys' },
@@ -32,6 +34,8 @@ export default function AccountSettingsPage({ section }: { section?: string }) {
       </div>
       {active === 'profile' && <ProfileSection />}
       {active === 'emails' && <EmailsSection />}
+      {active === 'notifications' && <NotificationsSection />}
+      {active === 'smtp' && <SmtpSection />}
       {active === 'password' && <PasswordSection />}
       {active === 'twofa' && <TwoFaSection />}
       {active === 'ssh' && <SshSection />}
@@ -90,12 +94,18 @@ function EmailsSection() {
   const [msg, setMsg] = useState('');
   const res = useApi(() => api<Record<string, unknown>>('/api/v1/settings/emails'));
   const emails = listOf<{ email: string; verified?: boolean; primary?: boolean }>(res.data);
+  // Status SMTP jujur (ronde 6, P1-B): pesan lama mengklaim "no real SMTP
+  // is configured" padahal SMTP kini bisa dikonfigurasi.
+  const smtp = useApi(() => api<{ configured?: boolean; source?: string }>('/api/v1/settings/smtp/status'), []);
+  const smtpOn = smtp.data?.configured === true;
   async function add(e: React.FormEvent) {
     e.preventDefault();
     try {
       await api('/api/v1/settings/emails', { body: { email } });
       setEmail('');
-      setMsg('Verification link sent to your local outbox (no real SMTP is configured on this server).');
+      setMsg(smtpOn
+        ? 'Email added (unverified). Verification links are not sent yet in this version — the address is recorded only.'
+        : 'Email added (unverified). No SMTP server is configured on this instance, so no verification email was sent.');
       res.reload();
     } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
   }
@@ -116,6 +126,174 @@ function EmailsSection() {
       </form>
       {msg && <p className="mt-2 text-sm text-[#7d8590]">{msg}</p>}
     </Card>
+  );
+}
+
+function NotificationsSection() {
+  const [msg, setMsg] = useState('');
+  const res = useApi(() => api<EmailPrefs>('/api/v1/settings/notifications/email'), []);
+  const deliveries = useApi(() => api<Record<string, unknown>>('/api/v1/settings/notifications/email/deliveries'), []);
+  const deliveryList = listOf<EmailDelivery>(deliveries.data);
+  const prefs = res.data;
+  const events = prefs?.available_events ?? [];
+  const enabled = prefs?.email_enabled ?? true;
+  const evState = prefs?.events ?? {};
+
+  async function toggleEvent(key: string, on: boolean) {
+    try {
+      await api('/api/v1/settings/notifications/email', { method: 'PUT', body: { events: { [key]: on } } });
+      res.reload();
+    } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
+  }
+  async function toggleMaster(on: boolean) {
+    try {
+      await api('/api/v1/settings/notifications/email', { method: 'PUT', body: { email_enabled: on } });
+      res.reload();
+    } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
+  }
+
+  return (
+    <div className="max-w-2xl space-y-4">
+      <Card className="p-5">
+        <h2 className="mb-2 text-base font-semibold">Email notifications</h2>
+        {res.loading && <Loading />}
+        {res.error && <ErrorBox err={res.error} onRetry={res.reload} />}
+        {prefs && (
+          <>
+            {!prefs.smtp_configured ? (
+              <p className="mb-3 rounded-md border border-[#d29922] bg-[#bb800926] p-3 text-sm text-[#e6edf3]">
+                Email is not active on this instance — no SMTP server is configured.
+                Ask a site admin to set one up in Settings → SMTP (or set SMTP_HOST on the server).
+                Your choices below are saved now and will take effect once SMTP is configured.
+                Nothing here is claimed as sent while SMTP is off.
+              </p>
+            ) : (
+              <p className="mb-3 text-sm text-[#7d8590]">Email delivery is active on this instance (SMTP configured). Uncheck an event to stop receiving those emails.</p>
+            )}
+            <label className="mb-3 flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={enabled} onChange={(e) => void toggleMaster(e.target.checked)} />
+              <span className="font-semibold">Send me email notifications</span>
+            </label>
+            <ul className="space-y-2">
+              {events.map((ev) => (
+                <li key={ev.key} className="flex items-center gap-2 text-sm">
+                  <input type="checkbox" checked={enabled && evState[ev.key] !== false} disabled={!enabled} onChange={(e) => void toggleEvent(ev.key, e.target.checked)} />
+                  <span className={enabled ? '' : 'text-[#7d8590]'}>{ev.label}</span>
+                </li>
+              ))}
+              {events.length === 0 && !res.loading && <li className="text-sm text-[#7d8590]">No event list returned by the server.</li>}
+            </ul>
+            {msg && <p className="mt-2 text-sm text-[#f85149]">{msg}</p>}
+          </>
+        )}
+      </Card>
+      <Card className="p-5">
+        <h2 className="mb-2 text-base font-semibold">Recent email deliveries</h2>
+        <p className="mb-3 text-sm text-[#7d8590]">An honest log: every notification email attempted for you, with its real outcome — sent, failed, or skipped (no SMTP / event off).</p>
+        {deliveries.loading && <Loading />}
+        {deliveries.error && <ErrorBox err={deliveries.error} onRetry={deliveries.reload} />}
+        <ul className="space-y-2">
+          {deliveryList.map((d) => (
+            <li key={String(d.id)} className="text-sm">
+              <span className={d.status === 'sent' ? 'text-[#3fb950]' : d.status === 'failed' ? 'text-[#f85149]' : 'text-[#d29922]'}>{d.status}</span>
+              {' — '}{d.subject ?? d.notification_title ?? ''}
+              <span className="text-xs text-[#7d8590]"> · {timeAgo(d.created_at)}{d.error ? ` · ${d.error}` : ''}</span>
+            </li>
+          ))}
+          {deliveryList.length === 0 && !deliveries.loading && !deliveries.error && <li className="text-sm text-[#7d8590]">No email deliveries attempted yet.</li>}
+        </ul>
+      </Card>
+    </div>
+  );
+}
+
+function SmtpSection() {
+  const [host, setHost] = useState('');
+  const [port, setPort] = useState('587');
+  const [secure, setSecure] = useState(false);
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [from, setFrom] = useState('');
+  const [testTo, setTestTo] = useState('');
+  const [msg, setMsg] = useState('');
+  const [loaded, setLoaded] = useState(false);
+  const res = useApi(() => api<SmtpConfig>('/api/v1/settings/smtp'), []);
+  const cfg = res.data;
+  if (cfg && !loaded) {
+    setHost(cfg.host ?? ''); setPort(String(cfg.port ?? 587)); setSecure(!!cfg.secure);
+    setUsername(cfg.username ?? ''); setFrom(cfg.from ?? ''); setLoaded(true);
+  }
+
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    try {
+      await api('/api/v1/settings/smtp', {
+        method: 'PUT',
+        body: { host, port: Number(port), secure, username, ...(password ? { password } : {}), from },
+      });
+      setPassword('');
+      setMsg('SMTP settings saved.');
+      res.reload();
+    } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
+  }
+  async function clear() {
+    if (!window.confirm('Remove the SMTP configuration? Email notifications will stop until SMTP is set up again.')) return;
+    try {
+      await api('/api/v1/settings/smtp', { method: 'PUT', body: { host: '' } });
+      setHost(''); setUsername(''); setFrom(''); setPassword('');
+      setMsg('SMTP configuration removed — email is now inactive.');
+      res.reload();
+    } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
+  }
+  async function test(e: React.FormEvent) {
+    e.preventDefault();
+    try {
+      const r = await api<{ ok?: boolean; to?: string }>('/api/v1/settings/smtp/test', { method: 'POST', body: { to: testTo || undefined } });
+      setMsg(`Test email sent to ${r.to ?? testTo}. Check the inbox (and spam folder).`);
+    } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
+  }
+
+  return (
+    <div className="max-w-2xl space-y-4">
+      <Card className="p-5">
+        <h2 className="mb-2 text-base font-semibold">SMTP — outgoing email</h2>
+        <p className="mb-3 text-sm text-[#7d8590]">
+          Notification emails are sent through this SMTP server. Only site admins can see or change these settings.
+          The password is stored server-side and never shown back — leave the field empty to keep the saved password.
+        </p>
+        {res.loading && <Loading />}
+        {res.error && <ErrorBox err={res.error} onRetry={res.reload} />}
+        {cfg && (
+          <p className="mb-3 text-sm">
+            Status: {cfg.configured
+              ? <span className="text-[#3fb950]">configured ({cfg.source === 'env' ? 'from server environment variables' : 'saved in Settings'})</span>
+              : <span className="text-[#d29922]">not configured — email notifications are inactive</span>}
+            {cfg.source === 'env' && <span className="text-[#7d8590]"> · read-only here; change SMTP_HOST on the server.</span>}
+          </p>
+        )}
+        <form onSubmit={save} className="space-y-3">
+          <label className="block text-sm"><span className="mb-1 block">SMTP host *</span><Input value={host} onChange={(e) => setHost(e.target.value)} placeholder="smtp.example.com" disabled={cfg?.source === 'env'} /></label>
+          <label className="block text-sm"><span className="mb-1 block">Port</span><Input value={port} onChange={(e) => setPort(e.target.value)} placeholder="587" disabled={cfg?.source === 'env'} /></label>
+          <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={secure} onChange={(e) => setSecure(e.target.checked)} disabled={cfg?.source === 'env'} /> Use implicit TLS (port 465). Unchecked = plain + STARTTLS when offered.</label>
+          <label className="block text-sm"><span className="mb-1 block">Username</span><Input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="user@example.com" disabled={cfg?.source === 'env'} /></label>
+          <label className="block text-sm"><span className="mb-1 block">Password {cfg?.has_password ? '(saved — leave empty to keep it)' : ''}</span><Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" disabled={cfg?.source === 'env'} /></label>
+          <label className="block text-sm"><span className="mb-1 block">From address</span><Input value={from} onChange={(e) => setFrom(e.target.value)} placeholder="SB Git <noreply@example.com>" disabled={cfg?.source === 'env'} /></label>
+          {msg && <p className="text-sm text-[#7d8590]">{msg}</p>}
+          <div className="flex gap-2">
+            <Button type="submit" variant="success" disabled={cfg?.source === 'env'}>Save SMTP settings</Button>
+            <Button variant="danger" onClick={() => void clear()} disabled={cfg?.source === 'env' || !cfg?.configured}>Remove SMTP</Button>
+          </div>
+        </form>
+      </Card>
+      <Card className="p-5">
+        <h2 className="mb-2 text-base font-semibold">Send a test email</h2>
+        <form onSubmit={test} className="flex gap-2">
+          <Input type="email" placeholder="Recipient (defaults to your account email)" value={testTo} onChange={(e) => setTestTo(e.target.value)} />
+          <Button type="submit">Send test</Button>
+        </form>
+        <p className="mt-2 text-xs text-[#7d8590]">The test sends a real email through the configured SMTP server. Only send it to an address you own.</p>
+      </Card>
+    </div>
   );
 }
 

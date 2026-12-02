@@ -10,7 +10,7 @@ import type { FastifyInstance } from "fastify";
 import { pool } from "../collab-shared";
 import {
   badRequest, forbidden, notFound, requireAuth, requireRepoRead,
-  requireRepoRole, nextNumber, notify, notifyMentions, subscribe,
+  requireRepoRole, nextNumber, notify, notifyMentions, notifyRepoWatchers, subscribe,
   logActivity, dispatchWebhooks, git, gitOk, refSha, refExists, repoBarePath, requireRepoInteract,
   showFile, listTreeFiles, roleFor, ApiError, authorEmailForUser, type RepoRow,
 } from "../collab-shared";
@@ -242,6 +242,14 @@ export function registerPrRoutes(app: FastifyInstance): void {
     } catch { /* CODEOWNERS is best-effort; PR creation must not fail */ }
     await subscribe(user.id, repo.id, "author");
     await notifyMentions(b.body || "", repo, user.id, `/api/v1/repos/${repo.owner_name}/${repo.name}/pulls/${n}`, "pr", n, `Mentioned in PR #${n}: ${pr.title}`);
+    // Ronde 6, P1-B: watcher repo diberitahu tentang PR baru (alasan
+    // email "new_pr") — sebelumnya hanya CODEOWNERS + mention.
+    await notifyRepoWatchers(repo, user.id, {
+      type: "pr", reason: "new_pr",
+      title: `New pull request #${n}: ${pr.title}`,
+      url: `/api/v1/repos/${repo.owner_name}/${repo.name}/pulls/${n}`,
+      refType: "pr", refNumber: n,
+    });
     await logActivity(repo.id, user.id, "pr_opened", `PR #${n}: ${pr.title}`, { number: n });
     await dispatchWebhooks(repo.id, "pull_request", { action: "opened", pull_request: await prJson(repo, pr), repository: `${repo.owner_name}/${repo.name}` });
     // Actions: PR dibuka = event pull_request (opened). Best-effort —
