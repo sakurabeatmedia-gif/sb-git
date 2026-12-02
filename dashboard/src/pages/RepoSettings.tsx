@@ -1,7 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api, listOf, type Repo } from '../lib/api';
 import { useApi } from '../lib/hooks';
-import { Button, Card, ErrorBox, Input, Loading, PageTitle, Select, Textarea } from '../components/ui';
+import { Badge, Button, Card, ErrorBox, Input, Loading, PageTitle, Select, Textarea } from '../components/ui';
 import { navigate } from '../lib/router';
 import { SecretsVariablesPage } from './Actions';
 
@@ -345,34 +345,228 @@ function EnvironmentsSection({ owner, repo }: { owner: string; repo: string }) {
   );
 }
 
+type PagesSource = 'gh-pages' | 'docs';
+type DomainStatus = 'pending' | 'verified' | 'active';
+
+interface CustomDomain {
+  domain: string;
+  status: DomainStatus;
+  created_at?: string;
+}
+
+interface PagesSettings {
+  enabled: boolean;
+  source: PagesSource;
+  custom_domains: CustomDomain[];
+}
+
+interface DomainVerification {
+  method?: string;
+  instructions?: string | string[];
+}
+
+interface AddDomainResponse {
+  domain: string;
+  status: DomainStatus;
+  verification?: DomainVerification;
+}
+
+const DOMAIN_STATUS_COLORS: Record<DomainStatus, string> = {
+  pending: '#d29922',
+  verified: '#58a6ff',
+  active: '#3fb950',
+};
+
 function PagesSection({ owner, repo }: { owner: string; repo: string }) {
-  const [branch, setBranch] = useState('main');
-  const [dir, setDir] = useState('/docs');
+  const base = `/api/v1/repos/${owner}/${repo}/settings`;
+  const res = useApi(() => api<{ pages: PagesSettings }>(`${base}/pages`));
+  const domainsRes = useApi(() => api<Record<string, unknown>>(`${base}/domains`));
+  const [enabled, setEnabled] = useState(false);
+  const [source, setSource] = useState<PagesSource>('gh-pages');
+  const [synced, setSynced] = useState(false);
+  const [newDomain, setNewDomain] = useState('');
   const [msg, setMsg] = useState('');
-  const res = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/settings/pages`));
+  const [okMsg, setOkMsg] = useState('');
+  const [lastVerification, setLastVerification] = useState<{ domain: string; verification: DomainVerification } | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [adding, setAdding] = useState(false);
+
+  // Sync the form with the server state once the first load arrives.
+  useEffect(() => {
+    if (res.data?.pages && !synced) {
+      setEnabled(res.data.pages.enabled);
+      setSource(res.data.pages.source === 'docs' ? 'docs' : 'gh-pages');
+      setSynced(true);
+    }
+  }, [res.data, synced]);
+
+  // Domain list: prefer the dedicated list endpoint, fall back to the
+  // custom_domains embedded in the Pages settings response.
+  const domainsFromList = listOf<CustomDomain>(domainsRes.data);
+  const domains = domainsFromList.length > 0
+    ? domainsFromList
+    : (res.data?.pages.custom_domains ?? []);
+  const activeDomain = domains.find((d) => d.status === 'active');
+
+  function reloadAll() {
+    res.reload();
+    domainsRes.reload();
+  }
+
   async function save(e: React.FormEvent) {
     e.preventDefault();
+    setMsg('');
+    setOkMsg('');
+    setSaving(true);
     try {
-      await api(`/api/v1/repos/${owner}/${repo}/settings/pages`, { body: { branch, dir } });
-      setMsg('Pages settings saved.');
+      await api(`${base}/pages`, { body: { enabled, source } });
+      setOkMsg('Pages settings saved.');
       res.reload();
     } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
+    finally { setSaving(false); }
   }
+
+  async function addDomain(e: React.FormEvent) {
+    e.preventDefault();
+    const domain = newDomain.trim().toLowerCase();
+    if (!domain) return;
+    setMsg('');
+    setOkMsg('');
+    setAdding(true);
+    try {
+      const created = await api<AddDomainResponse>(`${base}/domains`, { body: { domain } });
+      setNewDomain('');
+      setOkMsg(`Domain ${created.domain ?? domain} added (status: ${created.status ?? 'pending'}).`);
+      if (created.verification) {
+        setLastVerification({ domain: created.domain ?? domain, verification: created.verification });
+      }
+      reloadAll();
+    } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
+    finally { setAdding(false); }
+  }
+
+  async function removeDomain(domain: string) {
+    if (confirmDelete !== domain) {
+      setConfirmDelete(domain);
+      return;
+    }
+    setConfirmDelete(null);
+    setMsg('');
+    setOkMsg('');
+    try {
+      await api(`${base}/domains/${encodeURIComponent(domain)}`, { method: 'DELETE' });
+      setOkMsg(`Domain ${domain} removed.`);
+      reloadAll();
+    } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
+  }
+
   return (
-    <Card className="max-w-2xl p-5">
-      <h2 className="mb-2 text-base font-semibold">Pages</h2>
-      <p className="mb-3 text-sm text-[#7d8590]">Static site served from a branch and directory, at /pages/{owner}/{repo}/</p>
-      {res.loading && <Loading />}
-      {res.error && <p className="text-sm text-[#7d8590]">Pages settings unavailable from the backend yet.</p>}
-      {res.data && <pre className="mb-3 whitespace-pre-wrap rounded bg-[#0d1117] p-2 text-xs">{JSON.stringify(res.data, null, 2)}</pre>}
-      <form onSubmit={save} className="flex flex-wrap gap-2">
-        <Input placeholder="Branch" value={branch} onChange={(e) => setBranch(e.target.value)} className="max-w-40" />
-        <Input placeholder="Directory (e.g. /docs)" value={dir} onChange={(e) => setDir(e.target.value)} className="max-w-40" />
-        <Button type="submit" variant="success">Save Pages settings</Button>
-      </form>
-      {msg && <p className="mt-2 text-sm text-[#7d8590]">{msg}</p>}
-      <a className="mt-3 inline-block text-sm" href={`/pages/${owner}/${repo}/`} target="_blank" rel="noreferrer">Open published site →</a>
-    </Card>
+    <div className="max-w-2xl space-y-4">
+      <Card className="p-5">
+        <h2 className="mb-2 text-base font-semibold">Pages &amp; Domain Custom</h2>
+        <p className="mb-3 text-sm text-[#7d8590]">Static site served from the gh-pages branch or the /docs folder, at /pages/{owner}/{repo}/ — or on your own domain below.</p>
+        {res.loading && <Loading />}
+        {res.error && <ErrorBox err={res.error} onRetry={reloadAll} />}
+        {res.data && (
+          <form onSubmit={save} className="space-y-3">
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} /> Enable Pages for this repository
+            </label>
+            <label className="block text-sm">
+              <span className="mb-1 block">Source</span>
+              <Select value={source} onChange={(e) => setSource(e.target.value as PagesSource)}>
+                <option value="gh-pages">Branch gh-pages (root)</option>
+                <option value="docs">Folder /docs on the default branch</option>
+              </Select>
+            </label>
+            <Button type="submit" variant="success" disabled={saving}>{saving ? 'Saving…' : 'Save Pages settings'}</Button>
+          </form>
+        )}
+        {msg && <p className="mt-3 text-sm text-[#f85149]">{msg}</p>}
+        {okMsg && <p className="mt-3 text-sm text-[#3fb950]">{okMsg}</p>}
+        {res.data?.pages.enabled && (
+          <p className="mt-3 text-sm">
+            Published at{' '}
+            <a href={`/pages/${owner}/${repo}/`} target="_blank" rel="noreferrer">/pages/{owner}/{repo}/</a>
+            {activeDomain && (
+              <>
+                {' '}·{' '}
+                <a href={`https://${activeDomain.domain}`} target="_blank" rel="noreferrer">https://{activeDomain.domain}</a>
+              </>
+            )}
+          </p>
+        )}
+      </Card>
+
+      <Card className="p-5">
+        <h3 className="mb-2 text-base font-semibold">Domain custom</h3>
+        {domainsRes.loading && <Loading />}
+        {domainsRes.error && !res.data?.pages.custom_domains && (
+          <p className="text-sm text-[#7d8590]">Could not load the domain list ({domainsRes.error.message}). The list below comes from the Pages settings instead.</p>
+        )}
+        <ul className="space-y-2">
+          {domains.map((d) => (
+            <li key={d.domain} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#30363d] p-3 text-sm">
+              <span>
+                <span className="font-mono text-xs">{d.domain}</span>{' '}
+                <Badge color={DOMAIN_STATUS_COLORS[d.status] ?? '#7d8590'}>{d.status}</Badge>
+                {d.created_at && <span className="ml-2 text-xs text-[#7d8590]">added {d.created_at.slice(0, 10)}</span>}
+              </span>
+              <Button
+                variant={confirmDelete === d.domain ? 'danger' : 'ghost'}
+                onClick={() => removeDomain(d.domain)}
+              >
+                {confirmDelete === d.domain ? 'Click again to confirm removal' : 'Remove'}
+              </Button>
+            </li>
+          ))}
+          {domains.length === 0 && !domainsRes.loading && (
+            <li className="text-sm text-[#7d8590]">No custom domain yet. Add one below to serve this Pages site on your own domain.</li>
+          )}
+        </ul>
+        <form onSubmit={addDomain} className="mt-4 flex flex-wrap gap-2">
+          <Input
+            placeholder="docs.example.com"
+            value={newDomain}
+            onChange={(e) => setNewDomain(e.target.value)}
+            required
+            className="max-w-64"
+          />
+          <Button type="submit" variant="success" disabled={adding}>{adding ? 'Adding…' : 'Add domain'}</Button>
+        </form>
+
+        {lastVerification && (
+          <div className="mt-4 rounded-md border border-[#58a6ff] p-3 text-sm">
+            <p className="font-semibold">Verify {lastVerification.domain}</p>
+            {lastVerification.verification.method && (
+              <p className="mt-1 text-xs text-[#7d8590]">Method: {lastVerification.verification.method}</p>
+            )}
+            {typeof lastVerification.verification.instructions === 'string' && (
+              <p className="mt-1 whitespace-pre-wrap">{lastVerification.verification.instructions}</p>
+            )}
+            {Array.isArray(lastVerification.verification.instructions) && (
+              <ul className="mt-1 list-disc pl-5">
+                {lastVerification.verification.instructions.map((step, i) => <li key={i}>{step}</li>)}
+              </ul>
+            )}
+          </div>
+        )}
+
+        <div className="mt-4 rounded-md border border-[#30363d] p-3 text-sm">
+          <p className="font-semibold">DNS setup</p>
+          <p className="mt-1 text-[#7d8590]">
+            At your DNS provider, create a <code>CNAME</code> record pointing your domain to{' '}
+            <code className="text-[#e6edf3]">git.sbmedia.my.id</code> (for example, host <code>docs</code> →{' '}
+            <code className="text-[#e6edf3]">git.sbmedia.my.id</code> for docs.example.com). The domain stays{' '}
+            <em>pending</em> until DNS propagates and SB Git verifies it, then it becomes{' '}
+            <em>active</em>. Apex domains (example.com without a subdomain) cannot use CNAME — use an{' '}
+            <code>ALIAS</code> record to git.sbmedia.my.id if your provider supports it, or point a{' '}
+            <code>www</code> subdomain instead.
+          </p>
+        </div>
+      </Card>
+    </div>
   );
 }
 
