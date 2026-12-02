@@ -15,6 +15,7 @@ export type DbUser = {
   website: string | null;
   company: string | null;
   is_admin: boolean;
+  use_noreply_email: boolean;
   totp_enabled: boolean;
   totp_secret: string | null;
   backup_codes: string[] | null;
@@ -32,9 +33,29 @@ export function publicUser(u: DbUser): Record<string, unknown> {
     website: u.website,
     company: u.company,
     is_admin: u.is_admin,
+    // RENDAH-3 (ronde 4): alamat noreply per pengguna + flag opt-in-nya.
+    use_noreply_email: u.use_noreply_email ?? false,
+    noreply_email: noreplyEmail(u),
     totp_enabled: u.totp_enabled,
     created_at: u.created_at,
   };
+}
+
+/**
+ * Alamat noreply per pengguna (RENDAH-3, ronde 4), gaya GitHub:
+ * `<id>+<username>@users.noreply.<host>` — host diambil dari
+ * PUBLIC_URL (live: git.sbmedia.my.id → users.noreply.git.sbmedia.my.id).
+ * Dipakai sebagai author_email commit via web/API bila pengguna
+ * mengaktifkan use_noreply_email, dan untuk menutupi email asli di
+ * respons GET commits bagi pengguna yang mengaktifkannya.
+ */
+export function noreplyEmail(user: { id: string; username: string }): string {
+  return `${user.id}+${user.username}@users.noreply.${config.publicUrlHost}`;
+}
+
+/** Email yang dipakai sebagai author commit via web/API untuk pengguna ini. */
+export function authorEmailFor(user: DbUser): string {
+  return user.use_noreply_email ? noreplyEmail(user) : user.email;
 }
 
 export function sha256(s: string): string {
@@ -217,6 +238,11 @@ export type DbRepo = {
 };
 
 export async function getRepo(owner: string, name: string): Promise<DbRepo | null> {
+  // Namespace TUNGGAL user-vs-org (ronde 4, TINGGI-3): sebuah nama hanya
+  // boleh dipakai satu username ATAU satu slug org, jadi kedua cabang
+  // di bawah disjoint berdasarkan konstruksi (org_id IS NULL vs
+  // terisi) — urutan personal-dulu di sini hanya urutan lookup, bukan
+  // precedence yang diam-diam memenangkan satu pihak.
   // User-owned repos first — restricted to rows that are NOT org-owned,
   // so an org repo is never mis-resolved through its creator's username
   // (owner_id of an org repo is the user who created it, not the org).
@@ -284,32 +310,37 @@ export async function orgRoleFor(repo: DbRepo, userId: string): Promise<string |
     [repo.org_id, userId],
   );
   if (m.rows.length && m.rows[0].role === "owner") return "Admin";
+  // KRITIS-2 (ronde 4, defensif): jalur tim HANYA berlaku bila baris
+  // org_members masih ada — baris team_members yang tertinggal sesudah
+  // anggota dikeluarkan dari org tidak boleh memberi akses.
+  if (!m.rows.length) return null;
   const t = await pool.query<{ permission: string }>(
     `SELECT tr.permission FROM team_repos tr
        JOIN team_members tm ON tm.team_id = tr.team_id
       WHERE tr.repo_id=$1 AND tm.user_id=$2`,
     [repo.id, userId],
   );
-  let best: string | null = m.rows.length ? "Read" : null;
+  let best: string | null = "Read";
   for (const r of t.rows) {
     if (!best || ORG_ROLE_RANK[r.permission] > ORG_ROLE_RANK[best]) best = r.permission;
   }
-  if (best) return best;
-  if (m.rows.length) return "Read";
-  return null;
+  return best;
 }
 
 export function canReadRepo(user: DbUser | null, repo: DbRepo): boolean {
-  // Synchronous, no DB access: covers public repos, the repo creator
-  // (owner_id) and site admins only. Org membership / team roles are
-  // NOT checked here — use canReadRepoAsync for those (it falls back to
-  // orgRoleFor). Callers that cannot hit the DB keep the old behaviour.
+  // Synchronous, no DB access: covers public repos and the repo creator
+  // (owner_id) only. Ronde 4, TINGGI-2: bypass site admin DIHAPUS —
+  // GitHub.com tidak punya site admin yang berkuasa atas repo pengguna,
+  // jadi is_admin tidak lagi memberi hak baca atas repo orang lain.
+  // Org membership / team roles are NOT checked here — use
+  // canReadRepoAsync for those (it falls back to orgRoleFor).
+  // Callers that cannot hit the DB keep the old behaviour.
   // NOTE: owner_id grants read only for PERSONAL repos. For org repos
   // the creator is not automatically a reader — org access flows from
   // orgRoleFor / collaboratorRole in canReadRepoAsync.
   if (repo.visibility === "public") return true;
   if (!user) return false;
-  if ((!repo.org_id && user.id === repo.owner_id) || user.is_admin) return true;
+  if (!repo.org_id && user.id === repo.owner_id) return true;
   return false;
 }
 
@@ -332,7 +363,8 @@ export async function canWriteRepo(
   if (!user) return false;
   // owner_id grants write only for PERSONAL repos (see canReadRepo);
   // org repos go through collaboratorRole / orgRoleFor below.
-  if ((!repo.org_id && user.id === repo.owner_id) || user.is_admin) return true;
+  // Ronde 4, TINGGI-2: bypass site admin DIHAPUS (lihat canReadRepo).
+  if (!repo.org_id && user.id === repo.owner_id) return true;
   const role = await collaboratorRole(repo.id, user.id);
   if (role !== null && WRITE_ROLES.has(role)) return true;
   // Org access: Write only via a team (Write/Maintain/Admin); plain org

@@ -83,7 +83,6 @@ export function registerGitRoutes(app: FastifyInstance): void {
   ): Promise<void> {
     const { owner, repo: repoName } = req.params as { owner: string; repo: string };
     const repo = await getRepo(owner, repoName);
-    if (!repo) return reply.code(404).send({ error: "Repository not found" });
 
     const query = req.query as { service?: string };
     const service = query.service || "";
@@ -91,6 +90,27 @@ export function registerGitRoutes(app: FastifyInstance): void {
       kind === "receive-pack" || service === "git-receive-pack";
 
     const user = await gitAuth(req);
+    // Tantangan 401 untuk permintaan TANPA kredensial sama sekali
+    // (ronde 4, temuan tambahan saat pengujian push): klien git HANYA
+    // mengirim kredensial (Basic dari URL maupun Bearer) SETELAH server
+    // menjawab 401 + WWW-Authenticate — permintaan pertamanya selalu
+    // tanpa Authorization. Aturan oracle 3a yang menjawab 404 di sini
+    // membuat git tidak pernah mencoba ulang dengan kredensial, sehingga
+    // clone/push repo PRIVAT selalu gagal ("repository not found") walau
+    // kredensialnya benar — termasuk push anggota tim Write di repo org
+    // privat. Perilaku baru ini sama dengan GitHub: repo yang butuh
+    // auth menantang dulu (401), dan tantangan diberikan untuk repo yang
+    // TIDAK ADA maupun yang privat — jadi status ini TIDAK membocorkan
+    // keberadaan repo. Repo publik tetap bisa dibaca anon tanpa tantangan.
+    // Aturan oracle API (loadRepoOr404 dkk.) TIDAK berubah: hanya
+    // transport git yang butuh tantangan ini agar berfungsi. Setelah
+    // kredensial dikirim (user terisi), pemanggil tanpa hak baca tetap
+    // mendapat 404 seperti sebelumnya.
+    if (!user && (!repo || repo.visibility !== "public")) {
+      reply.header("WWW-Authenticate", 'Basic realm="SB Git"');
+      return reply.code(401).send({ error: "Authentication required" });
+    }
+    if (!repo) return reply.code(404).send({ error: "Repository not found" });
     // Aturan oracle repo privat (Tim SB Git Lanjutan, 3a) — sama seperti
     // loadRepoOr404 di routes/repos.ts: siapa pun yang tidak berhak
     // MEMBACA repo mendapat 404 "Repository not found", tanpa header

@@ -31,6 +31,7 @@ import {
   DbRepo,
   audit,
   authenticate,
+  authorEmailFor,
   canReadRepoAsync,
   canWriteRepo,
   collaboratorRole,
@@ -154,6 +155,60 @@ async function loadRepoOr404(
     return null;
   }
   return { repo, user };
+}
+
+/**
+ * Peran kasar viewer untuk UI (ronde 4, item 10 — field `viewer_role`).
+ * Cermin dari viewerRoleFor() di collab-shared.ts, diduplikasi di sini
+ * dengan sengaja memakai pool CORE (util.ts juga menduplikasi
+ * orgRoleFor dengan alasan yang sama: CORE tidak mengimpor
+ * collab-shared). Kategori: owner / member / collaborator / reader /
+ * null — lihat viewerRoleFor() untuk definisinya.
+ */
+async function viewerRoleForRepo(userId: string | null, repo: DbRepo): Promise<string | null> {
+  if (!userId) return null;
+  if (!repo.org_id && repo.owner_id === userId) return "owner";
+  if (repo.org_id) {
+    const m = await pool.query(
+      "SELECT role FROM org_members WHERE org_id=$1 AND user_id=$2",
+      [repo.org_id, userId],
+    );
+    if (m.rows.length) return m.rows[0].role === "owner" ? "owner" : "member";
+  }
+  const c = await pool.query(
+    "SELECT 1 FROM collaborators WHERE repo_id=$1 AND user_id=$2",
+    [repo.id, userId],
+  );
+  if (c.rows.length) return "collaborator";
+  return repo.visibility === "public" ? "reader" : null;
+}
+
+/**
+ * RENDAH-3 (ronde 4): tutupi email asli di respons commit bagi pengguna
+ * yang mengaktifkan use_noreply_email — author/committer_email mereka
+ * diganti alamat noreply. Riwayat git tidak ditulis ulang; yang
+ * ditutupi hanya tampilannya di API. Commit baru dari pengguna itu
+ * sudah memakai alamat noreply sejak dibuat (authorEmailFor).
+ */
+async function maskCommitEmails<T extends { author_email: string; committer_email: string }>(
+  commits: T[],
+): Promise<T[]> {
+  if (!commits.length) return commits;
+  const emails = [...new Set(commits.flatMap((c) => [c.author_email, c.committer_email]).filter(Boolean))];
+  if (!emails.length) return commits;
+  const { noreplyEmail } = await import("../util");
+  const r = await pool.query(
+    "SELECT id, username, email FROM users WHERE use_noreply_email=TRUE AND lower(email)=ANY($1::text[])",
+    [emails.map((e) => e.toLowerCase())],
+  );
+  if (!r.rows.length) return commits;
+  const byEmail = new Map<string, string>();
+  for (const u of r.rows) byEmail.set(String(u.email).toLowerCase(), noreplyEmail(u));
+  return commits.map((c) => ({
+    ...c,
+    author_email: byEmail.get(c.author_email.toLowerCase()) || c.author_email,
+    committer_email: byEmail.get(c.committer_email.toLowerCase()) || c.committer_email,
+  }));
 }
 
 async function openCounts(repo: DbRepo): Promise<{ issues: number; prs: number }> {
@@ -290,7 +345,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
         });
       }
       if (files.length) {
-        await initialCommit(barePath, files, user.username, user.email);
+        await initialCommit(barePath, files, user.username, authorEmailFor(user));
       }
       await audit(user.id, "repo.create", repo.id, { name });
       return reply.code(201).send({ repo: repoJson(repo, { stars: 0, forks: 0, watchers: 0 }) });
@@ -328,11 +383,14 @@ export function registerRepoRoutes(app: FastifyInstance): void {
       i++;
     }
     // Private repos are only visible to their owner / collaborators /
-    // org members / team members / admins.
+    // org members / team members. Ronde 4, TINGGI-2: bypass site admin
+    // DIHAPUS (tidak ada lagi `$is_admin::boolean` di klausa ini).
+    // KRITIS-2: jalur tim mensyaratkan baris org_members masih ada —
+    // baris team_members yatim tidak boleh memunculkan repo di list.
     if (user) {
-      where.push(`(r.visibility='public' OR r.owner_id=$${i} OR EXISTS (SELECT 1 FROM collaborators c WHERE c.repo_id=r.id AND c.user_id=$${i}) OR EXISTS (SELECT 1 FROM org_members om WHERE om.org_id=r.org_id AND om.user_id=$${i}) OR EXISTS (SELECT 1 FROM team_repos tr JOIN team_members tm ON tm.team_id=tr.team_id WHERE tr.repo_id=r.id AND tm.user_id=$${i}) OR $${i + 1}::boolean)`);
-      params.push(user.id, user.is_admin);
-      i += 2;
+      where.push(`(r.visibility='public' OR r.owner_id=$${i} OR EXISTS (SELECT 1 FROM collaborators c WHERE c.repo_id=r.id AND c.user_id=$${i}) OR EXISTS (SELECT 1 FROM org_members om WHERE om.org_id=r.org_id AND om.user_id=$${i}) OR EXISTS (SELECT 1 FROM team_repos tr JOIN team_members tm ON tm.team_id=tr.team_id WHERE tr.repo_id=r.id AND tm.user_id=$${i} AND EXISTS (SELECT 1 FROM org_members om2 WHERE om2.org_id=r.org_id AND om2.user_id=$${i})))`);
+      params.push(user.id);
+      i += 1;
     } else {
       where.push(`r.visibility='public'`);
     }
@@ -385,6 +443,9 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const pinned = user
       ? (await pool.query("SELECT 1 FROM pins WHERE user_id=$1 AND repo_id=$2", [user.id, repo.id])).rows.length > 0
       : false;
+    // Item 10 (ronde 4): peran kasar viewer untuk UI (owner / member /
+    // collaborator / reader / null) — nama field persis `viewer_role`.
+    const viewer_role = await viewerRoleForRepo(user ? user.id : null, repo);
     return reply.send({
       repo: repoJson(repo, counts, {
         languages,
@@ -393,6 +454,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
         starred,
         watched,
         pinned,
+        viewer_role,
       }),
     });
   });
@@ -423,7 +485,9 @@ export function registerRepoRoutes(app: FastifyInstance): void {
       ? (await orgRoleFor(repo, user.id)) === "Admin" ||
         (await collaboratorRole(repo.id, user.id)) === "Admin"
       : user.id === repo.owner_id;
-    if (!(user.is_admin || isRepoAdmin)) {
+    // Ronde 4, TINGGI-2: bypass site admin DIHAPUS — is_admin tidak lagi
+    // memberi hak mengubah/menghapus repo orang lain.
+    if (!isRepoAdmin) {
       return reply.code(403).send({ error: "Only the repository owner can change settings" });
     }
     const body = (req.body || {}) as {
@@ -471,7 +535,9 @@ export function registerRepoRoutes(app: FastifyInstance): void {
       ? (await orgRoleFor(repo, user.id)) === "Admin" ||
         (await collaboratorRole(repo.id, user.id)) === "Admin"
       : user.id === repo.owner_id;
-    if (!(user.is_admin || isRepoAdmin)) {
+    // Ronde 4, TINGGI-2: bypass site admin DIHAPUS — is_admin tidak lagi
+    // memberi hak mengubah/menghapus repo orang lain.
+    if (!isRepoAdmin) {
       return reply.code(403).send({ error: "Only the repository owner can delete it" });
     }
     const body = (req.body || {}) as { name?: string };
@@ -774,7 +840,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
         author: q.author,
         limit: Math.min(Math.max(Number(q.limit || 30) || 30, 1), 100),
       });
-      return reply.send({ commits, ref: q.ref || loaded.repo.default_branch });
+      return reply.send({ commits: await maskCommitEmails(commits), ref: q.ref || loaded.repo.default_branch });
     } catch (e) {
       return reply.code(404).send({ error: errMessage(e) });
     }
@@ -789,7 +855,8 @@ export function registerRepoRoutes(app: FastifyInstance): void {
       const full = await resolveRef(barePath, sha, loaded.repo.default_branch);
       const result = await commitDiff(barePath, full);
       if (!result.commit) return reply.code(404).send({ error: "Commit not found" });
-      return reply.send(result);
+      const [masked] = await maskCommitEmails([result.commit]);
+      return reply.send({ ...result, commit: masked });
     } catch (e) {
       return reply.code(404).send({ error: errMessage(e) });
     }
@@ -924,7 +991,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
         files: [{ path: filePath, content: mode === "delete" ? null : body.content!, mode: mode as "create" | "update" | "delete" }],
         message,
         authorName: user.username,
-        authorEmail: user.email,
+        authorEmail: authorEmailFor(user),
       });
       await pool.query("UPDATE repos SET updated_at=NOW() WHERE id=$1", [loaded.repo.id]);
       await audit(user.id, "file.edit", loaded.repo.id, { path: filePath, mode, branch, commit: sha });
@@ -1005,7 +1072,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
         files: ops,
         message,
         authorName: user.username,
-        authorEmail: user.email,
+        authorEmail: authorEmailFor(user),
       });
       await pool.query("UPDATE repos SET updated_at=NOW() WHERE id=$1", [loaded.repo.id]);
       await audit(user.id, "file.upload", loaded.repo.id, {

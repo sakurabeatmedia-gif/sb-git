@@ -240,9 +240,12 @@ export function registerActionRoutes(app: FastifyInstance): void {
   });
 
   // ---- secrets (values never returned) ----
+  // RENDAH-1 (ronde 4): requireRepoRoleOr404 — anon (dan siapa pun di
+  // bawah Maintain) mendapat 404, bukan 401 yang mengonfirmasi repo
+  // itu ada. Level tetap Maintain, sama seperti POST/DELETE di bawah.
   app.get("/api/v1/repos/:owner/:repo/actions/secrets", async (req) => {
     const p = req.params as { owner: string; repo: string };
-    const { repo } = await requireRepoRole(req, p.owner, p.repo, "Maintain");
+    const { repo } = await requireRepoRoleOr404(req, p.owner, p.repo, "Maintain");
     const { rows } = await pool.query(
       "SELECT id, name, created_at, updated_at FROM action_secrets WHERE repo_id=$1 ORDER BY name", [repo.id],
     );
@@ -272,9 +275,10 @@ export function registerActionRoutes(app: FastifyInstance): void {
   });
 
   // ---- variables (values ARE returned: variables are not secrets) ----
+  // RENDAH-1 (ronde 4): sama seperti secrets di atas.
   app.get("/api/v1/repos/:owner/:repo/actions/variables", async (req) => {
     const p = req.params as { owner: string; repo: string };
-    const { repo } = await requireRepoRole(req, p.owner, p.repo, "Maintain");
+    const { repo } = await requireRepoRoleOr404(req, p.owner, p.repo, "Maintain");
     const { rows } = await pool.query("SELECT id, name, value, created_at, updated_at FROM action_variables WHERE repo_id=$1 ORDER BY name", [repo.id]);
     return { variables: rows };
   });

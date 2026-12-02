@@ -12,6 +12,55 @@ import {
 
 const SLUG_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
+/** Jumlah owner org saat ini (TINGGI-1, ronde 4). */
+async function countOwners(orgId: string): Promise<number> {
+  const { rows } = await pool.query(
+    "SELECT count(*)::int AS n FROM org_members WHERE org_id=$1 AND role='owner'",
+    [orgId],
+  );
+  return rows[0].n as number;
+}
+
+/** Peran org target saat ini, atau null bila bukan anggota. */
+async function orgMemberRole(orgId: string, userId: string): Promise<string | null> {
+  const { rows } = await pool.query(
+    "SELECT role FROM org_members WHERE org_id=$1 AND user_id=$2",
+    [orgId, userId],
+  );
+  return rows.length ? (rows[0].role as string) : null;
+}
+
+/**
+ * Menolak bila target adalah owner TERAKHIR org (TINGGI-1, ronde 4):
+ * org tidak boleh kehabisan owner — hapus atau demote owner terakhir
+ * ditolak, pemilik harus mempromosikan anggota lain dulu.
+ */
+async function assertNotLastOwner(orgId: string, targetUserId: string): Promise<void> {
+  if ((await orgMemberRole(orgId, targetUserId)) !== "owner") return;
+  if ((await countOwners(orgId)) <= 1) {
+    throw badRequest("cannot remove or demote the last owner of this organisation — promote another member to owner first");
+  }
+}
+
+/**
+ * Pencabutan akses saat anggota keluar/dikeluarkan dari org (KRITIS-2,
+ * ronde 4): hapus team_members di semua tim org ini — tanpa ini mantan
+ * anggota tetap punya akses repo via tim — plus collaborator grants
+ * eksplisit di repo org ini (perilaku ronde 3 yang dipertahankan).
+ */
+async function revokeOrgAccess(orgId: string, userId: string): Promise<{ teams: number; collaborators: number }> {
+  const teams = await pool.query(
+    "DELETE FROM team_members WHERE user_id=$2 AND team_id IN (SELECT id FROM teams WHERE org_id=$1)",
+    [orgId, userId],
+  );
+  const collabs = await pool.query(
+    `DELETE FROM collaborators c USING repos r
+      WHERE c.repo_id = r.id AND r.org_id = $1 AND c.user_id = $2`,
+    [orgId, userId],
+  );
+  return { teams: teams.rowCount ?? 0, collaborators: collabs.rowCount ?? 0 };
+}
+
 async function requireOrgMember(req: import("fastify").FastifyRequest, slug: string, needOwner = false) {
   const user = await requireAuth(req);
   const { rows } = await pool.query("SELECT * FROM orgs WHERE lower(slug)=lower($1)", [slug]);
@@ -29,6 +78,12 @@ export function registerOrgRoutes(app: FastifyInstance): void {
     const b = (req.body || {}) as { slug?: string; name?: string; description?: string };
     if (!b.slug || !SLUG_RE.test(b.slug)) throw badRequest("slug must be lowercase letters, digits and hyphens");
     if (!b.name) throw badRequest("name is required");
+    // TINGGI-3 (ronde 4): namespace tunggal user-vs-org — slug org tidak
+    // boleh sama dengan username yang sudah ada (cek sebaliknya ada di
+    // signup; trigger check_namespace_collision di migrasi 008 adalah
+    // backstop DB bila ada jalur tulis lain).
+    const clash = await pool.query("SELECT 1 FROM users WHERE lower(username)=lower($1)", [b.slug]);
+    if (clash.rows.length) throw badRequest(`organisation slug is already taken as a username: ${b.slug}`);
     try {
       const { rows } = await pool.query(
         "INSERT INTO orgs (slug, name, description, created_by) VALUES ($1,$2,$3,$4) RETURNING *",
@@ -58,8 +113,14 @@ export function registerOrgRoutes(app: FastifyInstance): void {
     }
     // Members list shows username + role only — never email (email is
     // only visible to the user themselves, see GET /members below).
+    // SEDANG-1 (ronde 4): profil org publik hanya menampilkan anggota
+    // yang memilih keanggotaan PUBLIK (org_members.public, default
+    // privat seperti GitHub). Anggota org sendiri tetap melihat semua
+    // anggota; anon / non-anggota hanya melihat anggota publik.
     const members = await pool.query(
-      `SELECT m.role, u.username FROM org_members m JOIN users u ON u.id=m.user_id WHERE m.org_id=$1 ORDER BY u.username`,
+      isMember
+        ? `SELECT m.role, m.public, u.username FROM org_members m JOIN users u ON u.id=m.user_id WHERE m.org_id=$1 ORDER BY u.username`
+        : `SELECT m.role, m.public, u.username FROM org_members m JOIN users u ON u.id=m.user_id WHERE m.org_id=$1 AND m.public=TRUE ORDER BY u.username`,
       [rows[0].id],
     );
     const repos = await pool.query(
@@ -68,7 +129,10 @@ export function registerOrgRoutes(app: FastifyInstance): void {
         : "SELECT id, name, description, visibility, created_at FROM repos WHERE org_id=$1 AND visibility='public' ORDER BY name",
       [rows[0].id],
     );
-    return { org: rows[0], members: members.rows, repos: repos.rows };
+    // Item 10 (ronde 4): peran viewer di org ini untuk UI.
+    const { viewerOrgRoleFor } = await import("../collab-shared");
+    const viewer_role = await viewerOrgRoleFor(viewer ? viewer.id : null, rows[0].id);
+    return { org: rows[0], members: members.rows, repos: repos.rows, viewer_role };
   });
 
   app.patch("/api/v1/orgs/:slug", async (req) => {
@@ -122,18 +186,33 @@ export function registerOrgRoutes(app: FastifyInstance): void {
   app.get("/api/v1/orgs/:slug/members", async (req) => {
     const { org, user } = await requireOrgMember(req, (req.params as { slug: string }).slug);
     const { rows } = await pool.query(
-      `SELECT m.role, m.created_at, u.id AS user_id, u.username, u.email FROM org_members m JOIN users u ON u.id=m.user_id
+      `SELECT m.role, m.public, m.created_at, u.id AS user_id, u.username, u.email FROM org_members m JOIN users u ON u.id=m.user_id
         WHERE m.org_id=$1 ORDER BY u.username`, [org.id],
     );
     // A member's email is only visible to that member themselves.
     return {
-      members: rows.map((r: { role: string; created_at: string; user_id: string; username: string; email: string }) => ({
+      members: rows.map((r: { role: string; public: boolean; created_at: string; user_id: string; username: string; email: string }) => ({
         role: r.role,
+        public: r.public,
         created_at: r.created_at,
         username: r.username,
         email: r.user_id === user.id ? r.email : null,
       })),
     };
+  });
+
+  // Anggota mengatur sendiri apakah keanggotaannya tampil publik di
+  // profil org (SEDANG-1, ronde 4 — GitHub: "publicise membership").
+  app.patch("/api/v1/orgs/:slug/members/me", async (req) => {
+    const { org, user } = await requireOrgMember(req, (req.params as { slug: string }).slug);
+    const b = (req.body || {}) as { public?: boolean };
+    if (typeof b.public !== "boolean") throw badRequest("public must be a boolean");
+    const { rows } = await pool.query(
+      "UPDATE org_members SET public=$3 WHERE org_id=$1 AND user_id=$2 RETURNING role, public",
+      [org.id, user.id, b.public],
+    );
+    if (!rows.length) throw notFound("member not found");
+    return { ok: true, username: user.username, role: rows[0].role, public: rows[0].public };
   });
 
   app.post("/api/v1/orgs/:slug/members", async (req) => {
@@ -143,6 +222,10 @@ export function registerOrgRoutes(app: FastifyInstance): void {
     if (b.role && !["owner", "member"].includes(b.role)) throw badRequest("role must be owner or member");
     const target = await getUserByUsername(b.username);
     if (!target) throw badRequest(`unknown user: ${b.username}`);
+    // TINGGI-1 (ronde 4): demote owner terakhir ditolak — upsert ini
+    // juga dipakai untuk demote (role owner -> member; tanpa role pun
+    // default-nya "member", jadi penjaga memakai peran efektif).
+    if ((b.role || "member") === "member") await assertNotLastOwner(org.id, target.id);
     await pool.query(
       `INSERT INTO org_members (org_id, user_id, role) VALUES ($1,$2,$3)
        ON CONFLICT (org_id, user_id) DO UPDATE SET role=EXCLUDED.role`,
@@ -153,11 +236,29 @@ export function registerOrgRoutes(app: FastifyInstance): void {
     return { ok: true, username: target.username, role: b.role || "member" };
   });
 
+  // Leave (TINGGI-1, ronde 4): anggota biasa boleh keluar sendiri;
+  // owner terakhir tidak boleh (org tidak boleh kehabisan owner).
+  // Didaftarkan SEBELUM /members/:username supaya "me" tidak ditangkap
+  // sebagai :username (Fastify sebenarnya mengutamakan segmen statis,
+  // tapi urutan eksplisit lebih aman dibaca).
+  app.delete("/api/v1/orgs/:slug/members/me", async (req) => {
+    const p = req.params as { slug: string };
+    const { org, user } = await requireOrgMember(req, p.slug);
+    await assertNotLastOwner(org.id, user.id);
+    const { rowCount } = await pool.query("DELETE FROM org_members WHERE org_id=$1 AND user_id=$2", [org.id, user.id]);
+    if (!rowCount) throw notFound("member not found");
+    const revoked = await revokeOrgAccess(org.id, user.id);
+    await auditLog(user.id, "org.member.leave", "org_member", user.id, { org: org.slug, team_memberships_revoked: revoked.teams, collaborator_grants_revoked: revoked.collaborators }, org.id, null);
+    return { ok: true };
+  });
+
   app.delete("/api/v1/orgs/:slug/members/:username", async (req) => {
     const p = req.params as { slug: string; username: string };
     const { org, user } = await requireOrgMember(req, p.slug, true);
     const target = await getUserByUsername(p.username);
     if (!target) throw notFound("user not found");
+    // TINGGI-1 (ronde 4): hapus owner terakhir ditolak.
+    await assertNotLastOwner(org.id, target.id);
     const { rowCount } = await pool.query("DELETE FROM org_members WHERE org_id=$1 AND user_id=$2", [org.id, target.id]);
     if (!rowCount) throw notFound("member not found");
     // GitHub parity: removing a member from the org also revokes every
@@ -170,12 +271,13 @@ export function registerOrgRoutes(app: FastifyInstance): void {
     // personal repos (org_id IS NULL) and on other orgs are untouched.
     // Demoting a member (POST upsert with a lower role) does NOT touch
     // collaborator grants; only removal does.
-    const revoked = await pool.query(
-      `DELETE FROM collaborators c USING repos r
-        WHERE c.repo_id = r.id AND r.org_id = $1 AND c.user_id = $2`,
-      [org.id, target.id],
-    );
-    await auditLog(user.id, "org.member.remove", "org_member", target.id, { org: org.slug, collaborator_grants_revoked: revoked.rowCount ?? 0 }, org.id, null);
+    // KRITIS-2 (ronde 4): pencabutan yang sama untuk team_members —
+    // tanpa ini mantan anggota tetap punya akses repo via tim, karena
+    // roleFor/orgRoleFor dulu mengecek tim tanpa memverifikasi
+    // org_members (kedua helper itu kini juga defensif, dan trigger
+    // check_team_member_is_org_member menutupnya di DB).
+    const revoked = await revokeOrgAccess(org.id, target.id);
+    await auditLog(user.id, "org.member.remove", "org_member", target.id, { org: org.slug, team_memberships_revoked: revoked.teams, collaborator_grants_revoked: revoked.collaborators }, org.id, null);
     return { ok: true };
   });
 

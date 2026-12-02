@@ -9,7 +9,7 @@ import type { FastifyInstance } from "fastify";
 import { pool } from "../collab-shared";
 import {
   badRequest, notFound, requireRepoRead, requireRepoRole, git, gitOk,
-  repoBarePath, logActivity,
+  repoBarePath, logActivity, authorEmailForUser,
 } from "../collab-shared";
 
 /**
@@ -73,7 +73,8 @@ export function registerWikiRoutes(app: FastifyInstance): void {
     try {
       await git(["clone", "--quiet", bare, dir]);
       await git(["config", "user.name", user.username], dir);
-      await git(["config", "user.email", user.email], dir);
+      // RENDAH-3 (ronde 4): commit wiki memakai alamat noreply bila opt-in.
+      await git(["config", "user.email", await authorEmailForUser(user)], dir);
       await fs.promises.writeFile(path.join(dir, file), b.content);
       await git(["add", file], dir);
       await git(["commit", "-m", b.message || `Update wiki page ${page}`], dir);
@@ -97,7 +98,8 @@ export function registerWikiRoutes(app: FastifyInstance): void {
       await git(["clone", "--quiet", bare, dir]);
       if (!fs.existsSync(path.join(dir, file))) throw notFound("wiki page not found");
       await git(["config", "user.name", user.username], dir);
-      await git(["config", "user.email", user.email], dir);
+      // RENDAH-3 (ronde 4): commit wiki memakai alamat noreply bila opt-in.
+      await git(["config", "user.email", await authorEmailForUser(user)], dir);
       await git(["rm", "--quiet", file], dir);
       await git(["commit", "-m", `Delete wiki page ${page}`], dir);
       await git(["push", "--quiet", "origin", "main:main"], dir);

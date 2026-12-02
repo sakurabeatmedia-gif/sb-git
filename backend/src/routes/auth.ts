@@ -62,6 +62,12 @@ export function registerAuthRoutes(app: FastifyInstance): void {
     if (password.length < 8) return reply.code(400).send({ error: "Password must be at least 8 characters" });
     const dup = await pool.query("SELECT 1 FROM users WHERE LOWER(username)=LOWER($1) OR LOWER(email)=LOWER($2)", [username, email]);
     if (dup.rows.length) return reply.code(400).send({ error: "Username or email already taken" });
+    // TINGGI-3 (ronde 4): namespace tunggal user-vs-org — username
+    // tidak boleh sama dengan slug org yang sudah ada (cek sebaliknya
+    // ada di POST /orgs; trigger check_namespace_collision di migrasi
+    // 008 adalah backstop DB).
+    const orgClash = await pool.query("SELECT 1 FROM orgs WHERE lower(slug)=lower($1)", [username]);
+    if (orgClash.rows.length) return reply.code(400).send({ error: "Username is already taken as an organisation name" });
     const hash = await bcrypt.hash(password, 12);
     const r = await pool.query<DbUser>(
       "INSERT INTO users (username, email, password_hash) VALUES ($1,$2,$3) RETURNING *",
@@ -131,12 +137,13 @@ export function registerAuthRoutes(app: FastifyInstance): void {
   app.patch("/api/v1/auth/me", async (req: FastifyRequest, reply: FastifyReply) => {
     const user = await requireAuth(req, reply);
     if (!user) return;
-    const body = (req.body || {}) as { bio?: string; location?: string; website?: string; company?: string };
+    const body = (req.body || {}) as { bio?: string; location?: string; website?: string; company?: string; use_noreply_email?: boolean };
     const r = await pool.query<DbUser>(
       `UPDATE users SET bio=COALESCE($2,bio), location=COALESCE($3,location),
-       website=COALESCE($4,website), company=COALESCE($5,company), updated_at=NOW()
+       website=COALESCE($4,website), company=COALESCE($5,company),
+       use_noreply_email=COALESCE($6,use_noreply_email), updated_at=NOW()
        WHERE id=$1 RETURNING *`,
-      [user.id, body.bio ?? null, body.location ?? null, body.website ?? null, body.company ?? null],
+      [user.id, body.bio ?? null, body.location ?? null, body.website ?? null, body.company ?? null, typeof body.use_noreply_email === "boolean" ? body.use_noreply_email : null],
     );
     return reply.send({ user: publicUser(r.rows[0]) });
   });
@@ -168,7 +175,12 @@ export function registerAuthRoutes(app: FastifyInstance): void {
     const name = (body.name || "").trim();
     if (!name) return reply.code(400).send({ error: "name is required" });
     const scopes = Array.isArray(body.scopes) && body.scopes.length ? body.scopes : ["repo"];
-    const allowed = new Set(["repo", "issues", "admin"]);
+    // TINGGI-2 (ronde 4): scope generik "admin" DIHAPUS — GitHub tidak
+    // punya scope admin serba-bisa; yang tersisa granular ala GitHub
+    // (admin:org untuk kelola org, delete_repo untuk hapus repo).
+    // Catatan: scope PAT saat ini hanya disimpan, belum ditegakkan
+    // per-endpoint (sudah begitu sebelum ronde 4).
+    const allowed = new Set(["repo", "issues", "admin:org", "delete_repo"]);
     for (const s of scopes) {
       if (!allowed.has(s)) return reply.code(400).send({ error: `Unknown scope: ${s}` });
     }

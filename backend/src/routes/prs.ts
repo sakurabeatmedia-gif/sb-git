@@ -12,7 +12,7 @@ import {
   badRequest, forbidden, notFound, requireAuth, requireRepoRead,
   requireRepoRole, nextNumber, notify, notifyMentions, subscribe,
   logActivity, dispatchWebhooks, git, gitOk, refSha, refExists, repoBarePath, requireRepoInteract,
-  showFile, listTreeFiles, roleFor, ApiError, type RepoRow,
+  showFile, listTreeFiles, roleFor, ApiError, authorEmailForUser, type RepoRow,
 } from "../collab-shared";
 import { closeIssuesFromMessage } from "./issues";
 
@@ -317,7 +317,8 @@ export function registerPrRoutes(app: FastifyInstance): void {
     if (mergeable === false) throw new ApiError(409, "merge conflicts: resolve conflicts before merging");
 
     const authorName = user.username;
-    const authorEmail = user.email;
+    // RENDAH-3 (ronde 4): merge commit memakai alamat noreply bila opt-in.
+    const authorEmail = await authorEmailForUser(user);
     let mergedSha: string;
     let mergedMessages = "";
     try {
@@ -394,7 +395,7 @@ export function registerPrRoutes(app: FastifyInstance): void {
     const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
     const newSha = await withTempClone(bare, async (dir) => {
       await gitIn(dir, ["config", "user.name", user.username]);
-      await gitIn(dir, ["config", "user.email", user.email]);
+      await gitIn(dir, ["config", "user.email", await authorEmailForUser(user)]);
       await gitIn(dir, ["checkout", pr.head_branch]);
       await gitIn(dir, ["merge", pr.base_branch]).catch(() => undefined); // leave conflicts in tree
       for (const [filePath, content] of Object.entries(b.files as Record<string, string>)) {
@@ -427,7 +428,7 @@ export function registerPrRoutes(app: FastifyInstance): void {
     // of base after merge (find it via log). Fall back to reverting head_sha range.
     const revertSha = await withTempClone(bare, async (dir) => {
       await gitIn(dir, ["config", "user.name", user.username]);
-      await gitIn(dir, ["config", "user.email", user.email]);
+      await gitIn(dir, ["config", "user.email", await authorEmailForUser(user)]);
       await gitIn(dir, ["checkout", "-b", revertBranch, pr.base_branch]);
       const { stdout: logOut } = await gitIn(dir, ["log", "--format=%H %P", "-20", pr.base_branch]);
       let target: string | null = null;

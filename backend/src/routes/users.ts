@@ -18,7 +18,10 @@ import {
  * max 6 per user, ordered by pin position.
  */
 
-type Viewer = { id: string; is_admin: boolean } | null;
+// Ronde 4, TINGGI-2: Viewer tidak lagi membawa is_admin untuk
+// visibilitas repo — site admin bukan lagi bisa melihat repo privat
+// orang lain di profil. Viewer hanya { id }.
+type Viewer = { id: string } | null;
 
 interface RepoRow {
   id: string;
@@ -66,9 +69,9 @@ async function pinnedReposFor(userId: string, viewer: Viewer): Promise<Record<st
             (SELECT COUNT(*)::int FROM watches w WHERE w.repo_id=r.id) AS watchers
      FROM pins p JOIN repos r ON r.id=p.repo_id JOIN users u ON u.id=r.owner_id
      WHERE p.user_id=$1
-       AND (r.visibility='public' OR r.owner_id=$2 OR $3::boolean)
+       AND (r.visibility='public' OR r.owner_id=$2)
      ORDER BY p.position ASC, p.created_at ASC`,
-    [userId, viewer?.id || null, viewer?.is_admin || false],
+    [userId, viewer?.id || null],
   );
   return r.rows.map((row) => repoSummary(row as RepoRow));
 }
@@ -106,9 +109,9 @@ export function registerUserRoutes(app: FastifyInstance): void {
        FROM repos r JOIN users u ON u.id=r.owner_id
        LEFT JOIN orgs o ON o.id=r.org_id
        WHERE r.owner_id=$1
-         AND (r.visibility='public' OR r.owner_id=$2 OR $3::boolean)
+         AND (r.visibility='public' OR r.owner_id=$2)
        ORDER BY r.updated_at DESC`,
-      [user.id, viewer?.id || null, viewer?.is_admin || false],
+      [user.id, viewer?.id || null],
     );
     const repos = reposR.rows.map((r) => repoSummary(r as RepoRow));
 
@@ -116,9 +119,9 @@ export function registerUserRoutes(app: FastifyInstance): void {
       `SELECT r.*, u.username AS owner_username FROM stars s
        JOIN repos r ON r.id=s.repo_id JOIN users u ON u.id=r.owner_id
        WHERE s.user_id=$1
-         AND (r.visibility='public' OR r.owner_id=$2 OR $3::boolean)
+         AND (r.visibility='public' OR r.owner_id=$2)
        ORDER BY s.created_at DESC LIMIT 50`,
-      [user.id, viewer?.id || null, viewer?.is_admin || false],
+      [user.id, viewer?.id || null],
     );
     const starred = starredR.rows.map((r) => ({
       owner: r.owner_username,

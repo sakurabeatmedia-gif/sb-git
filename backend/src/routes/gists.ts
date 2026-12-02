@@ -11,6 +11,7 @@ import type { FastifyInstance } from "fastify";
 import { pool, config } from "../collab-shared";
 import {
   badRequest, forbidden, notFound, requireAuth, optionalAuth, git, gitOk,
+  authorEmailForUser,
 } from "../collab-shared";
 
 function gistBarePath(id: string): string {
@@ -53,7 +54,8 @@ async function writeGistCommit(id: string, files: GistFile[], user: { username: 
   try {
     await git(["clone", "--quiet", bare, dir]);
     await git(["config", "user.name", user.username], dir);
-    await git(["config", "user.email", user.email], dir);
+    // RENDAH-3 (ronde 4): commit gist memakai alamat noreply bila opt-in.
+    await git(["config", "user.email", await authorEmailForUser(user)], dir);
     // Remove files that are no longer present.
     const { stdout } = await git(["ls-tree", "-r", "--name-only", "HEAD"], dir).catch(() => ({ stdout: "", stderr: "" }));
     for (const old of stdout.split("\n").filter(Boolean)) {

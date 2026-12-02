@@ -34,6 +34,13 @@ function copyTree(src: string, dst: string): void {
 async function ensureUser(email: string, password: string) {
   const existing = await pool.query("SELECT * FROM users WHERE username='sbmedia'");
   if (existing.rows[0]) {
+    // Ronde 4, TINGGI-2: akun seed sbmedia adalah pengguna biasa —
+    // cabut is_admin bila seed lama masih memilikinya (akun + repo
+    // tetap dipertahankan, hanya hak istimewa situs yang dicabut).
+    if (existing.rows[0].is_admin) {
+      await pool.query("UPDATE users SET is_admin=false WHERE username='sbmedia'");
+      existing.rows[0].is_admin = false;
+    }
     // eslint-disable-next-line no-console
     console.log("[seed] user sbmedia already exists, reusing it");
     return existing.rows[0];
@@ -41,7 +48,7 @@ async function ensureUser(email: string, password: string) {
   const hash = await bcrypt.hash(password, 12);
   const r = await pool.query(
     `INSERT INTO users (username, email, password_hash, bio, is_admin)
-     VALUES ('sbmedia', $1, $2, 'SB Media — the account that owns the SB Git seed repositories.', TRUE)
+     VALUES ('sbmedia', $1, $2, 'SB Media — the account that owns the SB Git seed repositories.', FALSE)
      RETURNING *`,
     [email, hash],
   );

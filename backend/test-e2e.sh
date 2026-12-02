@@ -468,11 +468,19 @@ expect "matriks owner GET repo privat is 200" 200 "$BASE/api/v1/repos/$USER/seco
 expect "matriks anon git/tree privat is 404" 404 "$BASE/api/v1/repos/$USER/second/git/tree?ref=main"
 expect "matriks luar git/tree privat is 404" 404 "$BASE/api/v1/repos/$USER/second/git/tree?ref=main" -H "Authorization: Bearer $FIXTURE_TOKEN"
 expect "matriks owner git/tree privat is 200" 200 "$BASE/api/v1/repos/$USER/second/git/tree?ref=main" -H "Authorization: Bearer $TOKEN"
-step "matriks anon info-refs privat is 404" bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' '$BASE/$USER/second.git/info/refs?service=git-upload-pack')\" = 404"
+# Ronde 4 (temuan tambahan saat pengujian push): transport git WAJIB
+# menantang permintaan tanpa kredensial dengan 401 + WWW-Authenticate —
+# klien git hanya mengirim kredensial SETELAH 401, jadi 404-everywhere
+# membuat clone/push repo privat dengan kredensial URL mustahil (GitHub
+# juga 401 di sini; oracle API di atas TIDAK berubah). Tantangan diberikan
+# untuk repo tak ada maupun privat, jadi tidak membocorkan keberadaan.
+step "matriks anon info-refs privat is 401 + WWW-Authenticate" bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' '$BASE/$USER/second.git/info/refs?service=git-upload-pack')\" = 401"
 step "matriks luar info-refs privat is 404" bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer $FIXTURE_TOKEN' '$BASE/$USER/second.git/info/refs?service=git-upload-pack')\" = 404"
-step "matriks anon info-refs privat tanpa WWW-Authenticate" bash -c "curl -s -D - -o /dev/null '$BASE/$USER/second.git/info/refs?service=git-upload-pack' | grep -qi 'www-authenticate' && exit 1 || exit 0"
+step "matriks anon info-refs privat DENGAN WWW-Authenticate" bash -c "curl -s -D - -o /dev/null '$BASE/$USER/second.git/info/refs?service=git-upload-pack' | grep -qi 'www-authenticate'"
 step "matriks anon HEAD privat is 404" bash -c "test \"\$(curl -s -o /dev/null -w '%{http_code}' '$BASE/$USER/second.git/HEAD')\" = 404"
-step "matriks anon ls-remote privat gagal 'not found'" bash -c "git ls-remote '$BASE/$USER/second.git' >'$WORK/lsr.out' 2>'$WORK/lsr.err'; rc=\$?; grep -qi 'not found' '$WORK/lsr.err' && test \$rc -ne 0"
+# Tanpa kredensial, ls-remote repo privat tetap gagal (kini 401 menantang
+# auth, bukan 404 "not found" — lihat catatan di atas).
+step "matriks anon ls-remote privat gagal (401)" bash -c "GIT_TERMINAL_PROMPT=0 git ls-remote '$BASE/$USER/second.git' >'$WORK/lsr.out' 2>'$WORK/lsr.err'; test \$? -ne 0"
 expect "matriks luar PATCH settings/general privat is 404 (dulu 403)" 404 -X PATCH "$BASE/api/v1/repos/$USER/second/settings/general" \
   -H "Authorization: Bearer $FIXTURE_TOKEN" -H 'Content-Type: application/json' -d '{}'
 expect "matriks luar PATCH settings/general publik is 403 (tetap)" 403 -X PATCH "$BASE/api/v1/repos/$USER/hello/settings/general" \

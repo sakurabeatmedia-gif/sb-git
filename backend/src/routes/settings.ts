@@ -22,7 +22,8 @@ import * as path from "path";
 import type { FastifyInstance } from "fastify";
 import { config, pool } from "../collab-shared";
 import {
-  badRequest, notFound, requireRepoRole, requireRepoRoleOr404, getUserByUsername,
+  badRequest, forbidden, notFound, requireAuth, requireRepoRole,
+  requireRepoRoleOr404, resolveRepo, getUserByUsername,
   encryptSecret, decryptSecret, hmacSign, auditLog, repoBarePath,
 } from "../collab-shared";
 
@@ -320,35 +321,77 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
     return { settings: rows[0], permissions: rows[0].permissions, actions_enabled: rows[0].permissions !== "none" };
   });
 
-  // ---- transfer ----
-  // POST /api/v1/repos/:owner/:repo/transfer { owner: "<username or org slug>" }
-  // Owner/Admin only. Moves the bare repo directory on disk to the new
-  // owner's folder and updates the DB row; rejects name clashes and
-  // unknown targets with 400. Transferring into an organisation also
-  // requires the caller to be a member of that org (otherwise anyone
-  // could dump repos into someone else's org).
-  app.post("/api/v1/repos/:owner/:repo/transfer", async (req) => {
-    const p = req.params as { owner: string; repo: string };
-    const { repo, user } = await requireRepoRole(req, p.owner, p.repo, "Admin");
-    const b = (req.body || {}) as { owner?: string };
-    const targetName = (b.owner || "").trim();
-    if (!targetName) throw badRequest("owner is required (username or organisation slug)");
-    if (targetName.toLowerCase() === repo.owner_name.toLowerCase()) throw badRequest(`repository is already owned by ${repo.owner_name}`);
-    // Target: a user first, then an organisation (a name can exist in both).
-    const targetUser = await getUserByUsername(targetName);
-    let targetOrg: { id: string; slug: string } | null = null;
-    if (!targetUser) {
-      const o = await pool.query("SELECT id, slug FROM orgs WHERE lower(slug)=lower($1)", [targetName]);
-      if (!o.rows.length) throw badRequest(`unknown user or organisation: ${targetName}`);
-      targetOrg = o.rows[0] as { id: string; slug: string };
-      const mem = await pool.query("SELECT role FROM org_members WHERE org_id=$1 AND user_id=$2", [targetOrg.id, user.id]);
-      if (!mem.rows.length) throw badRequest(`you are not a member of organisation ${targetOrg.slug} — ask an org owner to accept the transfer`);
+  // ---- transfer (dua langkah, ronde 4 TINGGI-4) ----
+  // GitHub parity: transfer repo TIDAK langsung jadi dalam satu
+  // panggilan. POST /transfer hanya membuat permintaan PENDING (tabel
+  // repo_transfers, migrasi 008, kedaluwarsa 7 hari); repo baru pindah
+  // saat penerima menyetujui lewat POST /transfer/:id/accept.
+  //   - target user  : hanya user tujuan yang boleh menyetujui.
+  //   - target org   : hanya OWNER org tujuan yang boleh menyetujui.
+  //     Pemindah yang juga owner org tujuan boleh menyetujui sendiri
+  //     (syarat "pemindah adalah owner org ATAU persetujuan owner org"
+  //     terpenuhi); pemindah yang hanya anggota biasa TIDAK bisa —
+  //     harus ada owner org yang menyetujui. Meminta transfer ke org
+  //     tetap mensyaratkan pemindah adalah anggota org itu.
+  // Transfer yang sudah selesai sebelum ronde 4 tidak berubah (tidak
+  // ada baris repo_transfers untuk mereka, dan tidak dibuatkan).
+  // Satu repo hanya boleh punya satu permintaan pending (unique index
+  // parsial di migrasi 008); permintaan kedaluwarsa ditandai 'expired'
+  // saat ada permintaan/keputusan baru menyentuhnya.
+
+  async function expireStaleTransfers(repoId: string): Promise<void> {
+    await pool.query(
+      `UPDATE repo_transfers SET status='expired', decided_at=now()
+        WHERE repo_id=$1 AND status='pending' AND expires_at < now()`,
+      [repoId],
+    );
+  }
+
+  async function loadTransferOr404(transferId: string, repoId: string) {
+    const { rows } = await pool.query(
+      "SELECT * FROM repo_transfers WHERE id=$1 AND repo_id=$2",
+      [transferId, repoId],
+    );
+    if (!rows.length) throw notFound("transfer request not found");
+    return rows[0] as {
+      id: string; repo_id: string; requested_by: string; to_type: string;
+      to_user_id: string | null; to_org_id: string | null; status: string;
+      created_at: string; expires_at: string;
+    };
+  }
+
+  // Pemindah / penerima / owner org tujuan yang boleh memutuskan.
+  // Mengembalikan user yang terautentikasi, atau melempar 403.
+  async function requireTransferDecider(
+    req: import("fastify").FastifyRequest,
+    transfer: { to_type: string; to_user_id: string | null; to_org_id: string | null; requested_by: string },
+    allowRequesterCancel: boolean,
+  ) {
+    const user = await requireAuth(req);
+    if (transfer.to_type === "user") {
+      if (transfer.to_user_id === user.id) return user;
+    } else {
+      const om = await pool.query(
+        "SELECT role FROM org_members WHERE org_id=$1 AND user_id=$2",
+        [transfer.to_org_id, user.id],
+      );
+      if (om.rows.length && om.rows[0].role === "owner") return user;
     }
+    // Pembatalan juga boleh dilakukan peminta sendiri.
+    if (allowRequesterCancel && transfer.requested_by === user.id) return user;
+    throw forbidden("only the recipient — or, for an organisation target, an owner of that organisation — can decide this transfer");
+  }
+
+  // Pelaksanaan pemindahan yang sebenarnya (diekstrak dari handler
+  // transfer satu-langkah yang lama): pindah direktori bare repo di
+  // disk + UPDATE baris repos, dengan rollback disk bila DB gagal.
+  async function executeTransfer(
+    repo: { id: string; name: string; org_id: string | null; owner_name: string },
+    user: { id: string },
+    targetUser: { id: string; username: string } | null,
+    targetOrg: { id: string; slug: string } | null,
+  ): Promise<string> {
     const newOwnerName = targetUser ? targetUser.username : (targetOrg as { slug: string }).slug;
-    // L2 helper: does the target really hold a same-named repo right now?
-    // Used both for the upfront check and to verify a 23505 before
-    // claiming a name clash (a bare 23505 could come from another
-    // constraint or a race, and must not be reported as a clash it isn't).
     async function nameClashExists(): Promise<boolean> {
       if (targetUser) {
         const c = await pool.query(
@@ -430,7 +473,196 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
         to_org: targetOrg ? (targetOrg as { slug: string }).slug : null,
       },
       targetOrg ? (targetOrg as { id: string }).id : fromOrgId, repo.id);
-    return { ok: true, repo: { owner: newOwnerName, name: repo.name, full_name: `${newOwnerName}/${repo.name}` } };
+    return newOwnerName;
+  }
+
+  // POST /api/v1/repos/:owner/:repo/transfer { owner: "<username or org slug>" }
+  // Owner/Admin only. Membuat permintaan transfer PENDING — repo BELUM
+  // pindah sampai disetujui (lihat /transfer/:id/accept di bawah).
+  app.post("/api/v1/repos/:owner/:repo/transfer", async (req) => {
+    const p = req.params as { owner: string; repo: string };
+    const { repo, user } = await requireRepoRole(req, p.owner, p.repo, "Admin");
+    const b = (req.body || {}) as { owner?: string };
+    const targetName = (b.owner || "").trim();
+    if (!targetName) throw badRequest("owner is required (username or organisation slug)");
+    if (targetName.toLowerCase() === repo.owner_name.toLowerCase()) throw badRequest(`repository is already owned by ${repo.owner_name}`);
+    // Target: a user first, then an organisation (a name can exist in both —
+    // tidak lagi mungkin sejak namespace disatukan ronde 4, TINGGI-3, tapi
+    // urutan ini dipertahankan sebagai lookup, bukan precedence).
+    const targetUser = await getUserByUsername(targetName);
+    let targetOrg: { id: string; slug: string } | null = null;
+    if (!targetUser) {
+      const o = await pool.query("SELECT id, slug FROM orgs WHERE lower(slug)=lower($1)", [targetName]);
+      if (!o.rows.length) throw badRequest(`unknown user or organisation: ${targetName}`);
+      targetOrg = o.rows[0] as { id: string; slug: string };
+      const mem = await pool.query("SELECT role FROM org_members WHERE org_id=$1 AND user_id=$2", [targetOrg.id, user.id]);
+      if (!mem.rows.length) throw badRequest(`you are not a member of organisation ${targetOrg.slug} — ask an org owner to accept the transfer`);
+    }
+    const newOwnerName = targetUser ? targetUser.username : (targetOrg as { slug: string }).slug;
+    const toType = targetUser ? "user" : "org";
+    // Tabrakan nama dicek di muka (dan dicek ulang saat accept).
+    async function nameClashExists(): Promise<boolean> {
+      if (targetUser) {
+        const c = await pool.query(
+          "SELECT 1 FROM repos WHERE owner_id=$1 AND org_id IS NULL AND lower(name)=lower($2) AND id<>$3",
+          [targetUser.id, repo.name, repo.id],
+        );
+        return c.rows.length > 0;
+      }
+      const c = await pool.query(
+        "SELECT 1 FROM repos WHERE org_id=$1 AND lower(name)=lower($2) AND id<>$3",
+        [(targetOrg as { id: string }).id, repo.name, repo.id],
+      );
+      return c.rows.length > 0;
+    }
+    if (await nameClashExists()) {
+      throw badRequest(targetUser
+        ? `${targetUser.username} already has a repository named ${repo.name}`
+        : `organisation ${newOwnerName} already has a repository named ${repo.name}`);
+    }
+    await expireStaleTransfers(repo.id);
+    const pending = await pool.query(
+      "SELECT id FROM repo_transfers WHERE repo_id=$1 AND status='pending'",
+      [repo.id],
+    );
+    if (pending.rows.length) {
+      throw badRequest("a transfer request is already pending for this repository — accept or decline it first");
+    }
+    try {
+      const { rows } = await pool.query(
+        `INSERT INTO repo_transfers (repo_id, requested_by, to_type, to_user_id, to_org_id)
+         VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+        [repo.id, user.id, toType, targetUser ? targetUser.id : null, targetOrg ? targetOrg.id : null],
+      );
+      await auditLog(user.id, "repo.transfer.request", "repo_transfer", rows[0].id,
+        { repo: `${repo.owner_name}/${repo.name}`, to: newOwnerName, to_type: toType },
+        targetOrg ? targetOrg.id : null, repo.id);
+      return {
+        ok: true,
+        status: "pending",
+        transfer: { ...rows[0], to: newOwnerName },
+        message: toType === "org"
+          ? `Transfer requested. An owner of organisation ${newOwnerName} must accept it before the repository moves.`
+          : `Transfer requested. ${newOwnerName} must accept it before the repository moves.`,
+      };
+    } catch (err) {
+      if ((err as { code?: string }).code === "23505") {
+        throw badRequest("a transfer request is already pending for this repository — accept or decline it first");
+      }
+      throw err;
+    }
+  });
+
+  // Daftar permintaan transfer repo ini (Admin repo).
+  app.get("/api/v1/repos/:owner/:repo/transfers", async (req) => {
+    const p = req.params as { owner: string; repo: string };
+    const { repo } = await requireRepoRoleOr404(req, p.owner, p.repo, "Admin");
+    await expireStaleTransfers(repo.id);
+    const { rows } = await pool.query(
+      `SELECT t.*, u.username AS requested_by_username,
+              COALESCE(tu.username, o.slug) AS to_name
+         FROM repo_transfers t
+         JOIN users u ON u.id = t.requested_by
+         LEFT JOIN users tu ON tu.id = t.to_user_id
+         LEFT JOIN orgs o ON o.id = t.to_org_id
+        WHERE t.repo_id=$1 ORDER BY t.created_at DESC`,
+      [repo.id],
+    );
+    return { transfers: rows };
+  });
+
+  // Permintaan transfer yang menunggu keputusan SAYA: yang ditujukan
+  // ke saya sebagai user, atau ke org yang saya owneri. Dipakai
+  // frontend untuk menampilkan "transfer masuk" tanpa harus tahu id-nya.
+  app.get("/api/v1/transfers/pending", async (req) => {
+    const user = await requireAuth(req);
+    const { rows } = await pool.query(
+      `SELECT t.*, r.name AS repo_name, COALESCE(ru.username, ro.slug) AS repo_owner,
+              u.username AS requested_by_username,
+              COALESCE(tu.username, o.slug) AS to_name
+         FROM repo_transfers t
+         JOIN repos r ON r.id = t.repo_id
+         LEFT JOIN users ru ON ru.id = r.owner_id AND r.org_id IS NULL
+         LEFT JOIN orgs ro ON ro.id = r.org_id
+         JOIN users u ON u.id = t.requested_by
+         LEFT JOIN users tu ON tu.id = t.to_user_id
+         LEFT JOIN orgs o ON o.id = t.to_org_id
+        WHERE t.status='pending' AND t.expires_at >= now()
+          AND (t.to_user_id=$1 OR t.to_org_id IN (SELECT org_id FROM org_members WHERE user_id=$1 AND role='owner'))
+        ORDER BY t.created_at DESC`,
+      [user.id],
+    );
+    return { transfers: rows };
+  });
+
+  // Setujui permintaan transfer: repo PINDAH (disk + DB). Hanya
+  // penerima (target user) atau owner org tujuan.
+  app.post("/api/v1/repos/:owner/:repo/transfers/:id/accept", async (req) => {
+    const p = req.params as { owner: string; repo: string; id: string };
+    // Penerima / owner-org tujuan belum tentu Admin repo, jadi otorisasi
+    // di sini HANYA requireTransferDecider (bukan requireRepoRole).
+    const repo = await resolveRepo(p.owner, p.repo);
+    await expireStaleTransfers(repo.id);
+    const transfer = await loadTransferOr404(p.id, repo.id);
+    if (transfer.status === "expired" || new Date(transfer.expires_at).getTime() < Date.now()) {
+      throw badRequest("this transfer request has expired — ask the repository admin to request the transfer again");
+    }
+    if (transfer.status !== "pending") throw badRequest(`transfer request is already ${transfer.status}`);
+    const decider = await requireTransferDecider(req, transfer, false);
+    // Target segar (user/org bisa berubah sejak permintaan dibuat).
+    let targetUser: { id: string; username: string } | null = null;
+    let targetOrg: { id: string; slug: string } | null = null;
+    if (transfer.to_type === "user" && transfer.to_user_id) {
+      const u = await pool.query("SELECT id, username FROM users WHERE id=$1", [transfer.to_user_id]);
+      if (!u.rows.length) throw badRequest("the recipient user no longer exists — the transfer cannot be accepted");
+      targetUser = u.rows[0];
+    } else if (transfer.to_org_id) {
+      const o = await pool.query("SELECT id, slug FROM orgs WHERE id=$1", [transfer.to_org_id]);
+      if (!o.rows.length) throw badRequest("the target organisation no longer exists — the transfer cannot be accepted");
+      targetOrg = o.rows[0];
+    }
+    const newOwnerName = await executeTransfer(repo, decider, targetUser, targetOrg);
+    await pool.query(
+      "UPDATE repo_transfers SET status='accepted', decided_at=now(), decided_by=$2 WHERE id=$1",
+      [transfer.id, decider.id],
+    );
+    await auditLog(decider.id, "repo.transfer.accept", "repo_transfer", transfer.id,
+      { repo: `${repo.owner_name}/${repo.name}`, to: newOwnerName },
+      targetOrg ? targetOrg.id : null, repo.id);
+    return { ok: true, status: "accepted", repo: { owner: newOwnerName, name: repo.name, full_name: `${newOwnerName}/${repo.name}` } };
+  });
+
+  // Tolak permintaan transfer. Hanya penerima / owner org tujuan, atau
+  // peminta sendiri (membatalkan permintaannya).
+  app.post("/api/v1/repos/:owner/:repo/transfers/:id/decline", async (req) => {
+    const p = req.params as { owner: string; repo: string; id: string };
+    const repo = await resolveRepo(p.owner, p.repo);
+    const transfer = await loadTransferOr404(p.id, repo.id);
+    if (transfer.status !== "pending") throw badRequest(`transfer request is already ${transfer.status}`);
+    const decider = await requireTransferDecider(req, transfer, true);
+    await pool.query(
+      "UPDATE repo_transfers SET status='declined', decided_at=now(), decided_by=$2 WHERE id=$1",
+      [transfer.id, decider.id],
+    );
+    await auditLog(decider.id, "repo.transfer.decline", "repo_transfer", transfer.id,
+      { repo: `${repo.owner_name}/${repo.name}` }, null, repo.id);
+    return { ok: true, status: "declined" };
+  });
+
+  // Batalkan permintaan transfer (peminta, atau penerima/owner org).
+  app.delete("/api/v1/repos/:owner/:repo/transfers/:id", async (req) => {
+    const p = req.params as { owner: string; repo: string; id: string };
+    const repo = await resolveRepo(p.owner, p.repo);
+    const transfer = await loadTransferOr404(p.id, repo.id);
+    if (transfer.status !== "pending") throw badRequest(`transfer request is already ${transfer.status}`);
+    const decider = await requireTransferDecider(req, transfer, true);
+    await pool.query(
+      "UPDATE repo_transfers SET status='cancelled', decided_at=now(), decided_by=$2 WHERE id=$1",
+      [transfer.id, decider.id],
+    );
+    await auditLog(decider.id, "repo.transfer.cancel", "repo_transfer", transfer.id,
+      { repo: `${repo.owner_name}/${repo.name}` }, null, repo.id);
+    return { ok: true, status: "cancelled" };
   });
 
   // ---- deploy keys ----

@@ -18,7 +18,9 @@
  *      (nilai campuran true/false membuktikan respons dibaca dari
  *      DB, bukan konstanta).
  *   2. Kolaborator Admin -> 200, bentuk sama.
- *   3. Site admin (bukan pemilik/kolaborator) -> 200 (roleFor).
+ *   3. Site admin (bukan pemilik/kolaborator) -> 404 (ronde 4, TINGGI-2:
+ *      bypass is_admin di roleFor DIHAPUS — GitHub tidak punya site
+ *      admin yang berkuasa atas repo pengguna).
  *   4. Kolaborator Read -> 404 (di bawah Admin: disembunyikan,
  *      bukan 403 — konvensi semua GET settings).
  *   5. Anon di repo publik -> 404.
@@ -143,9 +145,13 @@ async function main(): Promise<void> {
   r = await app.inject({ method: "GET", url: base, headers: { authorization: `Bearer ${tokenFor("u-admin")}` } });
   check("kolaborator Admin -> 200", r.statusCode === 200, `status=${r.statusCode} body=${r.body.slice(0, 120)}`);
 
-  // 3. Site admin (bukan pemilik/kolaborator) -> 200.
+  // 3. Site admin (bukan pemilik/kolaborator) -> 404 (ronde 4, TINGGI-2).
   r = await app.inject({ method: "GET", url: base, headers: { authorization: `Bearer ${tokenFor("u-siteadmin")}` } });
-  check("site admin -> 200", r.statusCode === 200, `status=${r.statusCode} body=${r.body.slice(0, 120)}`);
+  check(
+    "site admin (bukan pemilik/kolaborator) -> 404",
+    r.statusCode === 404 && r.body.includes("repository not found"),
+    `status=${r.statusCode} body=${r.body.slice(0, 120)}`,
+  );
 
   // 4. Kolaborator Read -> 404 (di bawah Admin: disembunyikan, bukan 403).
   r = await app.inject({ method: "GET", url: base, headers: { authorization: `Bearer ${tokenFor("u-read")}` } });

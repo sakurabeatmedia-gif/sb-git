@@ -175,6 +175,38 @@ export async function optionalAuth(req: FastifyRequest): Promise<AuthUser | null
   }
 }
 
+/**
+ * Host untuk alamat noreply (RENDAH-3, ronde 4): dari PUBLIC_URL,
+ * default host live git.sbmedia.my.id.
+ */
+export function noreplyHost(): string {
+  try {
+    if (config.publicUrl) return new URL(config.publicUrl).hostname.toLowerCase();
+  } catch { /* pakai default */ }
+  return "git.sbmedia.my.id";
+}
+
+/** Alamat noreply per pengguna, gaya GitHub: `<id>+<username>@users.noreply.<host>`. */
+export function noreplyEmailFor(user: { id: string; username: string }): string {
+  return `${user.id}+${user.username}@users.noreply.${noreplyHost()}`;
+}
+
+/**
+ * Email author untuk commit via web/API (RENDAH-3): alamat noreply bila
+ * pengguna mengaktifkan use_noreply_email, sonst email asli. Dipakai
+ * jalur commit yang hanya punya AuthUser collab-shared (PR merge,
+ * gist, wiki) — jalur CORE (repos.ts) memakai authorEmailFor() di
+ * util.ts yang membaca flag dari baris DbUser.
+ */
+export async function authorEmailForUser(user: { id?: string; username: string; email: string }): Promise<string> {
+  if (!user.id) return user.email;
+  const { rows } = await pool.query(
+    "SELECT use_noreply_email FROM users WHERE id=$1",
+    [user.id],
+  );
+  return rows[0]?.use_noreply_email ? noreplyEmailFor(user as { id: string; username: string }) : user.email;
+}
+
 // ---------------------------------------------------------------- repos ---
 
 export interface RepoRow {
@@ -217,12 +249,16 @@ export function repoBarePath(ownerName: string, repoName: string, isOrg = false)
 }
 
 export async function resolveRepo(owner: string, name: string): Promise<RepoRow> {
-  // Try a user-owned repo first, then an org-owned repo. Ownership is
-  // decided by org_id (not owner_type, which could go stale): the user
-  // branch only matches rows with org_id IS NULL, so an org repo can
-  // never be mis-resolved through its creator's username — previously
-  // GET testorg/repo could return owner_name=<creator> and callers
-  // would then look for the bare repo under the creator's directory.
+  // Namespace TUNGGAL user-vs-org (ronde 4, TINGGI-3): sebuah nama hanya
+  // boleh dipakai oleh satu username ATAU satu slug org — pembuatan org
+  // menolak slug yang sudah dipakai username, signup menolak username
+  // yang sudah dipakai slug org (plus trigger check_namespace_collision
+  // di migrasi 008 sebagai backstop DB). Karena itu kedua cabang di
+  // bawah DISJOINT berdasarkan konstruksi (org_id IS NULL vs org_id
+  // terisi) dan urutan pencarian di sini bukan lagi urutan "personal
+  // menang diam-diam atas org": nama yang sama tidak bisa dimiliki
+  // kedua belah pihak, jadi cabang mana pun yang cocok adalah jawaban
+  // yang benar. Personal dulu hanya urutan lookup, bukan precedence.
   let { rows } = await pool.query(
     `SELECT r.*, u.username AS owner_name
        FROM repos r JOIN users u ON u.id = r.owner_id
@@ -274,17 +310,10 @@ export async function requireActionsEnabled(repoId: string): Promise<void> {
 /** Highest role the user has on this repo, or null (no access beyond public read). */
 export async function roleFor(userId: string | null, repo: RepoRow): Promise<string | null> {
   if (!userId) return null;
-  // Site admins are Admin everywhere (GitHub parity): without this,
-  // requireRepoRoleOr404 answered 404 to a site admin on a public repo's
-  // Settings pages, even though the same admin could read them before
-  // the settings GETs were Admin-gated (requireRepoRead allowed any
-  // public read). This also matches util.ts, where canReadRepo /
-  // canWriteRepo / PATCH / DELETE check user.is_admin explicitly.
-  const u = await pool.query<{ is_admin: boolean }>(
-    "SELECT is_admin FROM users WHERE id = $1",
-    [userId],
-  );
-  if (u.rows[0]?.is_admin) return "Admin";
+  // Ronde 4, TINGGI-2: TIDAK ada lagi bypass site admin. GitHub.com
+  // tidak punya site admin yang berkuasa atas repo pengguna — is_admin
+  // di sini sengaja tidak dibaca sama sekali. Akun is_admin yang masih
+  // ada di DB (mis. sisa seed lama) diperlakukan sebagai pengguna biasa.
   // Personal repos only: the creator (owner_id) is the owner and is
   // Admin. For org repos the creator is NOT automatically an Admin —
   // org access flows from org membership / team roles in the branch
@@ -298,24 +327,80 @@ export async function roleFor(userId: string | null, repo: RepoRow): Promise<str
       [repo.org_id, userId],
     );
     if (rows.length && rows[0].role === "owner") return "Admin";
-    const t = await pool.query(
-      `SELECT tr.permission FROM team_repos tr
-          JOIN team_members tm ON tm.team_id = tr.team_id
-         WHERE tr.repo_id = $1 AND tm.user_id = $2`,
-      [repo.id, userId],
-    );
-    let best: string | null = rows.length ? "Read" : null;
-    for (const r of t.rows) {
-      if (!best || ROLE_RANK[r.permission] > ROLE_RANK[best]) best = r.permission;
+    // KRITIS-2 (ronde 4, defensif): jalur tim HANYA berlaku bila baris
+    // org_members masih ada. Baris team_members yang tertinggal sesudah
+    // anggota dikeluarkan dari org (bug lama: DELETE member tidak
+    // menghapus team_members) tidak boleh lagi memberi akses — query
+    // di bawah hanya dijalankan bila pengguna masih anggota org.
+    if (!rows.length) {
+      // Bukan anggota org: lanjut ke collaborators di bawah (outside
+      // collaborator eksplisit tetap sah seperti di GitHub; grant itu
+      // dicabut saat anggota dikeluarkan — lihat orgs.ts DELETE member).
+    } else {
+      const t = await pool.query(
+        `SELECT tr.permission FROM team_repos tr
+            JOIN team_members tm ON tm.team_id = tr.team_id
+           WHERE tr.repo_id = $1 AND tm.user_id = $2`,
+        [repo.id, userId],
+      );
+      let best: string | null = "Read";
+      for (const r of t.rows) {
+        if (!best || ROLE_RANK[r.permission] > ROLE_RANK[best]) best = r.permission;
+      }
+      return best;
     }
-    if (best) return best;
-    if (rows.length) return "Read";
   }
   const { rows } = await pool.query(
     "SELECT role FROM collaborators WHERE repo_id = $1 AND user_id = $2",
     [repo.id, userId],
   );
   return rows.length ? rows[0].role : null;
+}
+
+/**
+ * Peran kasar viewer untuk UI (ronde 4, item 10 — field `viewer_role`
+ * di respons detail repo dan detail org). Bukan rank akses halus
+ * (Read/Triage/Write/...) dari roleFor(), melainkan kategori yang
+ * dipakai frontend untuk menyembunyikan kontrol berbasis peran:
+ *   "owner"        — pemilik repo personal, atau owner org pemilik repo
+ *   "member"       — anggota org pemilik repo (bukan owner)
+ *   "collaborator" — kolaborator eksplisit / anggota tim di luar org
+ *   "reader"       — login dan bisa membaca repo publik tanpa peran lain
+ *   null           — anon, atau tidak bisa membaca repo ini
+ */
+export async function viewerRoleFor(userId: string | null, repo: RepoRow): Promise<string | null> {
+  if (!userId) return null;
+  if (!repo.org_id && repo.owner_id === userId) return "owner";
+  if (repo.org_id) {
+    const { rows } = await pool.query(
+      "SELECT role FROM org_members WHERE org_id = $1 AND user_id = $2",
+      [repo.org_id, userId],
+    );
+    if (rows.length) return rows[0].role === "owner" ? "owner" : "member";
+  }
+  const { rows } = await pool.query(
+    "SELECT role FROM collaborators WHERE repo_id = $1 AND user_id = $2",
+    [repo.id, userId],
+  );
+  if (rows.length) return "collaborator";
+  if (repo.org_id) {
+    // Anggota tim yang baris org_members-nya sudah tidak ada tidak
+    // punya akses (KRITIS-2), jadi bukan collaborator di sini.
+    return repo.visibility === "public" ? "reader" : null;
+  }
+  return repo.visibility === "public" ? "reader" : null;
+}
+
+/** Peran kasar viewer pada sebuah org (ronde 4, item 10): "owner" /
+ * "member" bila anggota org, null bila bukan (termasuk anon). */
+export async function viewerOrgRoleFor(userId: string | null, orgId: string): Promise<string | null> {
+  if (!userId) return null;
+  const { rows } = await pool.query(
+    "SELECT role FROM org_members WHERE org_id = $1 AND user_id = $2",
+    [orgId, userId],
+  );
+  if (!rows.length) return null;
+  return rows[0].role === "owner" ? "owner" : "member";
 }
 
 export async function requireRepoRead(
