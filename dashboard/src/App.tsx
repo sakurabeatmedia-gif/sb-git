@@ -146,7 +146,7 @@ function RepoPage({ route }: { route: Extract<Route, { name: 'repo' }> }) {
       content = <ComparePage owner={owner} repo={repo} range={sub ?? ''} />;
       break;
     case 'upload':
-      content = <UploadFiles owner={owner} repo={repo} ref={fileQuery.get('ref') ?? 'main'} path={fileQuery.get('path') ?? ''} />;
+      content = <UploadFiles owner={owner} repo={repo} ref={fileQuery.get('ref') ?? 'main'} path={fileQuery.get('path') ?? ''} highlightFolder={fileQuery.get('folder') === '1'} />;
       break;
     case 'file':
     case 'blob': {

@@ -130,6 +130,25 @@ export function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
+/**
+ * Validasi path relatif satu file upload web (ronde 6, F-1: upload folder).
+ * Klien mengirim path relatif di nama file multipart, mis. `src/app.js`
+ * (dipilih lewat `webkitdirectory` / drag-and-drop folder). Normalisasi
+ * backslash Windows jadi slash, lalu tolak: kosong, absolut (awalan `/`),
+ * NUL, dan segmen kosong / `.` / `..` — jadi path tidak pernah lolos dari
+ * folder target repo. Kembalikan path ternormalisasi, atau null bila
+ * tidak valid. Satu segmen polos (`app.js`, upload lama) tetap lolos.
+ */
+export function cleanUploadRelPath(raw: string): string | null {
+  const p = raw.replace(/\\/g, "/");
+  if (!p || p.startsWith("/") || p.includes("\0")) return null;
+  const segs = p.split("/");
+  for (const s of segs) {
+    if (!s || s === "." || s === "..") return null;
+  }
+  return p;
+}
+
 /* ------------------------------------------------------------------ */
 /* Auth                                                                */
 /* ------------------------------------------------------------------ */

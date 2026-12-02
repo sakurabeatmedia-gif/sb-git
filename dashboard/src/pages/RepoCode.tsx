@@ -243,6 +243,11 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
                     onClick={() => setAddOpen(false)}
                     className="block px-3 py-2 text-sm text-[#e6edf3] hover:bg-[#21262d]"
                   >Upload files</a>
+                  <a
+                    href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/upload?path=${encodeURIComponent(path)}&ref=${encodeURIComponent(currentRef)}&folder=1`}
+                    onClick={() => setAddOpen(false)}
+                    className="block px-3 py-2 text-sm text-[#e6edf3] hover:bg-[#21262d]"
+                  >Upload folder</a>
                 </div>
               )}
             </div>

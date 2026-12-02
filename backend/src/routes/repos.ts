@@ -37,6 +37,7 @@ import {
   authorEmailFor,
   canReadRepoAsync,
   canWriteRepo,
+  cleanUploadRelPath,
   collaboratorRole,
   contentTypeFor,
   errMessage,
@@ -1065,13 +1066,17 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const seen = new Set<string>();
     const ops: Array<{ path: string; content: Buffer; mode: "update" }> = [];
     for (const f of files) {
-      // Browsers send basenames for multi-file picks; strip any directory
-      // components a client sends so nothing escapes the target folder.
-      const name = path.basename(f.filename.replace(/\\/g, "/"));
-      if (!name || name === "." || name === "..") {
+      // Ronde 6, F-1 (upload folder): terima path RELATIF per file apa
+      // adanya (mis. `src/app.js`) — dulu sengaja dipotong jadi basename
+      // sehingga struktur folder tidak pernah bisa diunggah. Validasi
+      // ketat di cleanUploadRelPath: tolak absolut, `..`, segmen kosong.
+      // Nama file polos (`app.js`, upload lama) tetap jalan: itu path
+      // relatif satu segmen yang valid.
+      const rel = cleanUploadRelPath(f.filename);
+      if (!rel) {
         return reply.code(400).send({ error: `Invalid filename: ${f.filename}` });
       }
-      const target = dir ? `${dir}/${name}` : name;
+      const target = dir ? `${dir}/${rel}` : rel;
       if (seen.has(target)) {
         return reply.code(400).send({ error: `Duplicate file in upload: ${target}` });
       }

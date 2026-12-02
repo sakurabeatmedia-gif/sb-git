@@ -1,7 +1,11 @@
 import { useRef, useState } from 'react';
-import { api, getToken } from '../lib/api';
+import { API_URL, getToken } from '../lib/api';
+import { filesFromDrop, isValidRelPath, stripTopFolder } from '../lib/folderDrop';
 import { navigate } from '../lib/router';
 import { Button, Card, Input, PageTitle } from '../components/ui';
+
+const MAX_FILES = 100;
+const MAX_BYTES = 50 * 1024 * 1024;
 
 function formatSize(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -9,52 +13,130 @@ function formatSize(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-/** GitHub-style "Upload files": pick or drag in many files, commit them in one commit. */
-export default function UploadFiles({ owner, repo, ref, path }: { owner: string; repo: string; ref: string; path: string }) {
+/** Satu file yang akan diunggah, beserta path relatifnya di dalam repo. */
+type UploadEntry = {
+  file: File;
+  /** Path relatif terhadap folder target, mis. `src/app.js` (bukan basename saja). */
+  relPath: string;
+  status: 'queued' | 'uploading' | 'done' | 'error';
+  error?: string;
+};
+
+/** GitHub-style "Upload files": pick/drag files OR a whole folder, one commit. */
+export default function UploadFiles({ owner, repo, ref, path, highlightFolder }: { owner: string; repo: string; ref: string; path: string; highlightFolder?: boolean }) {
   const signedIn = getToken() !== null;
-  const [files, setFiles] = useState<File[]>([]);
+  const [entries, setEntries] = useState<UploadEntry[]>([]);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [dragOver, setDragOver] = useState(false);
+  const [progress, setProgress] = useState<{ loaded: number; total: number } | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
 
   const dir = (path || '').replace(/^\/+/, '').replace(/\/+$/, '');
-  const totalBytes = files.reduce((n, f) => n + f.size, 0);
+  const queued = entries.filter((e) => e.status === 'queued');
+  const totalBytes = queued.reduce((n, e) => n + e.file.size, 0);
 
-  function addFiles(list: FileList | File[]) {
-    const incoming = Array.from(list).filter((f) => f.name);
-    if (!incoming.length) return;
-    setFiles((prev) => {
-      // Same-name picks replace the earlier one (browsers only send basenames).
-      const merged = prev.filter((f) => !incoming.some((g) => g.name === f.name));
-      return [...merged, ...incoming];
+  function addPicked(picked: Array<{ file: File; relPath: string }>) {
+    if (!picked.length) return;
+    setEntries((prev) => {
+      const merged = [...prev];
+      // Deduplikasi memakai PATH LENGKAP (dulu basename saja — dua file
+      // bernama sama dari folder berbeda saling menimpa).
+      for (const p of picked) {
+        const idx = merged.findIndex((e) => e.relPath === p.relPath);
+        const entry: UploadEntry = !isValidRelPath(p.relPath)
+          ? { file: p.file, relPath: p.relPath, status: 'error', error: 'Path tidak valid — ditolak.' }
+          : { file: p.file, relPath: p.relPath, status: 'queued' };
+        if (idx >= 0) merged[idx] = entry;
+        else merged.push(entry);
+      }
+      // Batas jujur (sama dengan backend): maks 100 file, 50 MB total.
+      // File yang melewati batas tetap tampil di daftar dengan error
+      // per-file — bukan hilang diam-diam — dan tidak ikut diunggah.
+      let count = 0;
+      let bytes = 0;
+      for (const e of merged) {
+        if (e.status !== 'queued') continue;
+        count += 1;
+        bytes += e.file.size;
+        if (count > MAX_FILES) {
+          e.status = 'error';
+          e.error = `Melebihi batas ${MAX_FILES} file per upload — pisah jadi beberapa upload.`;
+        } else if (bytes > MAX_BYTES) {
+          e.status = 'error';
+          e.error = 'Melebihi batas total 50 MB per upload — pisah jadi beberapa upload.';
+        }
+      }
+      return [...merged];
     });
   }
 
-  function removeFile(name: string) {
-    setFiles((prev) => prev.filter((f) => f.name !== name));
+  function removeEntry(relPath: string) {
+    setEntries((prev) => prev.filter((e) => e.relPath !== relPath));
   }
 
   async function upload(e: React.FormEvent) {
     e.preventDefault();
     setError('');
-    if (!files.length) { setError('Choose at least one file to upload.'); return; }
+    const toUpload = entries.filter((en) => en.status === 'queued');
+    if (!toUpload.length) { setError('Choose at least one valid file to upload.'); return; }
     setBusy(true);
+    setProgress({ loaded: 0, total: totalBytes });
+    setEntries((prev) => prev.map((en) => (en.status === 'queued' ? { ...en, status: 'uploading' } : en)));
     try {
       const fd = new FormData();
-      for (const f of files) fd.append('files', f);
-      fd.append('message', message || (files.length === 1 ? `Add ${files[0].name} via web` : `Upload ${files.length} files via web`));
+      // Nama file multipart membawa PATH RELATIF (argumen ke-3) — backend
+      // menyimpannya apa adanya sesudah validasi, bukan basename.
+      for (const en of toUpload) fd.append('files', en.file, en.relPath);
+      fd.append('message', message || (toUpload.length === 1 ? `Add ${toUpload[0].relPath} via web` : `Upload ${toUpload.length} files via web`));
       fd.append('branch', ref);
       fd.append('dir', dir);
-      await api(`/api/v1/repos/${owner}/${repo}/git/files/upload`, { method: 'POST', body: fd, form: true });
+      await new Promise<void>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', `${API_URL}/api/v1/repos/${owner}/${repo}/git/files/upload`);
+        const token = getToken();
+        if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable) setProgress({ loaded: ev.loaded, total: ev.total });
+        };
+        xhr.onload = () => {
+          let body: { error?: string } = {};
+          try { body = JSON.parse(xhr.responseText); } catch { /* abaikan */ }
+          if (xhr.status >= 200 && xhr.status < 300) resolve();
+          else reject(new Error(body.error || `Request failed (${xhr.status})`));
+        };
+        xhr.onerror = () => reject(new Error('Network error — is the backend running?'));
+        xhr.send(fd);
+      });
       navigate(`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      // Error per file: bila server menyebut satu path spesifik
+      // (`Invalid filename: X` / `Duplicate file in upload: X`), tandai
+      // file itu; file lain kembali ke antrean — TIDAK ADA file yang
+      // tersimpan karena upload gagal total (satu commit, all-or-nothing).
+      const m = msg.match(/(?:Invalid filename|Duplicate file in upload):\s*(.+)$/);
+      const badTarget = m ? m[1].trim() : null;
+      setEntries((prev) =>
+        prev.map((en) => {
+          if (en.status !== 'uploading') return en;
+          const target = dir ? `${dir}/${en.relPath}` : en.relPath;
+          if (badTarget && (target === badTarget || en.relPath === badTarget)) {
+            return { ...en, status: 'error', error: msg };
+          }
+          return { ...en, status: 'queued' };
+        }),
+      );
+      setProgress(null);
     } finally {
       setBusy(false);
     }
   }
+
+  const pct = progress && progress.total > 0 ? Math.min(100, Math.round((progress.loaded / progress.total) * 100)) : 0;
 
   return (
     <div>
@@ -73,34 +155,82 @@ export default function UploadFiles({ owner, repo, ref, path }: { owner: string;
           <div
             onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
             onDragLeave={() => setDragOver(false)}
-            onDrop={(e) => { e.preventDefault(); setDragOver(false); addFiles(e.dataTransfer.files); }}
-            onClick={() => inputRef.current?.click()}
-            className={`cursor-pointer rounded-md border-2 border-dashed p-8 text-center text-sm ${dragOver ? 'border-[#58a6ff] bg-[#58a6ff]/10' : 'border-[#30363d] text-[#7d8590]'}`}
+            onDrop={async (e) => {
+              e.preventDefault();
+              setDragOver(false);
+              try {
+                addPicked(await filesFromDrop(e.dataTransfer));
+              } catch (err) {
+                setError(err instanceof Error ? err.message : String(err));
+              }
+            }}
+            className={`rounded-md border-2 border-dashed p-8 text-center text-sm ${dragOver ? 'border-[#58a6ff] bg-[#58a6ff]/10' : 'border-[#30363d] text-[#7d8590]'} ${highlightFolder ? 'border-[#58a6ff]' : ''}`}
           >
-            <p className="font-semibold text-[#e6edf3]">Drag files here, or click to choose files</p>
-            <p className="mt-1 text-xs">Multiple files at once · max 100 files, 50 MB total · files land in {dir ? <code>{dir}/</code> : 'the repository root'}</p>
+            <p className="font-semibold text-[#e6edf3]">Drag files or a folder here, or choose files / a folder</p>
+            <p className="mt-1 text-xs">
+              Upload folder keeps the structure inside the folder (the folder&rsquo;s own name is not added) ·
+              max {MAX_FILES} files, 50 MB total per upload · files land in {dir ? <code>{dir}/</code> : 'the repository root'}
+            </p>
+            <p className="mt-1 text-xs">On a phone, drag-and-drop is not available — use the buttons below.</p>
+            <div className="mt-4 flex flex-wrap justify-center gap-2">
+              <Button type="button" onClick={() => inputRef.current?.click()}>Choose files</Button>
+              <Button type="button" onClick={() => folderInputRef.current?.click()}>Choose folder</Button>
+            </div>
             <input
               ref={inputRef}
               type="file"
               multiple
               className="hidden"
-              onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = ''; }}
+              onChange={(e) => { if (e.target.files) addPicked(Array.from(e.target.files).map((f) => ({ file: f, relPath: f.name }))); e.target.value = ''; }}
+            />
+            <input
+              ref={(el) => {
+                folderInputRef.current = el;
+                // `webkitdirectory` tidak ada di tipe React — setel langsung di DOM.
+                if (el) el.setAttribute('webkitdirectory', '');
+              }}
+              type="file"
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files) {
+                  addPicked(
+                    Array.from(e.target.files)
+                      .filter((f) => f.webkitRelativePath)
+                      .map((f) => ({ file: f, relPath: stripTopFolder(f.webkitRelativePath) })),
+                  );
+                }
+                e.target.value = '';
+              }}
             />
           </div>
 
-          {files.length > 0 && (
+          {entries.length > 0 && (
             <ul className="mt-4 divide-y divide-[#21262d]">
-              {files.map((f) => (
-                <li key={f.name} className="flex items-center gap-2 py-1.5 text-sm">
-                  <span className="min-w-0 flex-1 truncate">{f.name}</span>
-                  <span className="shrink-0 text-xs text-[#7d8590]">{formatSize(f.size)}</span>
-                  <Button type="button" onClick={() => removeFile(f.name)}>Remove</Button>
+              {entries.map((en) => (
+                <li key={en.relPath} className="flex items-center gap-2 py-1.5 text-sm">
+                  <span className="min-w-0 flex-1 truncate" title={en.relPath}>{en.relPath}</span>
+                  <span className="shrink-0 text-xs text-[#7d8590]">{formatSize(en.file.size)}</span>
+                  {en.status === 'uploading' && <span className="shrink-0 text-xs text-[#58a6ff]">Uploading…</span>}
+                  {en.status === 'done' && <span className="shrink-0 text-xs text-[#3fb950]">Done</span>}
+                  {en.status === 'error' && <span className="shrink-0 text-xs text-[#f85149]" title={en.error}>{en.error || 'Error'}</span>}
+                  {en.status !== 'uploading' && <Button type="button" onClick={() => removeEntry(en.relPath)}>Remove</Button>}
                 </li>
               ))}
             </ul>
           )}
-          {files.length > 0 && (
-            <p className="mt-2 text-xs text-[#7d8590]">{files.length} file{files.length === 1 ? '' : 's'} · {formatSize(totalBytes)} total</p>
+          {entries.length > 0 && (
+            <p className="mt-2 text-xs text-[#7d8590]">
+              {queued.length} file{queued.length === 1 ? '' : 's'} to upload · {formatSize(totalBytes)} total
+              {entries.length - queued.length > 0 && ` · ${entries.length - queued.length} file${entries.length - queued.length === 1 ? '' : 's'} blocked (see error per file above)`}
+            </p>
+          )}
+          {busy && progress && (
+            <div className="mt-4">
+              <div className="h-2 overflow-hidden rounded bg-[#21262d]">
+                <div className="h-full bg-[#58a6ff] transition-all" style={{ width: `${pct}%` }} />
+              </div>
+              <p className="mt-1 text-xs text-[#7d8590]">Uploading… {pct}% ({formatSize(progress.loaded)} / {formatSize(progress.total)})</p>
+            </div>
           )}
 
           <div className="mt-4">
@@ -109,7 +239,7 @@ export default function UploadFiles({ owner, repo, ref, path }: { owner: string;
               id="upload-message"
               value={message}
               onChange={(e) => setMessage(e.target.value)}
-              placeholder={files.length === 1 ? `Add ${files[0]?.name ?? 'file'} via web` : 'Upload files via web'}
+              placeholder={queued.length === 1 ? `Add ${queued[0]?.relPath ?? 'file'} via web` : 'Upload files via web'}
             />
           </div>
           <p className="mt-2 text-xs text-[#7d8590]">
@@ -117,8 +247,8 @@ export default function UploadFiles({ owner, repo, ref, path }: { owner: string;
           </p>
           {error && <p className="mt-3 text-sm text-[#f85149]">{error}</p>}
           <div className="mt-4 flex gap-2">
-            <Button type="submit" disabled={busy || !signedIn || files.length === 0}>
-              {busy ? 'Uploading…' : `Upload ${files.length ? `${files.length} file${files.length === 1 ? '' : 's'}` : 'files'}`}
+            <Button type="submit" disabled={busy || !signedIn || queued.length === 0}>
+              {busy ? 'Uploading…' : `Upload ${queued.length ? `${queued.length} file${queued.length === 1 ? '' : 's'}` : 'files'}`}
             </Button>
             <Button type="button" onClick={() => navigate(`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`)}>Cancel</Button>
           </div>
