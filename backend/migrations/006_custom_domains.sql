@@ -1,4 +1,4 @@
--- SB Git — 005_custom_domains.sql
+-- SB Git — 006_custom_domains.sql
 -- Tabel domain custom untuk Pages (riset: sb-git-domain-custom-research.md §7.1).
 -- Satu repo boleh punya banyak hostname; satu hostname hanya boleh milik
 -- satu repo (UNIQUE hostname). Status mengikuti enum UI §7.2 riset.
