@@ -11,8 +11,9 @@
  *
  * TANPA Postgres: fungsi ini murni, tidak menyentuh DB/git.
  */
+import * as fs from "fs";
 import {
-  loadAdvisoryDb, compareVersions, declaredVersion, versionInRange,
+  loadAdvisoryDb, advisoryDbPath, compareVersions, declaredVersion, versionInRange,
   matchAdvisories,
 } from "../src/advisories";
 import { bumpManifestVersion } from "../src/security-scan";
@@ -59,6 +60,13 @@ check("empty version never matches", !versionInRange("", "<4.17.21"));
 
 // --- advisory DB loads and matches ---
 const db = loadAdvisoryDb();
+// Regression (ronde 6 P2-B): the DB file must live in the TRACKED source
+// tree (backend/src/advisories-data.json), not under gitignored
+// backend/data/ — otherwise a fresh clone/deploy has no DB file and
+// loadAdvisoryDb() throws. The path must resolve to a real file both
+// under tsx (src/) and under the compiled dist/ run.
+check("advisory DB path resolves to an existing file", fs.existsSync(advisoryDbPath()));
+check("advisory DB path is inside the tracked src tree", advisoryDbPath().endsWith("src/advisories-data.json"));
 check("advisory DB has entries", db.advisories.length >= 20);
 check("advisory DB covers 4 ecosystems", new Set(db.advisories.map((a) => a.ecosystem)).size === 4);
 check("advisory DB has update date", /^\d{4}-\d{2}-\d{2}$/.test(db.updated));

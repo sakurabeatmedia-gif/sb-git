@@ -67,7 +67,7 @@ JSON tidak valid / regex tidak valid diabaikan dan dilaporkan di
 ## 2. Dependabot (basis data advisory bawaan)
 
 **Bukan GitHub Advisory Database.** SB Git memakai daftar kurasi di
-`backend/data/advisories.json` (~25 entri, paket-paket terkenal dengan
+`backend/src/advisories-data.json` (~25 entri, paket-paket terkenal dengan
 CVE/GHSA publik, diperbarui 2026-12-03). Scan yang bersih berarti
 "tidak ada kecocokan di daftar kecil ini", **bukan** "tidak ada
 kerentanan yang diketahui".
@@ -77,7 +77,7 @@ kerentanan yang diketahui".
   `go.mod`, `Cargo.toml`) — lockfile tidak di-resolve.
 - Pencocokan rentang mendukung `<`, `<=`, `>`, `>=`, `=`, `^`, `~`,
   koma/spasi (AND), dan `||` (OR).
-- Update basis data: edit `backend/data/advisories.json` lalu restart
+- Update basis data: edit `backend/src/advisories-data.json` lalu restart
   backend. API `GET .../security/dependabot/database` melaporkan jumlah
   entri + tanggal update secara jujur.
 

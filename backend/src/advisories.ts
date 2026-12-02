@@ -1,7 +1,7 @@
 /**
  * SB Git — Dependabot advisory database (Tim SB Git Lanjutan, ronde 6, P2-B).
  *
- * HONEST SCOPE: the built-in database (backend/data/advisories.json) is a
+ * HONEST SCOPE: the built-in database (backend/src/advisories-data.json) is a
  * small curated list of well-known public vulnerabilities (~25 entries).
  * It is NOT the GitHub Advisory Database and does not claim full
  * coverage: a clean scan means "no match in this small built-in list",
@@ -36,10 +36,28 @@ export interface AdvisoryDb {
 
 let cached: AdvisoryDb | null = null;
 
+/**
+ * Resolve the advisory data file. `tsc` does not copy JSON into dist/,
+ * so the compiled backend (dist/advisories.js) falls back to the tracked
+ * source file (src/advisories-data.json) — the file is part of the repo
+ * checkout in every environment (dev, local dist run, Railway build).
+ * Editing the file + restarting the backend picks up changes (the data
+ * is read from disk on first load, not inlined at build time).
+ */
+export function advisoryDbPath(): string {
+  const candidates = [
+    path.join(__dirname, "advisories-data.json"),
+    path.join(__dirname, "..", "src", "advisories-data.json"),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return candidates[0];
+}
+
 export function loadAdvisoryDb(): AdvisoryDb {
   if (cached) return cached;
-  const file = path.join(__dirname, "..", "data", "advisories.json");
-  const raw = fs.readFileSync(file, "utf8");
+  const raw = fs.readFileSync(advisoryDbPath(), "utf8");
   cached = JSON.parse(raw) as AdvisoryDb;
   return cached;
 }

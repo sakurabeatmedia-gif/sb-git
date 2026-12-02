@@ -60,7 +60,7 @@ export function registerSecurityRoutes(app: FastifyInstance): void {
       },
       dependabot: {
         enabled: true,
-        engine: "Built-in curated advisory database (backend/data/advisories.json) — a small hand-maintained list, NOT the GitHub Advisory Database.",
+        engine: "Built-in curated advisory database (backend/src/advisories-data.json) — a small hand-maintained list, NOT the GitHub Advisory Database.",
         advisory_db_entries: advDb.advisories.length,
         advisory_db_updated: advDb.updated,
         open_alerts: depOpen.rows[0].c,
