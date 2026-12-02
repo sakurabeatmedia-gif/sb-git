@@ -181,6 +181,16 @@ export interface TreeEntry {
   type: 'blob' | 'tree' | string;
   size?: number;
   mode?: string;
+  /** Commit terakhir yang menyentuh entri ini (ronde 5). */
+  last_commit?: { sha: string; message: string; author_name: string; date: string };
+}
+
+/** Kontributor dari GET .../insights/contributors. */
+export interface Contributor {
+  name: string;
+  email?: string;
+  commits: number;
+  last_commit?: string;
 }
 
 export interface Commit {
@@ -543,7 +553,10 @@ export function repoViewerRole(detailData: unknown, owner: string, me: User | nu
   const d = (detailData ?? {}) as { viewer_role?: unknown; repo?: { viewer_role?: unknown } };
   const fromApi = normalizeRole(d.viewer_role ?? d.repo?.viewer_role);
   if (fromApi) return fromApi;
-  if (me && me.username === owner) return 'Admin';
+  // Fallback lokal: perbandingan case-insensitive (ronde 5 — audit
+  // menemukan owner `FIKRI` vs username `fikri` bisa kehilangan peran
+  // bila backend berhenti mengirim viewer_role).
+  if (me && me.username.toLowerCase() === owner.toLowerCase()) return 'Admin';
   return null;
 }
 

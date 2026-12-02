@@ -5,11 +5,11 @@ import { ApiError, goLogin, isGenericRouteNotFound } from '../lib/api';
 import { renderMarkdown } from '../lib/md';
 
 export function Button({
-  children, onClick, variant = 'default', type = 'button', disabled, className = '',
+  children, onClick, variant = 'default', type = 'button', disabled, className = '', ...rest
 }: {
   children: ReactNode; onClick?: () => void; variant?: 'default' | 'primary' | 'danger' | 'ghost' | 'success';
   type?: 'button' | 'submit'; disabled?: boolean; className?: string;
-}) {
+} & Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, 'onClick' | 'children' | 'type' | 'disabled' | 'className'>) {
   const base = 'inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed';
   const styles: Record<string, string> = {
     default: 'border-[#30363d] bg-[#21262d] text-[#e6edf3] hover:bg-[#30363d]',
@@ -18,8 +18,10 @@ export function Button({
     ghost: 'border-transparent bg-transparent text-[#e6edf3] hover:bg-[#21262d]',
     success: 'border-[#238636] bg-[#238636] text-white hover:bg-[#2ea043]',
   };
+  // Ronde 5: teruskan props ekstra (mis. aria-label) ke <button> —
+  // sebelumnya aria-label="Create new" di menu "+" hilang di DOM.
   return (
-    <button type={type} disabled={disabled} onClick={onClick} className={`${base} ${styles[variant]} ${className}`}>
+    <button type={type} disabled={disabled} onClick={onClick} className={`${base} ${styles[variant]} ${className}`} {...rest}>
       {children}
     </button>
   );

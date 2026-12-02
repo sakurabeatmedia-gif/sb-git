@@ -224,6 +224,13 @@ export async function listTags(barePath: string): Promise<Array<{ name: string; 
   });
 }
 
+export type LastCommit = {
+  sha: string;
+  message: string;
+  author_name: string;
+  date: string;
+};
+
 export type TreeEntry = {
   name: string;
   path: string;
@@ -231,6 +238,10 @@ export type TreeEntry = {
   mode: string;
   sha: string;
   size: number | null;
+  /** Commit terakhir yang menyentuh entri ini (ronde 5: halaman repo
+   * gaya GitHub). Diisi listTreeWithLastCommits; listTree polos tidak
+   * mengisinya. */
+  last_commit?: LastCommit;
 };
 
 export async function listTree(barePath: string, sha: string, subPath: string): Promise<TreeEntry[]> {
@@ -252,6 +263,120 @@ export async function listTree(barePath: string, sha: string, subPath: string): 
     });
   }
   return entries;
+}
+
+/** Daftar semua file (blob) di bawah sebuah ref, rekursif — untuk "Go
+ * to file" (pelompat nama file). Tanpa info commit; murah: satu
+ * panggilan `git ls-tree -r`. */
+export async function listTreeRecursive(barePath: string, sha: string): Promise<TreeEntry[]> {
+  const r = await runOk("git", ["--git-dir", barePath, "ls-tree", "-r", "-l", sha]);
+  if (r.code !== 0) throw new Error(`Ref not found: ${sha}`);
+  const entries: TreeEntry[] = [];
+  for (const line of r.stdout.split("\n").filter(Boolean)) {
+    const m = line.match(/^(\d+) (\w+) ([0-9a-f]+)\s+(\S+)\t(.*)$/);
+    if (!m) continue;
+    entries.push({
+      mode: m[1],
+      type: m[2] as TreeEntry["type"],
+      sha: m[3],
+      size: m[4] === "-" ? null : Number(m[4]),
+      name: m[5].split("/").pop() ?? m[5],
+      path: m[5],
+    });
+  }
+  return entries;
+}
+
+const LAST_COMMIT_FORMAT = "%H%x00%an%x00%aI%x00%s%x1e";
+
+/** Parse satu baris format LAST_COMMIT_FORMAT menjadi LastCommit. */
+function parseLastCommitLine(line: string): LastCommit | null {
+  const f = line.split("\x00");
+  if (f.length < 4 || !f[0]) return null;
+  return { sha: f[0], author_name: f[1], date: f[2], message: f[3] };
+}
+
+/**
+ * listTree + commit terakhir per entri (ronde 5, halaman repo gaya
+ * GitHub). Satu panggilan `git log --name-only` gabungan (dibatasi
+ * 1000 commit) memetakan file -> commit terbaru; entri yang belum
+ * terpetakan (repo dengan histori lebih panjang dari batas) dilengkapi
+ * satu `git log -1` per entri. Jauh lebih murah daripada N+1 untuk
+ * semua entri, tapi tetap benar untuk entri lama.
+ */
+export async function listTreeWithLastCommits(
+  barePath: string,
+  sha: string,
+  subPath: string,
+): Promise<TreeEntry[]> {
+  const entries = await listTree(barePath, sha, subPath);
+  if (!entries.length) return entries;
+
+  const byPath = new Map<string, LastCommit>();
+  const logArgs = [
+    "--git-dir", barePath, "log", `--format=${LAST_COMMIT_FORMAT}`,
+    "--name-only", "-n", "1000", sha,
+  ];
+  if (subPath) logArgs.push("--", subPath);
+  const logR = await runOk("git", logArgs);
+  if (logR.code === 0) {
+    for (const rec of logR.stdout.split("\x1e")) {
+      const lines = rec.split("\n");
+      const commit = parseLastCommitLine((lines[0] || "").trim());
+      if (!commit) continue;
+      for (const file of lines.slice(1)) {
+        const f = file.trim();
+        if (!f) continue;
+        // Satu commit bisa menyentuh banyak file; yang pertama (paling
+        // baru, karena git log urut terbaru dulu) yang menang.
+        if (!byPath.has(f)) byPath.set(f, commit);
+      }
+    }
+    for (const e of entries) {
+      const direct = byPath.get(e.path);
+      if (direct) { e.last_commit = direct; continue; }
+      if (e.type === "tree") {
+        // Direktori: commit terbaru dari file apa pun di bawahnya.
+        let best: LastCommit | null = null;
+        for (const [file, c] of byPath) {
+          if (file.startsWith(e.path + "/")) { best = c; break; }
+        }
+        if (best) e.last_commit = best;
+      }
+    }
+  }
+  // Fallback untuk entri yang belum terpetakan (histori > 1000 commit
+  // atau log gabungan gagal): satu git log -1 per entri.
+  for (const e of entries) {
+    if (e.last_commit) continue;
+    const r = await runOk("git", [
+      "--git-dir", barePath, "log", "-1", `--format=${LAST_COMMIT_FORMAT}`, sha, "--", e.path,
+    ]);
+    if (r.code !== 0) continue;
+    const commit = parseLastCommitLine(r.stdout.replace(/\x1e/g, "").trim());
+    if (commit) e.last_commit = commit;
+  }
+  return entries;
+}
+
+/** Deteksi lisensi dari isi file LICENSE/COPYING di sebuah ref.
+ * Mengembalikan nama lisensi yang dikenali (MIT, Apache-2.0, GPL-3.0,
+ * BSD-3-Clause, Unlicense) atau null bila tidak ada/tidak dikenali —
+ * tidak pernah mengarang. */
+export async function detectLicense(barePath: string, sha: string): Promise<string | null> {
+  for (const name of ["LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING", "LICENSE-MIT"]) {
+    const r = await runOk("git", ["--git-dir", barePath, "show", `${sha}:${name}`]);
+    if (r.code !== 0) continue;
+    const text = r.stdout;
+    if (/the unlicense/i.test(text)) return "Unlicense";
+    if (/apache license/i.test(text)) return "Apache-2.0";
+    if (/gnu general public license/i.test(text) && /version 3/i.test(text)) return "GPL-3.0";
+    if (/gnu lesser general public license/i.test(text)) return "LGPL-3.0";
+    if (/bsd 3-clause/i.test(text) || /redistribution and use in source and binary forms/i.test(text)) return "BSD-3-Clause";
+    if (/mit license/i.test(text)) return "MIT";
+    return null;
+  }
+  return null;
 }
 
 export async function readBlob(

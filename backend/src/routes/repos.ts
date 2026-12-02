@@ -14,6 +14,7 @@ import {
   compareRefs,
   createBareRepo,
   deleteBareRepo,
+  detectLicense,
   headSha,
   initialCommit,
   installPreReceiveHook,
@@ -22,6 +23,8 @@ import {
   listCommits,
   listTags,
   listTree,
+  listTreeRecursive,
+  listTreeWithLastCommits,
   readBlob,
   repoDiskPath,
   repoExistsOnDisk,
@@ -427,11 +430,15 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const counts = await repoCounts(repo.id);
     const open = await openCounts(repo);
     let languages: Record<string, number> = {};
+    let license: string | null = null;
     const barePath = repoDiskPath(repo.owner_username!, repo.name, !!repo.org_id);
     if (fs.existsSync(barePath)) {
       try {
         const sha = await headSha(barePath);
-        if (sha) languages = await languagesForRef(barePath, sha);
+        if (sha) {
+          languages = await languagesForRef(barePath, sha);
+          license = await detectLicense(barePath, sha);
+        }
       } catch { /* empty repo */ }
     }
     const starred = user
@@ -449,6 +456,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     return reply.send({
       repo: repoJson(repo, counts, {
         languages,
+        license,
         issues_open: open.issues,
         prs_open: open.prs,
         starred,
@@ -776,7 +784,16 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     if (!fs.existsSync(barePath)) return reply.send({ entries: [], ref: null, path: q.path || "" });
     try {
       const sha = await resolveRef(barePath, q.ref, loaded.repo.default_branch);
-      const entries = await listTree(barePath, sha, (q.path || "").replace(/^\/+|\/+$/g, ""));
+      const sub = (q.path || "").replace(/^\/+|\/+$/g, "");
+      // ?recursive=1: daftar semua file (untuk "Go to file"); tanpa
+      // info commit — satu ls-tree -r.
+      if ((req.query as { recursive?: string }).recursive === "1") {
+        const entries = await listTreeRecursive(barePath, sha);
+        return reply.send({ entries, ref: q.ref || loaded.repo.default_branch, sha, path: q.path || "", recursive: true });
+      }
+      // Ronde 5: tiap entri membawa commit terakhirnya (pesan + waktu),
+      // seperti tabel file GitHub.
+      const entries = await listTreeWithLastCommits(barePath, sha, sub);
       return reply.send({ entries, ref: q.ref || loaded.repo.default_branch, sha, path: q.path || "" });
     } catch (e) {
       // A repo with no commits yet has no refs at all: report an empty
@@ -840,7 +857,14 @@ export function registerRepoRoutes(app: FastifyInstance): void {
         author: q.author,
         limit: Math.min(Math.max(Number(q.limit || 30) || 30, 1), 100),
       });
-      return reply.send({ commits: await maskCommitEmails(commits), ref: q.ref || loaded.repo.default_branch });
+      // Ronde 5: total commit yang benar (rev-list --count), bukan
+      // jumlah hasil fetch — halaman repo sebelumnya menampilkan
+      // "5 commits" untuk repo berisi 100 commit.
+      const countArgs = ["--git-dir", barePath, "rev-list", "--count", sha];
+      if (q.path) countArgs.push("--", q.path);
+      const countR = await runOk("git", countArgs);
+      const total = countR.code === 0 ? Number(countR.stdout.trim() || 0) : commits.length;
+      return reply.send({ commits: await maskCommitEmails(commits), ref: q.ref || loaded.repo.default_branch, total });
     } catch (e) {
       return reply.code(404).send({ error: errMessage(e) });
     }

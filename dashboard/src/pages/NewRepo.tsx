@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { api, getStoredUser } from '../lib/api';
+import { api, getStoredUser, listOf } from '../lib/api';
+import { useApi } from '../lib/hooks';
 import { navigate } from '../lib/router';
 import { Button, Card, Input, PageTitle, Textarea } from '../components/ui';
 
@@ -17,6 +18,13 @@ export default function NewRepo() {
   const [importUrl, setImportUrl] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  // Ronde 5 (P2): pilihan Owner — akun sendiri atau organisasi yang
+  // dimiliki user (hanya owner org yang boleh membuat repo org).
+  const [owner, setOwner] = useState('');
+  const myOrgs = useApi(() => api<Record<string, unknown>>('/api/v1/user/orgs'));
+  const orgList = listOf<{ slug: string; name?: string; role?: string }>(myOrgs.data)
+    .filter((o) => o.role === 'owner');
+  const ownerIsOrg = owner !== '';
   const isImport = new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('import') === '1';
 
   async function submit(e: React.FormEvent) {
@@ -25,10 +33,20 @@ export default function NewRepo() {
     setBusy(true);
     try {
       if (isImport) {
+        if (ownerIsOrg) {
+          setError('Import into an organization is not supported yet — import into your personal account first, then transfer.');
+          setBusy(false);
+          return;
+        }
         const r = await api<{ repo: { name: string } }>('/api/v1/repos/import', {
           body: { url: importUrl, name },
         });
         navigate(`#/${encodeURIComponent(user?.username ?? '')}/${encodeURIComponent(r.repo?.name ?? name)}`);
+      } else if (ownerIsOrg) {
+        const r = await api<{ repo: { name: string } }>(`/api/v1/orgs/${encodeURIComponent(owner)}/repos`, {
+          body: { name, description, visibility, init_readme: initReadme, gitignore, license },
+        });
+        navigate(`#/${encodeURIComponent(owner)}/${encodeURIComponent(r.repo?.name ?? name)}`);
       } else {
         const r = await api<{ repo: { name: string } }>('/api/v1/repos', {
           body: { name, description, visibility, init_readme: initReadme, gitignore, license },
@@ -47,9 +65,22 @@ export default function NewRepo() {
       <PageTitle title={isImport ? 'Import a repository' : 'Create a new repository'} subtitle={isImport ? 'Clone a public repository URL into a new SB Git repository.' : 'A repository contains all project files, including the revision history.'} />
       <Card className="p-5">
         <form onSubmit={submit} className="space-y-4">
-          <p className="text-sm text-[#7d8590]">
-            Owner: <span className="font-semibold text-[#e6edf3]">{user?.username ?? ''}</span>
-          </p>
+          <label className="block text-sm">
+            <span className="mb-1 block">Owner *</span>
+            <select
+              value={owner}
+              onChange={(e) => setOwner(e.target.value)}
+              className="w-full rounded-md border border-[#30363d] bg-[#21262d] px-2 py-2 text-sm"
+            >
+              <option value="">{user?.username ?? ''} (personal account)</option>
+              {orgList.map((o) => (
+                <option key={o.slug} value={o.slug}>{o.slug} (organization)</option>
+              ))}
+            </select>
+            {orgList.length === 0 && !myOrgs.loading && (
+              <span className="mt-1 block text-xs text-[#7d8590]">Only organizations you own appear here. Create one from the “+” menu → New organization.</span>
+            )}
+          </label>
           <label className="block text-sm">
             <span className="mb-1 block">Repository name *</span>
             <Input value={name} onChange={(e) => setName(e.target.value)} required placeholder="my-project" />

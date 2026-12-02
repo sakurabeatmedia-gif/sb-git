@@ -151,13 +151,30 @@ function RepoPage({ route }: { route: Extract<Route, { name: 'repo' }> }) {
     case 'file':
     case 'blob': {
       const parts = (sub ?? '').split('/');
+      // Ronde 5: URL blob adalah /blob/<ref>/<path> (tanpa segmen mode)
+      // — sebelumnya App membaca parts[0] ('main') sebagai mode dan
+      // parts[1] sebagai ref, sehingga klik nama file selalu 404.
+      if (tab === 'blob') {
+        const ref = parts[0] || 'main';
+        const path = parts.slice(1).join('/');
+        content = <FileView key={`blob-${ref}-${path}`} owner={owner} repo={repo} ref={ref} path={path} mode="view" />;
+        break;
+      }
       const mode = parts[0] as 'view' | 'new' | 'edit' | 'delete';
       if (mode === 'new') {
-        content = <FileView owner={owner} repo={repo} ref={fileQuery.get('ref') ?? 'main'} path={fileQuery.get('path') ?? 'new-file.txt'} mode="new" />;
+        // Ronde 5 (P0): query `path=` adalah DIREKTORI saat ini ('' di
+        // root). `??` tidak menolong untuk string kosong — pakai `||`
+        // dan gabungkan dengan nama default yang bisa diedit di editor.
+        const dir = (fileQuery.get('path') || '').replace(/^\/+|\/+$/g, '');
+        const newPath = dir ? `${dir}/new-file.txt` : 'new-file.txt';
+        // `key` memaksa mount baru tiap kali target berubah — tanpa ini
+        // React memakai ulang instance FileView dan state filePath/konten
+        // dari file sebelumnya bisa terbawa ke file baru.
+        content = <FileView key={`new-${newPath}-${fileQuery.get('ref') || 'main'}`} owner={owner} repo={repo} ref={fileQuery.get('ref') || 'main'} path={newPath} mode="new" />;
       } else {
         const ref = parts[1] ?? 'main';
         const path = parts.slice(2).join('/');
-        content = <FileView owner={owner} repo={repo} ref={ref} path={path} mode={mode === 'edit' || mode === 'delete' ? mode : 'view'} />;
+        content = <FileView key={`file-${mode}-${ref}-${path}`} owner={owner} repo={repo} ref={ref} path={path} mode={mode === 'edit' || mode === 'delete' ? mode : 'view'} />;
       }
       break;
     }

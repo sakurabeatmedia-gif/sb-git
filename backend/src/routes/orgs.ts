@@ -6,8 +6,14 @@
 import type { FastifyInstance } from "fastify";
 import { pool } from "../collab-shared";
 import {
+  GITIGNORE_TEMPLATES,
+  LICENSE_TEXTS,
+  createBareRepo,
+  initialCommit,
+} from "../git";
+import {
   badRequest, forbidden, notFound, requireAuth, optionalAuth, getUserByUsername,
-  auditLog, notify,
+  auditLog, notify, authorEmailForUser,
 } from "../collab-shared";
 
 const SLUG_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
@@ -73,6 +79,22 @@ async function requireOrgMember(req: import("fastify").FastifyRequest, slug: str
 }
 
 export function registerOrgRoutes(app: FastifyInstance): void {
+  /**
+   * Org tempat pengguna login menjadi anggota, beserta perannya
+   * (ronde 5: dropdown Owner di form #/new — hanya org dengan peran
+   * owner yang bisa dipakai membuat repo, lihat requireOrgMember).
+   */
+  app.get("/api/v1/user/orgs", async (req) => {
+    const user = await requireAuth(req);
+    const { rows } = await pool.query(
+      `SELECT o.slug, o.name, m.role AS role
+       FROM org_members m JOIN orgs o ON o.id = m.org_id
+       WHERE m.user_id = $1 ORDER BY o.slug`,
+      [user.id],
+    );
+    return { orgs: rows };
+  });
+
   app.post("/api/v1/orgs", async (req) => {
     const user = await requireAuth(req);
     const b = (req.body || {}) as { slug?: string; name?: string; description?: string };
@@ -166,19 +188,41 @@ export function registerOrgRoutes(app: FastifyInstance): void {
 
   app.post("/api/v1/orgs/:slug/repos", async (req) => {
     const { org, user } = await requireOrgMember(req, (req.params as { slug: string }).slug, true);
-    const b = (req.body || {}) as { name?: string; description?: string; visibility?: string };
+    const b = (req.body || {}) as {
+      name?: string; description?: string; visibility?: string;
+      init_readme?: boolean; gitignore?: string; license?: string;
+    };
     const { isValidRepoName } = await import("../util");
     const { createBareRepo } = await import("../git");
     if (!b.name || !isValidRepoName(b.name)) throw badRequest("invalid repo name");
     if (b.visibility && !["public", "private"].includes(b.visibility)) throw badRequest("visibility must be public or private");
     const dup = await pool.query("SELECT 1 FROM repos WHERE org_id=$1 AND lower(name)=lower($2)", [org.id, b.name]);
     if (dup.rows.length) throw badRequest(`repository already exists in this org: ${b.name}`);
-    await createBareRepo(org.slug, b.name, true);
+    const barePath = await createBareRepo(org.slug, b.name, true);
     const { rows } = await pool.query(
       `INSERT INTO repos (owner_id, org_id, owner_type, name, description, visibility)
        VALUES ($1,$2,'org',$3,$4,$5) RETURNING id, name, description, visibility, default_branch`,
       [user.id, org.id, b.name, b.description || "", b.visibility || "public"],
     );
+    // Ronde 5: samakan dengan pembuatan repo personal — README /
+    // .gitignore / lisensi awal bila diminta di form #/new.
+    const files: Array<{ path: string; content: string; mode: "create" }> = [];
+    if (b.init_readme) {
+      files.push({ path: "README.md", content: `# ${b.name}\n\n${b.description || ""}\n`, mode: "create" });
+    }
+    if (b.gitignore && GITIGNORE_TEMPLATES[b.gitignore]) {
+      files.push({ path: ".gitignore", content: GITIGNORE_TEMPLATES[b.gitignore], mode: "create" });
+    }
+    if (b.license && LICENSE_TEXTS[b.license]) {
+      files.push({
+        path: "LICENSE",
+        content: LICENSE_TEXTS[b.license](String(new Date().getFullYear()), org.slug),
+        mode: "create",
+      });
+    }
+    if (files.length) {
+      await initialCommit(barePath, files, user.username, await authorEmailForUser(user as { id?: string; username: string; email: string }));
+    }
     await auditLog(user.id, "org.repo.create", "repo", rows[0].id, { org: org.slug, name: b.name }, org.id, rows[0].id);
     return { repo: { ...rows[0], owner: org.slug, full_name: `${org.slug}/${b.name}` } };
   });
