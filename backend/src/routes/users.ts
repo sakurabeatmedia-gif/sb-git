@@ -3,6 +3,7 @@ import { pool } from "../db";
 import { repoDiskPath } from "../git";
 import {
   authenticate,
+  audit,
   errMessage,
   publicUser,
   requireAuth,
@@ -282,16 +283,93 @@ export function registerUserRoutes(app: FastifyInstance): void {
 
   /* ---------------- account emails ---------------- */
 
+  // Extra (non-primary) emails live in user_emails (migration 004).
+  // Created here too (same ensure-table pattern as deploy_keys in
+  // settings.ts) so the endpoint works even if migrations were skipped.
+  async function ensureUserEmailsTable(): Promise<void> {
+    await pool.query(
+      `CREATE TABLE IF NOT EXISTS user_emails (
+         id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+         user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+         email text NOT NULL,
+         verified boolean NOT NULL DEFAULT false,
+         created_at timestamptz NOT NULL DEFAULT now(),
+         UNIQUE (user_id, email)
+       )`,
+    );
+    await pool.query(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_user_emails_email_lower ON user_emails (lower(email))",
+    );
+  }
+
+  const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
   app.get("/api/v1/settings/emails", async (req: FastifyRequest, reply: FastifyReply) => {
     const user = await requireAuth(req, reply);
     if (!user) return;
     // v1 has a single account email. There is no SMTP server configured
     // on this instance, so verification links are not sent; the address
     // is reported as unverified rather than faking a verified flag.
+    const emails: Array<{ email: string; primary: boolean; verified: boolean }> = [
+      { email: user.email, primary: true, verified: false },
+    ];
+    try {
+      await ensureUserEmailsTable();
+      const extra = await pool.query(
+        "SELECT email, verified FROM user_emails WHERE user_id=$1 ORDER BY created_at",
+        [user.id],
+      );
+      for (const r of extra.rows) {
+        emails.push({ email: r.email as string, primary: false, verified: !!r.verified });
+      }
+    } catch {
+      // Extra emails unavailable: the primary address alone is honest.
+    }
     return reply.send({
-      emails: [{ email: user.email, primary: true, verified: false }],
+      emails,
       verification: "not_configured",
     });
+  });
+
+  app.post("/api/v1/settings/emails", async (req: FastifyRequest, reply: FastifyReply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const b = (req.body || {}) as { email?: string };
+    const email = (b.email || "").trim().toLowerCase();
+    if (!email || email.length > 254 || !EMAIL_RE.test(email)) {
+      return reply.code(400).send({ error: "a valid email address is required" });
+    }
+    if (email === (user.email || "").toLowerCase()) {
+      return reply.code(400).send({ error: "this is already your primary email" });
+    }
+    await ensureUserEmailsTable();
+    const dup = await pool.query(
+      `SELECT 1 FROM users WHERE lower(email)=$1 AND id<>$2
+        UNION SELECT 1 FROM user_emails WHERE lower(email)=$1`,
+      [email, user.id],
+    );
+    if (dup.rows.length) {
+      return reply.code(400).send({ error: "email already in use" });
+    }
+    try {
+      const { rows } = await pool.query(
+        "INSERT INTO user_emails (user_id, email) VALUES ($1,$2) RETURNING email, verified",
+        [user.id, email],
+      );
+      // L5: adding an email to an account is a security-relevant change —
+      // record it in the audit trail (CORE audit_log, repo_id null).
+      await audit(user.id, "user.email.add", null, { email: rows[0].email });
+      return reply.send({
+        ok: true,
+        email: { email: rows[0].email, verified: false, primary: false },
+        verification: "not_configured",
+      });
+    } catch (err) {
+      if ((err as { code?: string }).code === "23505") {
+        return reply.code(400).send({ error: "email already in use" });
+      }
+      throw err;
+    }
   });
 
   /* ---------------- organisations (list) ---------------- */

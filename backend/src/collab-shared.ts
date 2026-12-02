@@ -197,11 +197,17 @@ export function repoBarePath(ownerName: string, repoName: string): string {
 }
 
 export async function resolveRepo(owner: string, name: string): Promise<RepoRow> {
-  // Try a user-owned repo first, then an org-owned repo.
+  // Try a user-owned repo first, then an org-owned repo. Ownership is
+  // decided by org_id (not owner_type, which could go stale): the user
+  // branch only matches rows with org_id IS NULL, so an org repo can
+  // never be mis-resolved through its creator's username — previously
+  // GET testorg/repo could return owner_name=<creator> and callers
+  // would then look for the bare repo under the creator's directory.
   let { rows } = await pool.query(
     `SELECT r.*, u.username AS owner_name
        FROM repos r JOIN users u ON u.id = r.owner_id
-      WHERE lower(u.username) = lower($1) AND lower(r.name) = lower($2)`,
+      WHERE lower(u.username) = lower($1) AND lower(r.name) = lower($2)
+        AND r.org_id IS NULL`,
     [owner, name],
   );
   if (rows.length) return rows[0] as RepoRow;
@@ -222,6 +228,28 @@ export const ROLE_RANK: Record<string, number> = {
   Maintain: 3,
   Admin: 4,
 };
+
+/**
+ * Per-repo Actions permission (repo_action_settings, migration 004).
+ * No row yet = 'all' (the default for repos created before the setting
+ * existed, and the GET endpoint's answer). Meanings — there is only a
+ * local runner on this server, so 'local' behaves like 'all':
+ *   'all' | 'local' — workflows may run; 'none' — Actions disabled.
+ */
+export async function actionsPermissions(repoId: string): Promise<string> {
+  const { rows } = await pool.query(
+    "SELECT permissions FROM repo_action_settings WHERE repo_id=$1",
+    [repoId],
+  );
+  return rows.length ? (rows[0].permissions as string) : "all";
+}
+
+/** Throw 403 when Actions are disabled for the repo (permissions=none). */
+export async function requireActionsEnabled(repoId: string): Promise<void> {
+  if ((await actionsPermissions(repoId)) === "none") {
+    throw forbidden("Actions are disabled for this repository (Settings → Actions → permissions is 'none')");
+  }
+}
 
 /** Highest role the user has on this repo, or null (no access beyond public read). */
 export async function roleFor(userId: string | null, repo: RepoRow): Promise<string | null> {

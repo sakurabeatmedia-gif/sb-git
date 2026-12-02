@@ -4,11 +4,13 @@
  * HMAC X-Hub-Signature-256), deploy keys.
  */
 import * as crypto from "crypto";
+import * as fs from "fs";
+import * as path from "path";
 import type { FastifyInstance } from "fastify";
 import { pool } from "../collab-shared";
 import {
   badRequest, notFound, requireRepoRead, requireRepoRole, getUserByUsername,
-  encryptSecret, decryptSecret, hmacSign, auditLog,
+  encryptSecret, decryptSecret, hmacSign, auditLog, repoBarePath,
 } from "../collab-shared";
 
 const ROLES = ["Read", "Triage", "Write", "Maintain", "Admin"];
@@ -220,6 +222,150 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
     if (!rows.length) throw notFound("delivery not found");
     const delivery = await deliverOnce(p.id, rows[0].event, rows[0].payload as Record<string, unknown>, p.did);
     return { delivery };
+  });
+
+  // ---- actions permissions ----
+  // Per-repo Actions setting (table repo_action_settings, migration 004).
+  // The dashboard (RepoSettings.tsx) GETs this and PATCHes { permissions }
+  // with one of 'all' | 'local' | 'none'; it renders the GET response as
+  // JSON, so the shape below is shown verbatim in the UI.
+  app.get("/api/v1/repos/:owner/:repo/settings/actions", async (req) => {
+    const p = req.params as { owner: string; repo: string };
+    const { repo } = await requireRepoRead(req, p.owner, p.repo);
+    const { rows } = await pool.query("SELECT permissions FROM repo_action_settings WHERE repo_id=$1", [repo.id]);
+    const permissions = rows.length ? (rows[0].permissions as string) : "all";
+    return {
+      permissions,
+      actions_enabled: permissions !== "none",
+      runner: "local",
+      note: "Runs execute on the local runner (npm run runner on the server). There is no cloud runner fleet.",
+    };
+  });
+
+  app.patch("/api/v1/repos/:owner/:repo/settings/actions", async (req) => {
+    const p = req.params as { owner: string; repo: string };
+    const { repo, user } = await requireRepoRole(req, p.owner, p.repo, "Admin");
+    const b = (req.body || {}) as { permissions?: string };
+    if (!b.permissions || !["all", "local", "none"].includes(b.permissions)) {
+      throw badRequest("permissions must be one of: all, local, none");
+    }
+    const { rows } = await pool.query(
+      `INSERT INTO repo_action_settings (repo_id, permissions) VALUES ($1,$2)
+       ON CONFLICT (repo_id) DO UPDATE SET permissions=EXCLUDED.permissions, updated_at=now()
+       RETURNING *`,
+      [repo.id, b.permissions],
+    );
+    await auditLog(user.id, "repo.actions_settings", "repo", repo.id, { repo: `${repo.owner_name}/${repo.name}`, permissions: b.permissions }, null, repo.id);
+    return { settings: rows[0], permissions: rows[0].permissions, actions_enabled: rows[0].permissions !== "none" };
+  });
+
+  // ---- transfer ----
+  // POST /api/v1/repos/:owner/:repo/transfer { owner: "<username or org slug>" }
+  // Owner/Admin only. Moves the bare repo directory on disk to the new
+  // owner's folder and updates the DB row; rejects name clashes and
+  // unknown targets with 400. Transferring into an organisation also
+  // requires the caller to be a member of that org (otherwise anyone
+  // could dump repos into someone else's org).
+  app.post("/api/v1/repos/:owner/:repo/transfer", async (req) => {
+    const p = req.params as { owner: string; repo: string };
+    const { repo, user } = await requireRepoRole(req, p.owner, p.repo, "Admin");
+    const b = (req.body || {}) as { owner?: string };
+    const targetName = (b.owner || "").trim();
+    if (!targetName) throw badRequest("owner is required (username or organisation slug)");
+    if (targetName.toLowerCase() === repo.owner_name.toLowerCase()) throw badRequest(`repository is already owned by ${repo.owner_name}`);
+    // Target: a user first, then an organisation (a name can exist in both).
+    const targetUser = await getUserByUsername(targetName);
+    let targetOrg: { id: string; slug: string } | null = null;
+    if (!targetUser) {
+      const o = await pool.query("SELECT id, slug FROM orgs WHERE lower(slug)=lower($1)", [targetName]);
+      if (!o.rows.length) throw badRequest(`unknown user or organisation: ${targetName}`);
+      targetOrg = o.rows[0] as { id: string; slug: string };
+      const mem = await pool.query("SELECT role FROM org_members WHERE org_id=$1 AND user_id=$2", [targetOrg.id, user.id]);
+      if (!mem.rows.length) throw badRequest(`you are not a member of organisation ${targetOrg.slug} — ask an org owner to accept the transfer`);
+    }
+    const newOwnerName = targetUser ? targetUser.username : (targetOrg as { slug: string }).slug;
+    // L2 helper: does the target really hold a same-named repo right now?
+    // Used both for the upfront check and to verify a 23505 before
+    // claiming a name clash (a bare 23505 could come from another
+    // constraint or a race, and must not be reported as a clash it isn't).
+    async function nameClashExists(): Promise<boolean> {
+      if (targetUser) {
+        const c = await pool.query(
+          "SELECT 1 FROM repos WHERE owner_id=$1 AND lower(name)=lower($2) AND id<>$3",
+          [targetUser.id, repo.name, repo.id],
+        );
+        return c.rows.length > 0;
+      }
+      const c = await pool.query(
+        "SELECT 1 FROM repos WHERE org_id=$1 AND lower(name)=lower($2) AND id<>$3",
+        [(targetOrg as { id: string }).id, repo.name, repo.id],
+      );
+      return c.rows.length > 0;
+    }
+    if (await nameClashExists()) {
+      throw badRequest(targetUser
+        ? `${targetUser.username} already has a repository named ${repo.name}`
+        : `organisation ${newOwnerName} already has a repository named ${repo.name}`);
+    }
+    const oldPath = repoBarePath(repo.owner_name, repo.name);
+    const newPath = repoBarePath(newOwnerName, repo.name);
+    if (fs.existsSync(newPath)) throw badRequest(`a repository directory already exists at ${newOwnerName}/${repo.name}`);
+    // L1: a repo whose bare directory is missing on disk must not be
+    // "transferred successfully" — without git data the transfer is a
+    // lie (clone/push would 404 under the new owner). Fail loudly and
+    // move nothing instead.
+    if (!fs.existsSync(oldPath)) {
+      throw badRequest(`repository data not found on disk: ${repo.owner_name}/${repo.name} — transfer aborted, nothing was moved (ask an admin to restore data/repos/${repo.owner_name}/${repo.name}.git)`);
+    }
+    // L3: remember the source org (if any) before the UPDATE rewrites it.
+    const fromOrgId: string | null = (repo as { org_id?: string | null }).org_id || null;
+    const fromOwnerName = repo.owner_name;
+    let moved = false;
+    try {
+      fs.mkdirSync(path.dirname(newPath), { recursive: true });
+      fs.renameSync(oldPath, newPath);
+      moved = true;
+      try {
+        if (targetUser) {
+          await pool.query(
+            "UPDATE repos SET owner_id=$2, org_id=NULL, owner_type='user', updated_at=now() WHERE id=$1",
+            [repo.id, targetUser.id],
+          );
+        } else {
+          await pool.query(
+            "UPDATE repos SET org_id=$2, owner_type='org', updated_at=now() WHERE id=$1",
+            [repo.id, (targetOrg as { id: string }).id],
+          );
+        }
+      } catch (err) {
+        // DB failed after the disk move: move the bare repo back so the
+        // DB row and the disk never disagree about the owner.
+        if (moved) {
+          try { fs.renameSync(newPath, oldPath); } catch { /* best effort */ }
+        }
+        if ((err as { code?: string }).code === "23505") {
+          if (await nameClashExists()) throw badRequest(`${newOwnerName} already has a repository named ${repo.name}`);
+          throw badRequest("transfer failed due to a database conflict — please retry (no repository was moved)");
+        }
+        throw err;
+      }
+    } catch (err) {
+      if ((err as { code?: string }).code === "23505") {
+        if (await nameClashExists()) throw badRequest(`${newOwnerName} already has a repository named ${repo.name}`);
+        throw badRequest("transfer failed due to a database conflict — please retry (no repository was moved)");
+      }
+      throw err;
+    }
+    await auditLog(user.id, "repo.transfer", "repo", repo.id,
+      {
+        repo: `${fromOwnerName}/${repo.name}`,
+        from: fromOwnerName,
+        from_org: fromOrgId ? fromOwnerName : null,
+        to: newOwnerName,
+        to_org: targetOrg ? (targetOrg as { slug: string }).slug : null,
+      },
+      targetOrg ? (targetOrg as { id: string }).id : fromOrgId, repo.id);
+    return { ok: true, repo: { owner: newOwnerName, name: repo.name, full_name: `${newOwnerName}/${repo.name}` } };
   });
 
   // ---- deploy keys ----

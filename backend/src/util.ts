@@ -212,19 +212,32 @@ export type DbRepo = {
 };
 
 export async function getRepo(owner: string, name: string): Promise<DbRepo | null> {
+  // User-owned repos first — restricted to rows that are NOT org-owned,
+  // so an org repo is never mis-resolved through its creator's username
+  // (owner_id of an org repo is the user who created it, not the org).
   const r = await pool.query<DbRepo>(
     `SELECT r.*, u.username AS owner_username FROM repos r
      JOIN users u ON u.id = r.owner_id
-     WHERE LOWER(u.username) = LOWER($1) AND r.name = $2`,
+     WHERE LOWER(u.username) = LOWER($1) AND r.name = $2 AND r.org_id IS NULL`,
     [owner, name],
   );
-  return r.rows[0] || null;
+  if (r.rows[0]) return r.rows[0];
+  // Org-owned fallback: owner_username is the org slug, so callers that
+  // build disk paths from it (git clone, raw files, Pages) hit the right
+  // directory (data/repos/<org-slug>/<repo>.git).
+  const o = await pool.query<DbRepo>(
+    `SELECT r.*, o.slug AS owner_username FROM repos r
+     JOIN orgs o ON o.id = r.org_id
+     WHERE LOWER(o.slug) = LOWER($1) AND r.name = $2`,
+    [owner, name],
+  );
+  return o.rows[0] || null;
 }
 
 export async function getRepoById(id: string): Promise<DbRepo | null> {
   const r = await pool.query<DbRepo>(
-    `SELECT r.*, u.username AS owner_username FROM repos r
-     JOIN users u ON u.id = r.owner_id WHERE r.id=$1`,
+    `SELECT r.*, COALESCE(o.slug, u.username) AS owner_username FROM repos r
+     JOIN users u ON u.id = r.owner_id LEFT JOIN orgs o ON o.id = r.org_id WHERE r.id=$1`,
     [id],
   );
   return r.rows[0] || null;

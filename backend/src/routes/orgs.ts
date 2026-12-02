@@ -69,6 +69,24 @@ export function registerOrgRoutes(app: FastifyInstance): void {
     return { org: rows[0] };
   });
 
+  app.delete("/api/v1/orgs/:slug", async (req) => {
+    const { org, user } = await requireOrgMember(req, (req.params as { slug: string }).slug, true);
+    // Refuse while repos remain: repos.org_id is ON DELETE SET NULL, so
+    // deleting the org would silently orphan its repos as personal repos
+    // of their creators. The caller must transfer or delete them first.
+    // (Members, teams, projects and audit rows cascade with the org.)
+    const repos = await pool.query("SELECT count(*)::int AS n FROM repos WHERE org_id=$1", [org.id]);
+    const n = repos.rows[0].n as number;
+    if (n > 0) {
+      throw badRequest(`organisation still has ${n} repositor${n === 1 ? "y" : "ies"} — transfer or delete them first`);
+    }
+    await pool.query("DELETE FROM orgs WHERE id=$1", [org.id]);
+    // Audit AFTER the delete with org_id NULL: the audit row references
+    // the org, so logging it before would cascade-delete the record.
+    await auditLog(user.id, "org.delete", "org", org.id, { slug: org.slug }, null, null);
+    return { ok: true };
+  });
+
   app.post("/api/v1/orgs/:slug/repos", async (req) => {
     const { org, user } = await requireOrgMember(req, (req.params as { slug: string }).slug, true);
     const b = (req.body || {}) as { name?: string; description?: string; visibility?: string };

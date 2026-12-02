@@ -4,11 +4,11 @@
  * Only built-in steps are executed by the runner (see src/runner.ts);
  * no GitHub Actions catalogue is claimed.
  */
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import { pool, config } from "../collab-shared";
 import {
   badRequest, forbidden, notFound, requireAuth, requireRepoRead,
-  requireRepoRole, encryptSecret, maskSecrets, git, refSha,
+  requireRepoRole, requireActionsEnabled, actionsPermissions, encryptSecret, maskSecrets, git, refSha,
   repoBarePath, showFile, listTreeFiles, logActivity, dispatchWebhooks,
   ApiError,
 } from "../collab-shared";
@@ -115,9 +115,35 @@ export function registerActionRoutes(app: FastifyInstance): void {
     return { run: await runJson(p.id) };
   });
 
+  // ---- run logs (plain text) ----
+  // The runner appends to action_jobs.log_text via POST /actions/jobs/:id/logs;
+  // this endpoint serves the stored logs back to the dashboard (Actions.tsx
+  // fetches it with apiText and falls back to the run payload when it fails).
+  // Read access follows the repo: anyone who can read the repo can read logs.
+  app.get("/api/v1/repos/:owner/:repo/actions/runs/:id/logs", async (req, reply: FastifyReply) => {
+    const p = req.params as { owner: string; repo: string; id: string };
+    const { repo } = await requireRepoRead(req, p.owner, p.repo);
+    const run = await pool.query("SELECT id FROM action_runs WHERE id=$1 AND repo_id=$2", [p.id, repo.id]);
+    if (!run.rows.length) throw notFound("run not found");
+    const jobs = await pool.query(
+      "SELECT name, status, conclusion, log_text FROM action_jobs WHERE run_id=$1 ORDER BY created_at",
+      [p.id],
+    );
+    const parts: string[] = [];
+    for (const j of jobs.rows) {
+      const conclusion = j.conclusion ? `/${j.conclusion as string}` : "";
+      parts.push(`=== ${j.name as string} [${j.status as string}${conclusion}] ===`);
+      parts.push((j.log_text as string) || "(no output)");
+    }
+    const text = parts.length ? parts.join("\n") : "No logs recorded for this run yet.";
+    return reply.type("text/plain; charset=utf-8").send(text);
+  });
+
   app.post("/api/v1/repos/:owner/:repo/actions/workflows/:name/dispatch", async (req) => {
     const p = req.params as { owner: string; repo: string; name: string };
     const { repo, user } = await requireRepoRole(req, p.owner, p.repo, "Write");
+    // M1: a repo whose Actions setting is 'none' must not dispatch.
+    await requireActionsEnabled(repo.id);
     const b = (req.body || {}) as { ref?: string; inputs?: Record<string, unknown>; environment?: string };
     const ref = b.ref || repo.default_branch;
     const bare = repoBarePath(repo.owner_name, repo.name);
@@ -145,6 +171,9 @@ export function registerActionRoutes(app: FastifyInstance): void {
   app.post("/api/v1/repos/:owner/:repo/actions/runs/:id/rerun", async (req) => {
     const p = req.params as { owner: string; repo: string; id: string };
     const { repo, user } = await requireRepoRole(req, p.owner, p.repo, "Write");
+    // M1: re-running is executing again — blocked while permissions=none,
+    // even if the run was created before Actions were disabled.
+    await requireActionsEnabled(repo.id);
     const b = (req.body || {}) as { failed_only?: boolean };
     const { rows } = await pool.query("SELECT * FROM action_runs WHERE id=$1 AND repo_id=$2", [p.id, repo.id]);
     if (!rows.length) throw notFound("run not found");
@@ -335,6 +364,10 @@ export function registerActionRoutes(app: FastifyInstance): void {
         ORDER BY r.created_at, j.created_at LIMIT 20`,
     );
     for (const row of rows) {
+      // M1 (defence in depth): a run queued before Actions were disabled
+      // must never be picked up. It stays queued — if an Admin re-enables
+      // Actions the run can proceed; nothing is claimed or executed here.
+      if ((await actionsPermissions(row.repo_id)) === "none") continue;
       const inputs = (row.inputs || {}) as Record<string, unknown>;
       const envName = inputs._environment as string | undefined;
       if (envName) {
