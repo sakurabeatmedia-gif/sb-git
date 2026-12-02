@@ -211,21 +211,34 @@ All merges are real git in a temp clone, pushed to the bare repo:
 | Method & path | Body / notes | Auth |
 |---|---|---|
 | `GET /api/v1/repos/:owner/:repo/pulls?state=open\|closed\|merged\|all&author=` | | read |
-| `POST /api/v1/repos/:owner/:repo/pulls` | `{base, head, title, body?, draft?}` — CODEOWNERS owners of changed paths are auto-notified for review | Bearer |
-| `GET /api/v1/repos/:owner/:repo/pulls/:n` | `{pull, diff: {merge_base, head_sha, files[], commits[], diff}, merge_blockers[], comments[]}` — diff is 3-dot via merge-base; `mergeable` is computed with `git merge-tree --write-tree` in a scratch clone | read |
+| `POST /api/v1/repos/:owner/:repo/pulls` | `{base, head, title, body?, draft?, head_repo?}` — `head` may be a branch (`feature`), `user:branch`, or a branch plus `head_repo: "owner/repo"` for a cross-fork PR (head repo must be a fork of this repo; `pull.head` returns `user:branch` for forks, `pull.head_repo` the fork's `owner/repo`). CODEOWNERS owners of changed paths are auto-notified for review | Bearer |
+| `GET /api/v1/repos/:owner/:repo/pulls/:n` | `{pull, diff: {merge_base, head_sha, files[], commits[], diff}, merge_blockers[], comments[]}` — diff is 3-dot via merge-base; `mergeable` is computed with `git merge-tree --write-tree` in a scratch clone. For cross-fork PRs the fork head is fetched into the scratch clone as `forkhead/<branch>`; fork objects only enter the upstream bare repo through the merge push | read |
 | `POST /api/v1/repos/:owner/:repo/pulls/:n/reviews` | `{state: approve\|request_changes\|comment, body?}` | Bearer |
 | `POST /api/v1/repos/:owner/:repo/pulls/:n/comments` | `{path?, line?, body}` — line comments | Bearer |
-| `POST /api/v1/repos/:owner/:repo/pulls/:n/merge` | `{method: merge\|squash\|rebase, message?}` — blocked (409) when the branch protection requires reviews/status checks that are not met, or when there are conflicts; merges auto-close referenced issues | Bearer (Write+) |
+| `POST /api/v1/repos/:owner/:repo/pulls/:n/comments/:id/resolve` | `{resolved?: boolean}` (default true) — resolve/reopen a PR conversation; allowed for the comment author, the PR author, or Write+. Unresolved comments block merging when the base branch requires conversation resolution | Bearer |
+| `POST /api/v1/repos/:owner/:repo/pulls/:n/merge` | `{method: merge\|squash\|rebase, message?}` — blocked (409) when the branch protection requires reviews/status checks/conversation resolution that are not met, or when there are conflicts; merges auto-close referenced issues. Cross-fork merges fetch the fork head and merge/squash/rebase it into base | Bearer (Write+) |
 | `POST /api/v1/repos/:owner/:repo/pulls/:n/close` | | Bearer (Triage+) |
 | `POST /api/v1/repos/:owner/:repo/pulls/:n/reopen` | | Bearer (Triage+) |
-| `POST /api/v1/repos/:owner/:repo/pulls/:n/resolve` | `{files: {path: content}, message?}` — writes resolved files, commits and pushes to the head branch | Bearer (Write+) |
+| `POST /api/v1/repos/:owner/:repo/pulls/:n/resolve` | `{files: {path: content}, message?}` — writes resolved files, commits and pushes to the head branch. Same-repo PRs only: cross-fork PRs return 400 (push the fix to the fork instead) | Bearer (Write+) |
 | `POST /api/v1/repos/:owner/:repo/pulls/:n/revert` | Creates branch `revert-<n>` with the inverse commit + a new PR | Bearer (Write+) |
 | `GET /api/v1/repos/:owner/:repo/pulls/:n/codeowners` | Owners (from `.github/CODEOWNERS` on the head ref) for the PR's changed files | read |
 
 Branch-protection gating (`merge_blockers`): required approval count
-(latest review per reviewer), `request_changes` blocks, and required
+(latest review per reviewer), `request_changes` blocks, required
 status checks (latest run for the head commit must be
-`completed`/`success`).
+`completed`/`success`), and — when `require_conversation_resolution`
+is set — any PR comment with `resolved=false` blocks merging until it
+is resolved via `POST .../comments/:id/resolve`.
+
+`restrict_pushers` (list of usernames, or `team:<slug>` /
+`<org>/<slug>` for org teams) is enforced by the pre-receive hook
+(`src/git-hook.ts`) on direct pushes to the protected branch: the repo
+owner and org owners are always allowed (GitHub default — admins are
+exempt), PR merges are not direct pushes and stay governed by the merge
+gates above. Pusher identity comes from `REMOTE_USER`, set by the HTTP
+git transport; the SSH transport does not forward the pusher identity
+yet, so an SSH push to a restricted branch is rejected as
+unattributable (push over HTTPS instead).
 
 ## Actions — `src/routes/actions.ts` + `src/runner.ts`
 
