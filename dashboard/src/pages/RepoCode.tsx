@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api, apiText, getStoredUser, listOf, starCount, forkCount, type Commit, type Repo, type TreeEntry } from '../lib/api';
+import { api, apiText, canAdminRole, canWriteRole, commitDate, getStoredUser, goLogin, listOf, repoViewerRole, starCount, forkCount, unwrapRepo, type Commit, type TreeEntry } from '../lib/api';
 import { useApi } from '../lib/hooks';
 import { Badge, Button, Card, Empty, ErrorBox, Loading, Markdown, Select, timeAgo } from '../components/ui';
 
@@ -14,36 +14,42 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
   const [forkMsg, setForkMsg] = useState('');
   const [addOpen, setAddOpen] = useState(false);
 
-  const detail = useApi(() => api<Repo>(`/api/v1/repos/${owner}/${repo}`));
+  // Detail repo terbungkus { repo: {...} } — unwrap dulu (lihat api.ts).
+  const detail = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}`));
   const branches = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/git/branches`));
+  const r = unwrapRepo(detail.data);
+  const role = repoViewerRole(detail.data, owner, me);
+  const canWrite = canWriteRole(role);
+  const canAdmin = canAdminRole(role);
   const tree = useApi(
-    () => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/git/tree?ref=${encodeURIComponent(ref || detail.data?.default_branch || 'main')}&path=${encodeURIComponent(path)}`),
-    [ref, path, detail.data?.default_branch],
+    () => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/git/tree?ref=${encodeURIComponent(ref || r?.default_branch || 'main')}&path=${encodeURIComponent(path)}`),
+    [ref, path, r?.default_branch],
   );
   const commits = useApi(
-    () => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/git/commits?ref=${encodeURIComponent(ref || detail.data?.default_branch || 'main')}&limit=5`),
-    [ref, detail.data?.default_branch],
+    () => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/git/commits?ref=${encodeURIComponent(ref || r?.default_branch || 'main')}&limit=5`),
+    [ref, r?.default_branch],
   );
   const readme = useApi(
-    () => apiText(`/api/v1/repos/${owner}/${repo}/raw/${encodeURIComponent(ref || detail.data?.default_branch || 'main')}/README.md`).catch(() => ''),
-    [ref, detail.data?.default_branch],
+    () => apiText(`/api/v1/repos/${owner}/${repo}/raw/${encodeURIComponent(ref || r?.default_branch || 'main')}/README.md`).catch(() => ''),
+    [ref, r?.default_branch],
   );
 
-  const r = detail.data;
   const branchList = listOf<{ name: string }>(branches.data).map((b) => b.name);
 
-  // The repo detail payload is { repo: {...} } with a `pinned` flag for
-  // the viewer; sync the button state from it when it loads.
+  // Status star/watch/pin milik viewer ikut payload detail; sinkronkan
+  // saat payload masuk supaya tombol tidak berbohong ("Star" padahal
+  // sudah di-star).
   useEffect(() => {
-    const p = (detail.data as unknown as { repo?: Repo } | null)?.repo?.pinned;
-    if (typeof p === 'boolean') setPinned(p);
+    const rr = unwrapRepo(detail.data);
+    if (typeof rr?.pinned === 'boolean') setPinned(rr.pinned);
+    if (typeof rr?.starred === 'boolean') setStarred(rr.starred);
+    if (typeof rr?.watched === 'boolean') setWatching(rr.watched);
   }, [detail.data]);
   const currentRef = ref || r?.default_branch || 'main';
   const entries = listOf<TreeEntry>(tree.data);
   const latest = listOf<Commit>(commits.data)[0];
   const base = window.location.origin;
   const httpsUrl = `${base}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git`;
-  const sshUrl = `git@sb-git:${owner}/${repo}.git`;
 
   const copy = async (label: string, text: string) => {
     try { await navigator.clipboard.writeText(text); } catch { /* clipboard unavailable */ }
@@ -52,6 +58,7 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
   };
 
   async function toggleStar() {
+    if (!me) { goLogin(); return; }
     try {
       if (starred) await api(`/api/v1/repos/${owner}/${repo}/star`, { method: 'DELETE' });
       else await api(`/api/v1/repos/${owner}/${repo}/star`, { method: 'POST' });
@@ -60,6 +67,7 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
     } catch { /* error surfaces on reload */ }
   }
   async function toggleWatch() {
+    if (!me) { goLogin(); return; }
     try {
       if (watching) await api(`/api/v1/repos/${owner}/${repo}/watch`, { method: 'DELETE' });
       else await api(`/api/v1/repos/${owner}/${repo}/watch`, { method: 'POST' });
@@ -75,6 +83,7 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
     } catch { /* error surfaces on reload */ }
   }
   async function fork() {
+    if (!me) { goLogin(); return; }
     try {
       await api(`/api/v1/repos/${owner}/${repo}/fork`, { method: 'POST', body: {} });
       setForkMsg('Fork created under your account.');
@@ -148,23 +157,25 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
         </Card>
 
         <div className="mt-4 flex gap-2">
-          <div className="relative">
-            <Button onClick={() => setAddOpen((v) => !v)}>Add file ▾</Button>
-            {addOpen && (
-              <div className="absolute left-0 z-10 mt-1 w-48 overflow-hidden rounded-md border border-[#30363d] bg-[#161b22] shadow-lg">
-                <a
-                  href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/file/new?path=${encodeURIComponent(path)}&ref=${encodeURIComponent(currentRef)}`}
-                  onClick={() => setAddOpen(false)}
-                  className="block px-3 py-2 text-sm text-[#e6edf3] hover:bg-[#21262d]"
-                >Create new file</a>
-                <a
-                  href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/upload?path=${encodeURIComponent(path)}&ref=${encodeURIComponent(currentRef)}`}
-                  onClick={() => setAddOpen(false)}
-                  className="block px-3 py-2 text-sm text-[#e6edf3] hover:bg-[#21262d]"
-                >Upload files</a>
-              </div>
-            )}
-          </div>
+          {canWrite && (
+            <div className="relative">
+              <Button onClick={() => setAddOpen((v) => !v)}>Add file ▾</Button>
+              {addOpen && (
+                <div className="absolute left-0 z-10 mt-1 w-48 overflow-hidden rounded-md border border-[#30363d] bg-[#161b22] shadow-lg">
+                  <a
+                    href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/file/new?path=${encodeURIComponent(path)}&ref=${encodeURIComponent(currentRef)}`}
+                    onClick={() => setAddOpen(false)}
+                    className="block px-3 py-2 text-sm text-[#e6edf3] hover:bg-[#21262d]"
+                  >Create new file</a>
+                  <a
+                    href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/upload?path=${encodeURIComponent(path)}&ref=${encodeURIComponent(currentRef)}`}
+                    onClick={() => setAddOpen(false)}
+                    className="block px-3 py-2 text-sm text-[#e6edf3] hover:bg-[#21262d]"
+                  >Upload files</a>
+                </div>
+              )}
+            </div>
+          )}
           <a className="inline-flex items-center rounded-md border border-[#30363d] bg-[#21262d] px-3 py-1.5 text-sm text-[#e6edf3]" href={`#/search?q=${encodeURIComponent(`repo:${owner}/${repo}`)}&type=code`}>Search code in this repo</a>
         </div>
 
@@ -188,24 +199,19 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
             {starCount(r)} stars · {forkCount(r)} forks · {r.open_issues ?? r.open_issues_count ?? 0} open issues
           </p>
           <p className="mt-1 text-sm text-[#7d8590]">Default branch: {r.default_branch ?? 'main'}</p>
-          <a href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/settings`} className="mt-2 inline-block text-sm">Edit About (description, website, topics)</a>
+          {canAdmin && <a href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/settings`} className="mt-2 inline-block text-sm">Edit About (description, website, topics)</a>}
         </Card>
 
         <Card className="mt-4 p-4">
           <h2 className="text-sm font-semibold">Clone</h2>
-          <p className="mt-1 text-xs text-[#7d8590]">HTTPS (works now). SSH transport is not yet implemented — keys stored in Settings are kept for a future release.</p>
-          {[
-            ['HTTPS', httpsUrl],
-            ['SSH', sshUrl],
-          ].map(([label, url]) => (
-            <div key={label} className="mt-2">
-              <p className="text-xs text-[#7d8590]">{label}</p>
-              <div className="flex gap-1">
-                <code className="min-w-0 flex-1 truncate rounded border border-[#30363d] bg-[#0d1117] px-2 py-1 text-xs">{url}</code>
-                <Button onClick={() => copy(label, url)}>{copied === label ? 'Copied' : 'Copy'}</Button>
-              </div>
+          <p className="mt-1 text-xs text-[#7d8590]">HTTPS — clone &amp; push memakai HTTPS + personal access token.</p>
+          <div className="mt-2">
+            <p className="text-xs text-[#7d8590]">HTTPS</p>
+            <div className="flex gap-1">
+              <code className="min-w-0 flex-1 truncate rounded border border-[#30363d] bg-[#0d1117] px-2 py-1 text-xs">{httpsUrl}</code>
+              <Button onClick={() => copy('HTTPS', httpsUrl)}>{copied === 'HTTPS' ? 'Copied' : 'Copy'}</Button>
             </div>
-          ))}
+          </div>
           <pre className="mt-3 overflow-x-auto rounded border border-[#30363d] bg-[#0d1117] p-2 text-xs">git clone {httpsUrl}</pre>
           <a className="mt-2 inline-block text-sm" href={`/api/v1/repos/${owner}/${repo}/archive/${encodeURIComponent(currentRef)}.zip`}>Download ZIP of {currentRef}</a>
           <p className="mt-2 text-xs text-[#7d8590]">Push with HTTP Basic auth: any username, password = your personal access token (create one in Settings → Developer settings).</p>
@@ -218,7 +224,7 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
           {latest ? (
             <p className="mt-1 text-xs text-[#7d8590]">
               <a href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${latest.sha}`}>{latest.sha.slice(0, 7)}</a> — {latest.message}
-              <br />{latest.author_name ?? latest.author ?? ''} · {timeAgo(latest.date ?? latest.committed_at)}
+              <br />{latest.author_name ?? latest.author ?? ''} · {timeAgo(commitDate(latest))}
             </p>
           ) : <p className="mt-1 text-xs text-[#7d8590]">No commits yet.</p>}
         </Card>

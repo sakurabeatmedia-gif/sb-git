@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { api, setSession, type User } from '../lib/api';
+import { api, setSession, takeReturnTo, type User } from '../lib/api';
 import { navigate } from '../lib/router';
 import { Button, Card, Input } from '../components/ui';
 
-export default function Login({ mode, onLoggedIn }: { mode: 'login' | 'signup'; onLoggedIn: () => void }) {
+export default function Login({ mode, onLoggedIn, notice }: { mode: 'login' | 'signup'; onLoggedIn: () => void; notice?: string }) {
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -27,7 +27,9 @@ export default function Login({ mode, onLoggedIn }: { mode: 'login' | 'signup'; 
         setSession(r.token, r.user);
       }
       onLoggedIn();
-      navigate('#/');
+      // Kembali ke halaman yang meminta login (mis. aksi tulis anon),
+      // kalau ada; kalau tidak, ke home seperti sebelumnya.
+      navigate(takeReturnTo() ?? '#/');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -43,6 +45,7 @@ export default function Login({ mode, onLoggedIn }: { mode: 'login' | 'signup'; 
           {mode === 'signup' ? 'Create your SB Git account' : 'Sign in to SB Git'}
         </h1>
         <p className="mt-1 text-sm text-[#7d8590]">Self-hosted git hosting — your code, your server.</p>
+        {notice && <p className="mt-3 rounded-md border border-[#30363d] bg-[#161b22] px-3 py-2 text-sm text-[#e6edf3]">{notice}</p>}
       </div>
       <Card className="p-5">
         <form onSubmit={submit} className="space-y-4">

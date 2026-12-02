@@ -1,9 +1,10 @@
 import { useState } from 'react';
-import { api, listOf, type WikiPage } from '../lib/api';
+import { api, getStoredUser, goLogin, listOf, unwrapWikiPage, type WikiPage } from '../lib/api';
 import { useApi } from '../lib/hooks';
 import { Button, Card, Empty, ErrorBox, Input, Loading, Markdown, PageTitle, Textarea } from '../components/ui';
 
 export function WikiPageView({ owner, repo, page }: { owner: string; repo: string; page?: string }) {
+  const me = getStoredUser();
   const [editing, setEditing] = useState(false);
   const [content, setContent] = useState('');
   const [message, setMessage] = useState('');
@@ -12,13 +13,15 @@ export function WikiPageView({ owner, repo, page }: { owner: string; repo: strin
   const list = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/wiki`));
   const pages = listOf<WikiPage>(list.data);
   const current = useApi(
-    () => page ? api<WikiPage>(`/api/v1/repos/${owner}/${repo}/wiki/${encodeURIComponent(page)}`) : Promise.resolve(null),
+    () => page ? api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/wiki/${encodeURIComponent(page)}`) : Promise.resolve(null),
     [page],
   );
-  const cur = current.data;
+  // GET /wiki/:page mengembalikan {page, content} — padankan ke WikiPage.
+  const cur = unwrapWikiPage(current.data);
 
   async function save(e: React.FormEvent) {
     e.preventDefault();
+    if (!me) { goLogin(); return; }
     const title = page ?? newTitle;
     if (!title) return;
     try {
@@ -54,7 +57,7 @@ export function WikiPageView({ owner, repo, page }: { owner: string; repo: strin
           </ul>
           <Card className="mt-4 p-3">
             <h3 className="text-sm font-semibold">New page</h3>
-            <form onSubmit={(e) => { e.preventDefault(); setEditing(true); setContent(''); }} className="mt-2 flex gap-2">
+            <form onSubmit={(e) => { e.preventDefault(); if (!me) { goLogin(); return; } setEditing(true); setContent(''); }} className="mt-2 flex gap-2">
               <Input placeholder="Page title" value={newTitle} onChange={(e) => setNewTitle(e.target.value)} required />
               <Button type="submit">Create</Button>
             </form>
@@ -68,7 +71,7 @@ export function WikiPageView({ owner, repo, page }: { owner: string; repo: strin
             <Card className="p-5">
               <div className="mb-3 flex items-center justify-between">
                 <h2 className="text-lg font-semibold">{cur.title ?? cur.name ?? page}</h2>
-                <Button onClick={() => { setContent(cur.content ?? ''); setEditing(true); }}>Edit</Button>
+                <Button onClick={() => { if (!me) { goLogin(); return; } setContent(cur.content ?? ''); setEditing(true); }}>Edit</Button>
               </div>
               <Markdown source={cur.content ?? ''} />
             </Card>

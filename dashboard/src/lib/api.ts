@@ -133,6 +133,7 @@ export interface User {
   followers_count?: number;
   following_count?: number;
   public_repos?: number;
+  is_admin?: boolean;
   created_at?: string;
 }
 
@@ -166,6 +167,12 @@ export interface Repo {
   pushed_at?: string;
   pinned?: boolean;
   position?: number;
+  /** Peran viewer di repo ini, bila backend mengirimkannya (ronde 4).
+   * Nilai yang dikenal: Admin / Maintain / Write / Triage / Read
+   * (backend juga bisa mengirim 'owner' / 'member' gaya org). */
+  viewer_role?: string | null;
+  starred?: boolean;
+  watched?: boolean;
 }
 
 export interface TreeEntry {
@@ -182,7 +189,9 @@ export interface Commit {
   author?: string;
   author_name?: string;
   author_email?: string;
+  author_date?: string;
   committer?: string;
+  committer_date?: string;
   date?: string;
   committed_at?: string;
   additions?: number;
@@ -344,9 +353,14 @@ export interface WikiPage {
 export interface Org {
   name: string;
   login?: string;
+  slug?: string;
   description?: string;
   members_count?: number;
   repos_count?: number;
+  /** Peran viewer di org ini, bila backend mengirimkannya (ronde 4). */
+  viewer_role?: string | null;
+  /** Daftar anggota {username, role} dari GET /api/v1/orgs/:slug. */
+  members?: { username: string; role?: string }[];
   created_at?: string;
 }
 
@@ -433,6 +447,10 @@ export function repoFull(r: Repo): string {
 export function starCount(r: Repo): number {
   return r.stars ?? r.stars_count ?? 0;
 }
+/** Tanggal commit: backend git memakai author_date/committer_date. */
+export function commitDate(c: Commit): string | undefined {
+  return c.date ?? c.committed_at ?? c.author_date ?? c.committer_date;
+}
 export function forkCount(r: Repo): number {
   return r.forks ?? r.forks_count ?? 0;
 }
@@ -452,4 +470,121 @@ export function listOf<T>(v: unknown): T[] {
     }
   }
   return [];
+}
+
+// ---- Public-read helpers (ronde 4: login wall dicabut) ----
+
+/**
+ * Detail repo dari backend terbungkus `{ repo: {...} }` (lihat
+ * backend/src/routes/repos.ts GET /:owner/:repo); beberapa endpoint
+ * lain mengembalikan repo telanjang. Terima keduanya.
+ */
+export function unwrapRepo(data: unknown): Repo | null {
+  if (!data || typeof data !== 'object') return null;
+  const d = data as { repo?: unknown };
+  if (d.repo && typeof d.repo === 'object') return d.repo as Repo;
+  return data as Repo;
+}
+
+/**
+ * Kebanyakan endpoint detail backend membungkus hasil dalam satu kunci
+ * ({user}, {issue}, {pull}, {discussion}, {gist}, {run}, {commit}).
+ * Ambil isi bungkus itu; bila respons sudah telanjang, pakai apa adanya.
+ */
+export function unwrap<T>(data: unknown, key: string): T | null {
+  if (!data || typeof data !== 'object') return null;
+  const d = data as Record<string, unknown>;
+  if (d[key] && typeof d[key] === 'object') return d[key] as T;
+  return data as T;
+}
+
+/** Wiki: GET /wiki/:page mengembalikan {page, content} — padankan ke WikiPage. */
+export function unwrapWikiPage(data: unknown): WikiPage | null {
+  if (!data || typeof data !== 'object') return null;
+  const d = data as { page?: unknown; content?: unknown; title?: unknown };
+  return {
+    title: typeof d.title === 'string' ? d.title : typeof d.page === 'string' ? d.page : undefined,
+    name: typeof d.page === 'string' ? d.page : undefined,
+    slug: typeof d.page === 'string' ? d.page : undefined,
+    content: typeof d.content === 'string' ? d.content : undefined,
+  };
+}
+
+/** Normalisasi peran viewer ke bentuk GitHub: Admin / Maintain / Write / Triage / Read. */
+export function normalizeRole(raw: unknown): string | null {
+  if (typeof raw !== 'string' || !raw) return null;
+  switch (raw.toLowerCase()) {
+    case 'admin':
+    case 'owner':
+      return 'Admin';
+    case 'maintain':
+    case 'maintainer':
+      return 'Maintain';
+    case 'write':
+      return 'Write';
+    case 'triage':
+      return 'Triage';
+    case 'member':
+    case 'read':
+      return 'Read';
+    default:
+      return null;
+  }
+}
+
+/**
+ * Peran viewer di sebuah repo, dari data apa pun yang tersedia.
+ * Prioritas: (1) `viewer_role` dari respons API (top-level atau di
+ * dalam `{repo}`) — ditambahkan pekerja backend ronde 4; (2) fallback
+ * lokal: pemilik personal repo adalah Admin; (3) null = hanya baca
+ * (anon atau pembaca tanpa peran). Toleran bila viewer_role belum ada.
+ */
+export function repoViewerRole(detailData: unknown, owner: string, me: User | null): string | null {
+  const d = (detailData ?? {}) as { viewer_role?: unknown; repo?: { viewer_role?: unknown } };
+  const fromApi = normalizeRole(d.viewer_role ?? d.repo?.viewer_role);
+  if (fromApi) return fromApi;
+  if (me && me.username === owner) return 'Admin';
+  return null;
+}
+
+/** Peran viewer di sebuah org, dari data apa pun yang tersedia. */
+export function orgViewerRole(orgData: unknown, me: User | null): string | null {
+  const d = (orgData ?? {}) as { viewer_role?: unknown; org?: { viewer_role?: unknown; members?: { username: string; role?: string }[] }; members?: { username: string; role?: string }[] };
+  const fromApi = normalizeRole(d.viewer_role ?? d.org?.viewer_role);
+  if (fromApi) return fromApi;
+  const members = d.members ?? d.org?.members ?? [];
+  if (me && Array.isArray(members)) {
+    const mine = members.find((m) => m.username === me.username);
+    if (mine) return normalizeRole(mine.role) ?? 'Read';
+  }
+  return null;
+}
+
+export function canWriteRole(role: string | null): boolean {
+  return role === 'Admin' || role === 'Maintain' || role === 'Write';
+}
+export function canAdminRole(role: string | null): boolean {
+  return role === 'Admin';
+}
+
+const RETURN_TO_KEY = 'sbgit_return_to';
+
+/** Aksi tulis oleh anon (star/fork/komentar/dll.): simpan halaman
+ * tujuan lalu arahkan ke login — GitHub melakukan hal yang sama. */
+export function goLogin(target?: string) {
+  try {
+    const hash = target ?? window.location.hash ?? '#/';
+    if (hash !== '#/login' && hash !== '#/signup') sessionStorage.setItem(RETURN_TO_KEY, hash);
+  } catch { /* storage unavailable */ }
+  window.location.hash = '#/login';
+}
+
+/** Tujuan kembali setelah login berhasil (hanya hash internal). */
+export function takeReturnTo(): string | null {
+  try {
+    const raw = sessionStorage.getItem(RETURN_TO_KEY);
+    sessionStorage.removeItem(RETURN_TO_KEY);
+    if (raw && raw.startsWith('#/') && raw !== '#/login' && raw !== '#/signup') return raw;
+  } catch { /* storage unavailable */ }
+  return null;
 }

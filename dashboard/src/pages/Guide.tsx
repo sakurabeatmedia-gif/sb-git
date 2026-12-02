@@ -79,7 +79,7 @@ export default function GuideSection() {
         <Card className="p-5">
           <H id="pat">2. Personal Access Token (PAT)</H>
           <Steps>
-            <li>Buka <a href="#/settings/tokens">Settings → Personal access tokens</a>, isi nama token, lalu isi scope (dipisah koma): <code>repo</code> untuk akses repository &amp; git push, <code>issues</code> untuk issue, <code>admin</code> untuk administrasi. Boleh juga isi tanggal kedaluwarsa — kalau kosong, token tidak kedaluwarsa.</li>
+            <li>Buka <a href="#/settings/tokens">Settings → Personal access tokens</a>, isi nama token, lalu isi scope (dipisah koma): <code>repo</code> untuk akses repository &amp; git push, <code>issues</code> untuk issue, <code>admin:org</code> untuk mengelola organisasi, <code>delete_repo</code> untuk menghapus repository. Boleh juga isi tanggal kedaluwarsa — kalau kosong, token tidak kedaluwarsa.</li>
             <li>Klik “Create token”. Token hanya ditampilkan <strong>satu kali</strong> — salin dan simpan di tempat aman. Daftar token tidak pernah menampilkan lagi nilai tokennya.</li>
             <li>Untuk <code>git push</code> lewat HTTPS, pakai HTTP Basic auth: username diisi username SB Git kamu, password diisi token PAT (bukan kata sandi akun).</li>
             <li>Token yang tidak dipakai lagi bisa dihapus (revoke) dari daftar yang sama. Token yang dihapus langsung tidak bisa dipakai lagi.</li>

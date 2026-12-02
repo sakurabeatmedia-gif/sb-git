@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { api, labelColor, labelName, listOf, type Issue, type IssueComment, type Label, type Milestone } from '../lib/api';
+import { api, getStoredUser, goLogin, labelColor, labelName, listOf, unwrap, type Issue, type IssueComment, type Label, type Milestone } from '../lib/api';
 import { useApi } from '../lib/hooks';
-import { Badge, Button, Card, Empty, ErrorBox, Input, Loading, Markdown, PageTitle, Select, StateBadge, Textarea, timeAgo } from '../components/ui';
+import { Badge, Button, Card, Empty, ErrorBox, Input, Loading, Markdown, PageTitle, Select, SignInPrompt, StateBadge, Textarea, timeAgo } from '../components/ui';
 import { navigate } from '../lib/router';
 
 export function IssuesPage({ owner, repo }: { owner: string; repo: string }) {
@@ -26,7 +26,11 @@ export function IssuesPage({ owner, repo }: { owner: string; repo: string }) {
       <PageTitle
         title="Issues"
         subtitle={`${owner}/${repo}`}
-        actions={<Button variant="success" onClick={() => navigate(`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/new`)}>New issue</Button>}
+        actions={<Button variant="success" onClick={() => {
+          const target = `#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/new`;
+          if (!getStoredUser()) { goLogin(target); return; }
+          navigate(target);
+        }}>New issue</Button>}
       />
       <form className="mb-4 flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault(); setQuery(q); }}>
         <Input className="max-w-xs" placeholder="Search issues…" value={q} onChange={(e) => setQ(e.target.value)} />
@@ -76,8 +80,10 @@ export function NewIssuePage({ owner, repo }: { owner: string; repo: string }) {
     setBusy(true);
     setError('');
     try {
-      const r = await api<Issue>(`/api/v1/repos/${owner}/${repo}/issues`, { body: { title, body } });
-      navigate(`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${r.number}`);
+      const r = await api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/issues`, { body: { title, body } });
+      const created = unwrap<Issue>(r, 'issue');
+      if (!created?.number) throw new Error('Issue created, but the server did not return its number.');
+      navigate(`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${created.number}`);
     } catch (err) { setError(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); }
   }
   return (
@@ -96,13 +102,15 @@ export function NewIssuePage({ owner, repo }: { owner: string; repo: string }) {
 }
 
 export function IssueDetailPage({ owner, repo, number }: { owner: string; repo: string; number: number }) {
+  const me = getStoredUser();
   const [comment, setComment] = useState('');
   const [msg, setMsg] = useState('');
-  const issue = useApi(() => api<Issue>(`/api/v1/repos/${owner}/${repo}/issues/${number}`));
+  const issue = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/issues/${number}`));
   const comments = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/issues/${number}/comments`));
   const labels = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/labels`));
   const milestones = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/milestones`));
-  const it = issue.data;
+  // GET /issues/:number mengembalikan {issue, comments} — unwrap.
+  const it = unwrap<Issue>(issue.data, 'issue');
   const commentList = listOf<IssueComment>(comments.data);
 
   async function postComment(e: React.FormEvent) {
@@ -149,11 +157,15 @@ export function IssueDetailPage({ owner, repo, number }: { owner: string; repo: 
           {commentList.length === 0 && !comments.loading && !comments.error && <p className="text-sm text-[#7d8590]">No comments yet.</p>}
         </ul>
         <Card className="mt-4 p-4">
-          <form onSubmit={postComment} className="space-y-3">
-            <Textarea value={comment} onChange={(e) => setComment(e.target.value)} rows={5} placeholder="Leave a comment (Markdown)…" required />
-            {msg && <p className="text-sm text-[#f85149]">{msg}</p>}
-            <Button type="submit" variant="success">Comment</Button>
-          </form>
+          {me ? (
+            <form onSubmit={postComment} className="space-y-3">
+              <Textarea value={comment} onChange={(e) => setComment(e.target.value)} rows={5} placeholder="Leave a comment (Markdown)…" required />
+              {msg && <p className="text-sm text-[#f85149]">{msg}</p>}
+              <Button type="submit" variant="success">Comment</Button>
+            </form>
+          ) : (
+            <SignInPrompt action="comment on this issue" />
+          )}
         </Card>
       </div>
       <div>
@@ -162,9 +174,9 @@ export function IssueDetailPage({ owner, repo, number }: { owner: string; repo: 
             <p className="text-xs font-semibold uppercase tracking-wide text-[#7d8590]">Status</p>
             <div className="mt-1 flex gap-2">
               <StateBadge state={it.state} />
-              {it.state === 'open'
+              {me && (it.state === 'open'
                 ? <Button onClick={() => setState('closed')}>Close issue</Button>
-                : <Button onClick={() => setState('open')}>Reopen issue</Button>}
+                : <Button onClick={() => setState('open')}>Reopen issue</Button>)}
             </div>
           </div>
           <div>
@@ -178,10 +190,12 @@ export function IssueDetailPage({ owner, repo, number }: { owner: string; repo: 
           <div>
             <p className="text-xs font-semibold uppercase tracking-wide text-[#7d8590]">Assignees</p>
             <p className="mt-1 text-sm">{(it.assignees ?? []).join(', ') || 'No one assigned'}</p>
-            <form className="mt-2 flex gap-1" onSubmit={(e) => { e.preventDefault(); const v = (e.currentTarget.elements.namedItem('a') as HTMLInputElement).value; setAssignee(v); }}>
-              <Input name="a" placeholder="username" className="max-w-36" />
-              <Button type="submit">Assign</Button>
-            </form>
+            {me && (
+              <form className="mt-2 flex gap-1" onSubmit={(e) => { e.preventDefault(); const v = (e.currentTarget.elements.namedItem('a') as HTMLInputElement).value; setAssignee(v); }}>
+                <Input name="a" placeholder="username" className="max-w-36" />
+                <Button type="submit">Assign</Button>
+              </form>
+            )}
           </div>
           <div>
             <p className="text-xs font-semibold uppercase tracking-wide text-[#7d8590]">Milestone</p>
@@ -195,13 +209,13 @@ export function IssueDetailPage({ owner, repo, number }: { owner: string; repo: 
             )}
           </div>
         </Card>
-        <LabelsManager owner={owner} repo={repo} labels={listOf<Label>(labels.data)} reload={labels.reload} />
+        <LabelsManager owner={owner} repo={repo} labels={listOf<Label>(labels.data)} reload={labels.reload} readOnly={!me} />
       </div>
     </div>
   );
 }
 
-function LabelsManager({ owner, repo, labels, reload }: { owner: string; repo: string; labels: Label[]; reload: () => void }) {
+function LabelsManager({ owner, repo, labels, reload, readOnly }: { owner: string; repo: string; labels: Label[]; reload: () => void; readOnly?: boolean }) {
   const [name, setName] = useState('');
   const [color, setColor] = useState('#58a6ff');
   const [msg, setMsg] = useState('');
@@ -226,16 +240,18 @@ function LabelsManager({ owner, repo, labels, reload }: { owner: string; repo: s
         {labels.map((l) => (
           <li key={l.id ?? l.name} className="flex items-center justify-between text-sm">
             <Badge color={l.color ?? '#58a6ff'}>{l.name}</Badge>
-            <Button variant="ghost" onClick={() => remove(l.id, l.name)}>Delete</Button>
+            {!readOnly && <Button variant="ghost" onClick={() => remove(l.id, l.name)}>Delete</Button>}
           </li>
         ))}
         {labels.length === 0 && <li className="text-sm text-[#7d8590]">No labels yet.</li>}
       </ul>
-      <form onSubmit={create} className="mt-3 flex gap-1">
-        <Input placeholder="New label" value={name} onChange={(e) => setName(e.target.value)} required />
-        <input type="color" value={color} onChange={(e) => setColor(e.target.value)} aria-label="Label color" className="h-9 w-10 rounded border border-[#30363d] bg-[#0d1117]" />
-        <Button type="submit">Add</Button>
-      </form>
+      {!readOnly && (
+        <form onSubmit={create} className="mt-3 flex gap-1">
+          <Input placeholder="New label" value={name} onChange={(e) => setName(e.target.value)} required />
+          <input type="color" value={color} onChange={(e) => setColor(e.target.value)} aria-label="Label color" className="h-9 w-10 rounded border border-[#30363d] bg-[#0d1117]" />
+          <Button type="submit">Add</Button>
+        </form>
+      )}
       {msg && <p className="mt-1 text-xs text-[#f85149]">{msg}</p>}
     </Card>
   );

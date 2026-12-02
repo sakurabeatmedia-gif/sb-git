@@ -1,7 +1,7 @@
 // Shared UI primitives — GitHub-dark theme (#0d1117 bg, #161b22 panel,
 // #58a6ff accent). No emoji icons anywhere.
 import type { ReactNode } from 'react';
-import { ApiError, isGenericRouteNotFound } from '../lib/api';
+import { ApiError, goLogin, isGenericRouteNotFound } from '../lib/api';
 import { renderMarkdown } from '../lib/md';
 
 export function Button({
@@ -83,6 +83,18 @@ export function Empty({ title, hint }: { title: string; hint?: string }) {
       <p className="text-sm font-medium text-[#e6edf3]">{title}</p>
       {hint && <p className="mt-1 text-sm text-[#7d8590]">{hint}</p>}
     </div>
+  );
+}
+
+/** Prompt aksi tulis untuk anon (ronde 4): tombolnya menyimpan halaman
+ * tujuan lalu mengarah ke login — GitHub meminta login saat star/fork/
+ * komentar, bukan menembok seluruh halaman baca. */
+export function SignInPrompt({ action }: { action: string }) {
+  return (
+    <p className="text-sm text-[#7d8590]">
+      <Button onClick={goLogin}>Sign in</Button>{' '}
+      <span className="ml-1">to {action}.</span>
+    </p>
   );
 }
 

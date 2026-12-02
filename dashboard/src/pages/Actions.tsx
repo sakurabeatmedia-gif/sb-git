@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
-import { api, apiText, listOf, type Workflow, type WorkflowRun } from '../lib/api';
+import { api, apiText, getStoredUser, goLogin, listOf, unwrap, type Workflow, type WorkflowRun } from '../lib/api';
 import { useApi } from '../lib/hooks';
-import { Button, Card, Empty, ErrorBox, Input, Loading, PageTitle, Select, timeAgo } from '../components/ui';
+import { Button, Card, Empty, ErrorBox, Input, Loading, PageTitle, Select, SignInPrompt, timeAgo } from '../components/ui';
 
 export function ActionsPage({ owner, repo }: { owner: string; repo: string }) {
+  const me = getStoredUser();
   const [selected, setSelected] = useState('');
   const [dispatchRef, setDispatchRef] = useState('main');
   const [dispatchInputs, setDispatchInputs] = useState('');
@@ -18,6 +19,7 @@ export function ActionsPage({ owner, repo }: { owner: string; repo: string }) {
 
   async function dispatch() {
     if (!selected) return;
+    if (!me) { goLogin(); return; }
     try {
       let inputs: Record<string, string> = {};
       if (dispatchInputs.trim()) inputs = JSON.parse(dispatchInputs);
@@ -59,9 +61,15 @@ export function ActionsPage({ owner, repo }: { owner: string; repo: string }) {
           {selected && (
             <Card className="mt-4 p-4">
               <h3 className="text-sm font-semibold">Run workflow: {selected}</h3>
-              <label className="mt-2 block text-sm"><span className="mb-1 block">Branch / ref</span><Input value={dispatchRef} onChange={(e) => setDispatchRef(e.target.value)} /></label>
-              <label className="mt-2 block text-sm"><span className="mb-1 block">Inputs (JSON object, optional)</span><Input value={dispatchInputs} onChange={(e) => setDispatchInputs(e.target.value)} placeholder='{"name":"value"}' /></label>
-              <Button className="mt-3" onClick={dispatch}>Run workflow</Button>
+              {me ? (
+                <>
+                  <label className="mt-2 block text-sm"><span className="mb-1 block">Branch / ref</span><Input value={dispatchRef} onChange={(e) => setDispatchRef(e.target.value)} /></label>
+                  <label className="mt-2 block text-sm"><span className="mb-1 block">Inputs (JSON object, optional)</span><Input value={dispatchInputs} onChange={(e) => setDispatchInputs(e.target.value)} placeholder='{"name":"value"}' /></label>
+                  <Button className="mt-3" onClick={dispatch}>Run workflow</Button>
+                </>
+              ) : (
+                <div className="mt-2"><SignInPrompt action="run this workflow" /></div>
+              )}
             </Card>
           )}
         </div>
@@ -89,10 +97,12 @@ export function ActionsPage({ owner, repo }: { owner: string; repo: string }) {
 }
 
 export function RunDetailPage({ owner, repo, id }: { owner: string; repo: string; id: string }) {
+  const me = getStoredUser();
   const [msg, setMsg] = useState('');
   const [logs, setLogs] = useState('');
-  const run = useApi(() => api<WorkflowRun>(`/api/v1/repos/${owner}/${repo}/actions/runs/${id}`));
-  const r = run.data;
+  const run = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/actions/runs/${id}`));
+  // GET /actions/runs/:id mengembalikan {run: {...}} — unwrap.
+  const r = unwrap<WorkflowRun>(run.data, 'run');
   const active = r && (r.status === 'in_progress' || r.status === 'queued' || r.status === 'running' || r.status === 'pending');
 
   // Simple polling while the run is active.
@@ -112,6 +122,7 @@ export function RunDetailPage({ owner, repo, id }: { owner: string; repo: string
   }, [r?.status, id]);
 
   async function rerun(all: boolean) {
+    if (!me) { goLogin(); return; }
     try {
       await api(`/api/v1/repos/${owner}/${repo}/actions/runs/${id}/rerun`, { method: 'POST', body: { all } });
       setMsg('Re-run requested.');
@@ -119,6 +130,7 @@ export function RunDetailPage({ owner, repo, id }: { owner: string; repo: string
     } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
   }
   async function cancel() {
+    if (!me) { goLogin(); return; }
     try {
       await api(`/api/v1/repos/${owner}/${repo}/actions/runs/${id}/cancel`, { method: 'POST' });
       setMsg('Cancel requested.');
@@ -135,11 +147,11 @@ export function RunDetailPage({ owner, repo, id }: { owner: string; repo: string
       <PageTitle
         title={r.workflow_name ?? r.workflow ?? `Run ${id}`}
         subtitle={`${owner}/${repo} · ${r.status}${r.conclusion ? ` · ${r.conclusion}` : ''} · ${timeAgo(r.created_at)}`}
-        actions={<>
+        actions={me ? <>
           <Button onClick={() => rerun(false)}>Re-run failed jobs</Button>
           <Button onClick={() => rerun(true)}>Re-run all jobs</Button>
           {active && <Button variant="danger" onClick={cancel}>Cancel run</Button>}
-        </>}
+        </> : undefined}
       />
       {msg && <p className="mb-3 text-sm text-[#7d8590]">{msg}</p>}
       <div className="space-y-3">

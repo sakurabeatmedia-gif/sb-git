@@ -1,11 +1,12 @@
 import { useState } from 'react';
-import { api, listOf, type Discussion } from '../lib/api';
+import { api, getStoredUser, goLogin, listOf, unwrap, type Discussion } from '../lib/api';
 import { useApi } from '../lib/hooks';
-import { Button, Card, Empty, ErrorBox, Input, Loading, Markdown, PageTitle, Select, Textarea, timeAgo } from '../components/ui';
+import { Button, Card, Empty, ErrorBox, Input, Loading, Markdown, PageTitle, Select, SignInPrompt, Textarea, timeAgo } from '../components/ui';
 
 const CATEGORIES = ['Announcements', 'Q&A', 'Ideas', 'General'];
 
 export function DiscussionsPage({ owner, repo }: { owner: string; repo: string }) {
+  const me = getStoredUser();
   const [category, setCategory] = useState('');
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
@@ -51,26 +52,32 @@ export function DiscussionsPage({ owner, repo }: { owner: string; repo: string }
       </ul>
       <Card className="mt-6 p-5">
         <h2 className="mb-3 text-base font-semibold">New discussion</h2>
-        <form onSubmit={create} className="space-y-3">
-          <Select value={cat} onChange={(e) => setCat(e.target.value)} aria-label="Category">
-            {CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
-          </Select>
-          <Input placeholder="Title" value={title} onChange={(e) => setTitle(e.target.value)} required />
-          <Textarea placeholder="Body (Markdown)…" value={body} onChange={(e) => setBody(e.target.value)} rows={6} />
-          {msg && <p className="text-sm text-[#f85149]">{msg}</p>}
-          <Button type="submit" variant="success">Start discussion</Button>
-        </form>
+        {me ? (
+          <form onSubmit={create} className="space-y-3">
+            <Select value={cat} onChange={(e) => setCat(e.target.value)} aria-label="Category">
+              {CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
+            </Select>
+            <Input placeholder="Title" value={title} onChange={(e) => setTitle(e.target.value)} required />
+            <Textarea placeholder="Body (Markdown)…" value={body} onChange={(e) => setBody(e.target.value)} rows={6} />
+            {msg && <p className="text-sm text-[#f85149]">{msg}</p>}
+            <Button type="submit" variant="success">Start discussion</Button>
+          </form>
+        ) : (
+          <SignInPrompt action="start a discussion" />
+        )}
       </Card>
     </div>
   );
 }
 
 export function DiscussionDetailPage({ owner, repo, id }: { owner: string; repo: string; id: string }) {
+  const me = getStoredUser();
   const [comment, setComment] = useState('');
   const [msg, setMsg] = useState('');
-  const d = useApi(() => api<Discussion>(`/api/v1/repos/${owner}/${repo}/discussions/${id}`));
+  const d = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/discussions/${id}`));
   const comments = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/discussions/${id}/comments`));
-  const disc = d.data;
+  // GET /discussions/:id mengembalikan {discussion, comments} — unwrap.
+  const disc = unwrap<Discussion>(d.data, 'discussion');
   const clist = listOf<{ id: string | number; body: string; author?: string; created_at?: string }>(comments.data);
 
   async function postComment(e: React.FormEvent) {
@@ -82,16 +89,19 @@ export function DiscussionDetailPage({ owner, repo, id }: { owner: string; repo:
     } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
   }
   async function upvote() {
+    if (!me) { goLogin(); return; }
     try { await api(`/api/v1/repos/${owner}/${repo}/discussions/${id}/upvote`, { method: 'POST' }); d.reload(); }
     catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
   }
   async function markAnswer(commentId: string | number) {
+    if (!me) { goLogin(); return; }
     try {
       await api(`/api/v1/repos/${owner}/${repo}/discussions/${id}/answer/${commentId}`, { method: 'POST' });
       d.reload();
     } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
   }
   async function convertToIssue() {
+    if (!me) { goLogin(); return; }
     try {
       const r = await api<{ number: number }>(`/api/v1/repos/${owner}/${repo}/discussions/${id}/convert-to-issue`, { method: 'POST' });
       setMsg(`Converted to issue #${r.number}.`);
@@ -120,7 +130,7 @@ export function DiscussionDetailPage({ owner, repo, id }: { owner: string; repo:
               {disc.answer_id && String(disc.answer_id) === String(c.id) ? ' · Marked as answer' : ''}
             </p>
             <div className="mt-1"><Markdown source={c.body} /></div>
-            {disc.category === 'Q&A' && (
+            {me && disc.category === 'Q&A' && (
               <Button className="mt-2" variant="ghost" onClick={() => markAnswer(c.id)}>Mark as answer</Button>
             )}
           </Card>
@@ -128,10 +138,14 @@ export function DiscussionDetailPage({ owner, repo, id }: { owner: string; repo:
         {clist.length === 0 && !comments.loading && <p className="text-sm text-[#7d8590]">No comments yet.</p>}
       </ul>
       <Card className="mt-4 p-4">
-        <form onSubmit={postComment} className="space-y-3">
-          <Textarea value={comment} onChange={(e) => setComment(e.target.value)} rows={4} placeholder="Write a comment…" required />
-          <Button type="submit" variant="success">Comment</Button>
-        </form>
+        {me ? (
+          <form onSubmit={postComment} className="space-y-3">
+            <Textarea value={comment} onChange={(e) => setComment(e.target.value)} rows={4} placeholder="Write a comment…" required />
+            <Button type="submit" variant="success">Comment</Button>
+          </form>
+        ) : (
+          <SignInPrompt action="comment on this discussion" />
+        )}
       </Card>
     </div>
   );

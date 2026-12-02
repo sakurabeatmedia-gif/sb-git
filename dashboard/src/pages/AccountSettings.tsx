@@ -1,10 +1,9 @@
 import { useState } from 'react';
-import { api, getStoredUser, listOf, setSession, type PatToken, type SshKey, type User } from '../lib/api';
+import { api, getStoredUser, listOf, setSession, unwrap, type PatToken, type SshKey, type User } from '../lib/api';
 import { useApi } from '../lib/hooks';
 import { Button, Card, ErrorBox, Input, Loading, PageTitle, Textarea, timeAgo } from '../components/ui';
-import GuideSection from './Guide';
 
-type Section = 'profile' | 'emails' | 'password' | 'twofa' | 'ssh' | 'gpg' | 'tokens' | 'apps' | 'sessions' | 'guide';
+type Section = 'profile' | 'emails' | 'password' | 'twofa' | 'ssh' | 'gpg' | 'tokens' | 'apps' | 'sessions';
 
 export default function AccountSettingsPage({ section }: { section?: string }) {
   const active = (section as Section) || 'profile';
@@ -19,12 +18,11 @@ export default function AccountSettingsPage({ section }: { section?: string }) {
     { key: 'tokens', label: 'Personal access tokens' },
     { key: 'apps', label: 'Authorized applications' },
     { key: 'sessions', label: 'Sessions' },
-    { key: 'guide', label: 'Panduan' },
   ];
   return (
     <div>
       <PageTitle title="Settings" subtitle={`Account settings for ${user?.username ?? ''}`} />
-      <p className="mb-3 text-sm text-[#7d8590]">Butuh bantuan? Baca <a href="#/settings/guide" className="text-[#58a6ff] hover:underline">Panduan</a> — cara memakai semua fitur SB Git, langkah demi langkah.</p>
+      <p className="mb-3 text-sm text-[#7d8590]">Butuh bantuan? Baca <a href="#/guide" className="text-[#58a6ff] hover:underline">Panduan SB Git</a> — cara memakai semua fitur, langkah demi langkah.</p>
       <div className="mb-4 flex gap-1 overflow-x-auto border-b border-[#30363d]">
         {tabs.map((t) => (
           <a key={t.key} href={`#/settings/${t.key === 'profile' ? '' : t.key}`} className={`whitespace-nowrap px-3 py-2 text-sm ${active === t.key ? 'border-b-2 border-[#f778ba] font-semibold text-[#e6edf3]' : 'text-[#7d8590] hover:text-[#e6edf3]'}`}>
@@ -41,13 +39,14 @@ export default function AccountSettingsPage({ section }: { section?: string }) {
       {active === 'tokens' && <TokensSection />}
       {active === 'apps' && <AppsSection />}
       {active === 'sessions' && <SessionsSection />}
-      {active === 'guide' && <GuideSection />}
     </div>
   );
 }
 
 function ProfileSection() {
-  const me = useApi(() => api<User>('/api/v1/auth/me'));
+  const me = useApi(() => api<Record<string, unknown>>('/api/v1/auth/me'));
+  // GET /auth/me mengembalikan {user: {...}} — unwrap.
+  const meUser = unwrap<User>(me.data, 'user');
   const [bio, setBio] = useState('');
   const [location, setLocation] = useState('');
   const [website, setWebsite] = useState('');
@@ -55,16 +54,17 @@ function ProfileSection() {
   const [name, setName] = useState('');
   const [loaded, setLoaded] = useState(false);
   const [msg, setMsg] = useState('');
-  if (me.data && !loaded) {
-    setBio(me.data.bio ?? ''); setLocation(me.data.location ?? ''); setWebsite(me.data.website ?? '');
-    setCompany(me.data.company ?? ''); setName(me.data.name ?? ''); setLoaded(true);
+  if (meUser && !loaded) {
+    setBio(meUser.bio ?? ''); setLocation(meUser.location ?? ''); setWebsite(meUser.website ?? '');
+    setCompany(meUser.company ?? ''); setName(meUser.name ?? ''); setLoaded(true);
   }
   async function save(e: React.FormEvent) {
     e.preventDefault();
     try {
-      const r = await api<User>('/api/v1/auth/me', { method: 'PATCH', body: { bio, location, website, company, name } });
+      const r = await api<Record<string, unknown>>('/api/v1/auth/me', { method: 'PATCH', body: { bio, location, website, company, name } });
       const token = localStorage.getItem('sbgit_token') ?? '';
-      setSession(token, r);
+      const saved = unwrap<User>(r, 'user');
+      if (saved) setSession(token, saved);
       setMsg('Profile updated.');
     } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
   }
@@ -331,7 +331,8 @@ function TokensSection() {
         </ul>
         <form onSubmit={create} className="mt-4 space-y-3">
           <Input placeholder="Token name (e.g. laptop)" value={name} onChange={(e) => setName(e.target.value)} required />
-          <Input placeholder="Scopes (comma-separated: repo, issues, admin)" value={scopes} onChange={(e) => setScopes(e.target.value)} />
+          <Input placeholder="Scopes (comma-separated: repo, issues, admin:org, delete_repo)" value={scopes} onChange={(e) => setScopes(e.target.value)} />
+          <p className="text-xs text-[#7d8590]">Granular scopes: <code>repo</code> (repositories &amp; git push), <code>issues</code>, <code>admin:org</code> (manage organizations), <code>delete_repo</code> (delete repositories). The server rejects unknown scopes.</p>
           <Input placeholder="Expiry date (optional, YYYY-MM-DD)" value={expiry} onChange={(e) => setExpiry(e.target.value)} />
           {msg && <p className="text-sm text-[#f85149]">{msg}</p>}
           <Button type="submit" variant="success">Generate new token</Button>

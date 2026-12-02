@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { api, listOf, type Gist } from '../lib/api';
+import { api, getStoredUser, goLogin, listOf, unwrap, type Gist } from '../lib/api';
 import { useApi } from '../lib/hooks';
-import { Button, Card, Empty, ErrorBox, Input, Loading, PageTitle, Textarea, timeAgo } from '../components/ui';
+import { Button, Card, Empty, ErrorBox, Input, Loading, PageTitle, SignInPrompt, Textarea, timeAgo } from '../components/ui';
 import { navigate } from '../lib/router';
 
 function gistFiles(g: Gist): { filename: string; content?: string }[] {
@@ -11,6 +11,7 @@ function gistFiles(g: Gist): { filename: string; content?: string }[] {
 }
 
 export function GistsPage() {
+  const me = getStoredUser();
   const [description, setDescription] = useState('');
   const [filename, setFilename] = useState('');
   const [content, setContent] = useState('');
@@ -22,10 +23,12 @@ export function GistsPage() {
   async function create(e: React.FormEvent) {
     e.preventDefault();
     try {
-      const r = await api<Gist>('/api/v1/gists', {
+      const r = await api<Record<string, unknown>>('/api/v1/gists', {
         body: { description, public: isPublic, files: { [filename || 'snippet.txt']: { content } } },
       });
-      navigate(`#/gists/${r.id}`);
+      const created = unwrap<Gist>(r, 'gist');
+      if (!created?.id) throw new Error('Gist created, but the server did not return its id.');
+      navigate(`#/gists/${created.id}`);
     } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
   }
 
@@ -51,17 +54,21 @@ export function GistsPage() {
         </div>
         <Card className="h-fit p-5">
           <h2 className="mb-3 text-base font-semibold">New gist</h2>
-          <form onSubmit={create} className="space-y-3">
-            <Input placeholder="Gist description…" value={description} onChange={(e) => setDescription(e.target.value)} />
-            <Input placeholder="Filename (e.g. hello.py)" value={filename} onChange={(e) => setFilename(e.target.value)} required />
-            <Textarea placeholder="Code…" value={content} onChange={(e) => setContent(e.target.value)} rows={10} className="font-mono text-xs" required />
-            <label className="flex items-center gap-2 text-sm">
-              <input type="checkbox" checked={isPublic} onChange={(e) => setIsPublic(e.target.checked)} /> Public gist
-              <span className="text-xs text-[#7d8590]">(unchecked = secret, visible only with the link)</span>
-            </label>
-            {msg && <p className="text-sm text-[#f85149]">{msg}</p>}
-            <Button type="submit" variant="success">Create gist</Button>
-          </form>
+          {me ? (
+            <form onSubmit={create} className="space-y-3">
+              <Input placeholder="Gist description…" value={description} onChange={(e) => setDescription(e.target.value)} />
+              <Input placeholder="Filename (e.g. hello.py)" value={filename} onChange={(e) => setFilename(e.target.value)} required />
+              <Textarea placeholder="Code…" value={content} onChange={(e) => setContent(e.target.value)} rows={10} className="font-mono text-xs" required />
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={isPublic} onChange={(e) => setIsPublic(e.target.checked)} /> Public gist
+                <span className="text-xs text-[#7d8590]">(unchecked = secret, visible only with the link)</span>
+              </label>
+              {msg && <p className="text-sm text-[#f85149]">{msg}</p>}
+              <Button type="submit" variant="success">Create gist</Button>
+            </form>
+          ) : (
+            <SignInPrompt action="create a gist" />
+          )}
         </Card>
       </div>
     </div>
@@ -69,14 +76,17 @@ export function GistsPage() {
 }
 
 export function GistDetailPage({ id }: { id: string }) {
+  const me = getStoredUser();
   const [comment, setComment] = useState('');
   const [msg, setMsg] = useState('');
-  const g = useApi(() => api<Gist>(`/api/v1/gists/${id}`));
+  const g = useApi(() => api<Record<string, unknown>>(`/api/v1/gists/${id}`));
   const comments = useApi(() => api<Record<string, unknown>>(`/api/v1/gists/${id}/comments`));
-  const gist = g.data;
+  // GET /gists/:id mengembalikan {gist: {...}} — unwrap.
+  const gist = unwrap<Gist>(g.data, 'gist');
   const clist = listOf<{ id: string | number; body: string; author?: string; created_at?: string }>(comments.data);
 
   async function act(path: string, label: string) {
+    if (!me) { goLogin(); return; }
     try {
       await api(`/api/v1/gists/${id}/${path}`, { method: 'POST' });
       setMsg(`${label} done.`);
@@ -123,10 +133,14 @@ export function GistDetailPage({ id }: { id: string }) {
         ))}
       </ul>
       <Card className="mt-3 p-4">
-        <form onSubmit={postComment} className="flex gap-2">
-          <Input placeholder="Leave a comment…" value={comment} onChange={(e) => setComment(e.target.value)} required />
-          <Button type="submit">Comment</Button>
-        </form>
+        {me ? (
+          <form onSubmit={postComment} className="flex gap-2">
+            <Input placeholder="Leave a comment…" value={comment} onChange={(e) => setComment(e.target.value)} required />
+            <Button type="submit">Comment</Button>
+          </form>
+        ) : (
+          <SignInPrompt action="comment on this gist" />
+        )}
       </Card>
     </div>
   );

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { api, listOf, repoFull, repoName, repoOwner, type Org, type Repo, type User } from '../lib/api';
+import { api, getStoredUser, goLogin, listOf, orgViewerRole, repoFull, repoName, repoOwner, type Org, type Repo, type User } from '../lib/api';
 import { useApi } from '../lib/hooks';
 import { Button, Card, Empty, ErrorBox, Input, Loading, PageTitle, Textarea, timeAgo } from '../components/ui';
 import { navigate, repoUrl } from '../lib/router';
@@ -54,6 +54,7 @@ export function NewOrgPage() {
 }
 
 export function OrgPage({ org, page }: { org: string; page: string }) {
+  const me = getStoredUser();
   const [invite, setInvite] = useState('');
   const [teamName, setTeamName] = useState('');
   const [msg, setMsg] = useState('');
@@ -65,9 +66,15 @@ export function OrgPage({ org, page }: { org: string; page: string }) {
   // GET /orgs/:slug wraps the row: {org: {...}, members, repos}
   const o = ((detail.data as { org?: Org } | null)?.org ?? detail.data) as Org | null;
   const repoList = listOf<Repo>(repos.data);
-  const memberList = listOf<User>(members.data);
+  const memberList = listOf<User & { role?: string }>(members.data);
   const teamList = listOf<{ id: string | number; name: string; description?: string; members?: number }>(teams.data);
   const auditList = listOf<{ id: string | number; action?: string; actor?: string; created_at?: string; details?: string }>(audit.data);
+  // Peran viewer: 'owner' org -> Admin (bisa undang/hapus anggota, kelola
+  // tim, lihat audit & settings); 'member' -> hanya baca + keluar.
+  // viewer_role dari backend dipakai bila ada (lihat api.ts).
+  const orgRole = orgViewerRole(detail.data, me);
+  const isMember = orgRole !== null;
+  const canManage = orgRole === 'Admin';
 
   async function inviteMember(e: React.FormEvent) {
     e.preventDefault();
@@ -86,19 +93,39 @@ export function OrgPage({ org, page }: { org: string; page: string }) {
       teams.reload();
     } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
   }
+  async function removeMember(username: string) {
+    if (!window.confirm(`Remove ${username} from ${org}?`)) return;
+    try {
+      await api(`/api/v1/orgs/${org}/members/${encodeURIComponent(username)}`, { method: 'DELETE' });
+      members.reload();
+      setMsg(`${username} removed from the organization.`);
+    } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
+  }
+  async function leaveOrg() {
+    if (!window.confirm(`Leave organization ${org}? You will lose access to its private repositories.`)) return;
+    try {
+      // Endpoint baru ronde 4 (pekerja backend): DELETE /orgs/:slug/members/me.
+      await api(`/api/v1/orgs/${org}/members/me`, { method: 'DELETE' });
+      navigate('#/orgs');
+    } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
+  }
 
   if (detail.loading) return <Loading />;
   if (detail.error) return <ErrorBox err={detail.error} onRetry={detail.reload} />;
   if (!o) return <Empty title="Organization not found" />;
 
+  // Tab mengikuti peran — seperti GitHub, anon/pembaca tidak pernah
+  // melihat People/Teams/Audit log/Settings yang bukan haknya.
   const tabs = [
     { key: 'overview', label: 'Overview' },
     { key: 'repositories', label: 'Repositories' },
-    { key: 'people', label: 'People' },
-    { key: 'teams', label: 'Teams' },
-    { key: 'audit', label: 'Audit log' },
-    { key: 'settings', label: 'Settings' },
+    ...(isMember ? [{ key: 'people', label: 'People' }] : []),
+    ...(isMember ? [{ key: 'teams', label: 'Teams' }] : []),
+    ...(canManage ? [{ key: 'audit', label: 'Audit log' }] : []),
+    ...(canManage ? [{ key: 'settings', label: 'Settings' }] : []),
   ];
+  // URL langsung ke tab yang bukan hak viewer: jelaskan, jangan render kosong.
+  const tabDenied = (page === 'people' || page === 'teams') ? !isMember : (page === 'audit' || page === 'settings') ? !canManage : false;
 
   return (
     <div>
@@ -109,7 +136,16 @@ export function OrgPage({ org, page }: { org: string; page: string }) {
           <a key={t.key} href={`#/orgs/${org}${t.key === 'overview' ? '' : `/${t.key}`}`} className={`px-3 py-2 text-sm ${page === t.key ? 'border-b-2 border-[#f778ba] font-semibold' : 'text-[#7d8590]'}`}>{t.label}</a>
         ))}
       </div>
-      {page === 'overview' && (
+      {tabDenied && (
+        <Card className="max-w-2xl p-5">
+          {!me ? (
+            <p className="text-sm">This page is only visible to members of this organization. <Button className="ml-2" onClick={goLogin}>Sign in</Button></p>
+          ) : (
+            <p className="text-sm">You do not have access to this page — only organization {page === 'audit' || page === 'settings' ? 'owners' : 'members'} can view it.</p>
+          )}
+        </Card>
+      )}
+      {!tabDenied && page === 'overview' && (
         <div className="grid gap-6 lg:grid-cols-2">
           <Card className="p-4">
             <h2 className="mb-2 text-sm font-semibold">Top repositories</h2>
@@ -129,7 +165,7 @@ export function OrgPage({ org, page }: { org: string; page: string }) {
           </Card>
         </div>
       )}
-      {page === 'repositories' && (
+      {!tabDenied && page === 'repositories' && (
         <ul className="space-y-2">
           {repoList.map((r) => (
             <Card key={repoFull(r)} className="px-4 py-3">
@@ -140,25 +176,34 @@ export function OrgPage({ org, page }: { org: string; page: string }) {
           {repoList.length === 0 && <Empty title="No repositories in this organization yet" />}
         </ul>
       )}
-      {page === 'people' && (
+      {!tabDenied && page === 'people' && (
         <Card className="max-w-2xl p-5">
           <h2 className="mb-2 text-base font-semibold">People</h2>
           <ul className="space-y-2">
             {memberList.map((m) => (
-              <li key={m.username} className="flex items-center justify-between text-sm">
-                <a href={`#/${m.username}`}>{m.username}</a>
-                <span className="text-xs text-[#7d8590]">{timeAgo(m.created_at)}</span>
+              <li key={m.username} className="flex items-center justify-between gap-2 text-sm">
+                <span>
+                  <a href={`#/${m.username}`}>{m.username}</a>
+                  <span className="ml-2 text-xs text-[#7d8590]">{m.role ?? ''}{m.created_at ? ` · ${timeAgo(m.created_at)}` : ''}</span>
+                </span>
+                {me?.username === m.username ? (
+                  <Button variant="ghost" onClick={leaveOrg}>Leave</Button>
+                ) : canManage ? (
+                  <Button variant="ghost" onClick={() => void removeMember(m.username)}>Remove</Button>
+                ) : null}
               </li>
             ))}
             {memberList.length === 0 && <li className="text-sm text-[#7d8590]">No members yet.</li>}
           </ul>
-          <form onSubmit={inviteMember} className="mt-4 flex gap-2">
-            <Input placeholder="Username to invite" value={invite} onChange={(e) => setInvite(e.target.value)} required />
-            <Button type="submit">Invite member</Button>
-          </form>
+          {canManage && (
+            <form onSubmit={inviteMember} className="mt-4 flex gap-2">
+              <Input placeholder="Username to invite" value={invite} onChange={(e) => setInvite(e.target.value)} required />
+              <Button type="submit">Invite member</Button>
+            </form>
+          )}
         </Card>
       )}
-      {page === 'teams' && (
+      {!tabDenied && page === 'teams' && (
         <Card className="max-w-2xl p-5">
           <h2 className="mb-2 text-base font-semibold">Teams</h2>
           <ul className="space-y-2">
@@ -167,13 +212,15 @@ export function OrgPage({ org, page }: { org: string; page: string }) {
             ))}
             {teamList.length === 0 && <li className="text-sm text-[#7d8590]">No teams yet.</li>}
           </ul>
-          <form onSubmit={createTeam} className="mt-4 flex gap-2">
-            <Input placeholder="Team name" value={teamName} onChange={(e) => setTeamName(e.target.value)} required />
-            <Button type="submit">Create team</Button>
-          </form>
+          {canManage && (
+            <form onSubmit={createTeam} className="mt-4 flex gap-2">
+              <Input placeholder="Team name" value={teamName} onChange={(e) => setTeamName(e.target.value)} required />
+              <Button type="submit">Create team</Button>
+            </form>
+          )}
         </Card>
       )}
-      {page === 'audit' && (
+      {!tabDenied && page === 'audit' && (
         <Card className="p-4">
           <h2 className="mb-2 text-sm font-semibold">Audit log</h2>
           {audit.loading && <Loading />}
@@ -186,7 +233,7 @@ export function OrgPage({ org, page }: { org: string; page: string }) {
           </ul>
         </Card>
       )}
-      {page === 'settings' && <OrgSettings org={org} detail={o} />}
+      {!tabDenied && page === 'settings' && <OrgSettings org={org} detail={o} />}
     </div>
   );
 }

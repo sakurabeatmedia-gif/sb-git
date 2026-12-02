@@ -1,8 +1,11 @@
 // App shell: global header (logo, search, + New menu, notifications bell
 // with real unread count, avatar menu) + repo sidebar when inside a repo.
+// Ronde 4: header menampilkan Sign in / Sign up untuk anon (GitHub
+// parity) dan badge visibilitas repo dibaca dari data, bukan hardcode.
 import { useEffect, useState, type ReactNode } from 'react';
-import { api, getStoredUser, listOf, type Notification } from '../lib/api';
+import { api, getStoredUser, getToken, listOf, unwrapRepo, type Notification } from '../lib/api';
 import { navigate, repoUrl, type Route } from '../lib/router';
+import { useApi } from '../lib/hooks';
 import { Button } from './ui';
 
 function BellIcon() {
@@ -25,6 +28,8 @@ function Logo() {
 export function useUnreadCount(): number {
   const [count, setCount] = useState(0);
   useEffect(() => {
+    // Anon tidak punya notifikasi — jangan panggil endpoint sia-sia.
+    if (!getToken()) return;
     let alive = true;
     const load = () => {
       api<Record<string, unknown>>('/api/v1/notifications?unread=true')
@@ -51,6 +56,14 @@ export function Shell({
   const inRepo = route.name === 'repo';
   const repoOwner = inRepo ? route.owner : '';
   const repoName = inRepo ? route.repo : '';
+  // Badge visibilitas dibaca dari detail repo (bukan hardcode "Public"):
+  // repo privat anon tidak bisa dibaca jadi badge-nya hilang, bukan salah.
+  const repoDetail = useApi(
+    () => (inRepo ? api<Record<string, unknown>>(`/api/v1/repos/${encodeURIComponent(repoOwner)}/${encodeURIComponent(repoName)}`) : Promise.resolve(null)),
+    [inRepo, repoOwner, repoName],
+  );
+  const repoVisibility = unwrapRepo(repoDetail.data)?.visibility
+    ?? (unwrapRepo(repoDetail.data)?.private ? 'private' : undefined);
 
   const submitSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -72,6 +85,13 @@ export function Shell({
             />
           </form>
           <div className="ml-auto flex items-center gap-2">
+            {!user ? (
+              <>
+                <a href="#/login" className="rounded-md px-3 py-1.5 text-sm text-[#e6edf3] hover:bg-[#21262d]">Sign in</a>
+                <a href="#/signup" className="rounded-md border border-[#30363d] bg-[#21262d] px-3 py-1.5 text-sm text-[#e6edf3] hover:bg-[#30363d]">Sign up</a>
+              </>
+            ) : (
+              <>
             <div className="relative">
               <Button variant="ghost" onClick={() => setNewOpen((v) => !v)} aria-label="Create new">
                 <span className="text-lg leading-none">+</span>
@@ -132,6 +152,8 @@ export function Shell({
                 </div>
               )}
             </div>
+              </>
+            )}
           </div>
         </div>
       </header>
@@ -142,7 +164,11 @@ export function Shell({
             <a href={repoUrl(repoOwner, repoName)} className="text-lg font-semibold text-[#58a6ff]">
               {repoOwner} <span className="text-[#7d8590]">/</span> {repoName}
             </a>
-            <span className="rounded-full border border-[#30363d] px-2 py-0.5 text-xs text-[#7d8590]">Public</span>
+            {repoVisibility && (
+              <span className="rounded-full border border-[#30363d] px-2 py-0.5 text-xs text-[#7d8590]">
+                {repoVisibility === 'private' ? 'Private' : 'Public'}
+              </span>
+            )}
           </div>
         </div>
       )}
@@ -156,7 +182,7 @@ export function Shell({
   );
 }
 
-export function RepoTabs({ owner, repo, active, counts }: { owner: string; repo: string; active: string; counts?: { issues?: number; pulls?: number } }) {
+export function RepoTabs({ owner, repo, active, counts, canAdmin }: { owner: string; repo: string; active: string; counts?: { issues?: number; pulls?: number }; canAdmin?: boolean }) {
   const tabs = [
     { label: 'Code', href: repoUrl(owner, repo), key: 'code' },
     { label: 'Issues', href: repoUrl(owner, repo, 'issues'), key: 'issues', count: counts?.issues },
@@ -167,7 +193,9 @@ export function RepoTabs({ owner, repo, active, counts }: { owner: string; repo:
     { label: 'Discussions', href: repoUrl(owner, repo, 'discussions'), key: 'discussions' },
     { label: 'Security', href: repoUrl(owner, repo, 'security'), key: 'security' },
     { label: 'Insights', href: repoUrl(owner, repo, 'insights'), key: 'insights' },
-    { label: 'Settings', href: repoUrl(owner, repo, 'settings'), key: 'settings' },
+    // Tab baca tampil untuk semua orang (GitHub parity); Settings hanya
+    // untuk Admin repo — pembaca/anon tidak pernah melihatnya.
+    ...(canAdmin ? [{ label: 'Settings', href: repoUrl(owner, repo, 'settings'), key: 'settings' }] : []),
   ];
   return (
     <nav className="mb-4 flex gap-1 overflow-x-auto border-b border-[#30363d]">

@@ -1,26 +1,30 @@
 import { useState } from 'react';
-import { api, getStoredUser, listOf, repoFull, repoName, repoOwner, starCount, type Repo, type User } from '../lib/api';
+import { api, ApiError, getStoredUser, goLogin, listOf, repoFull, repoName, repoOwner, starCount, unwrap, type Repo, type User } from '../lib/api';
 import { useApi } from '../lib/hooks';
 import { Button, Card, Empty, ErrorBox, Loading, PageTitle, timeAgo } from '../components/ui';
 import { repoUrl } from '../lib/router';
+import { OrgPage } from './Orgs';
 
 export default function ProfilePage({ username, tab }: { username: string; tab: string }) {
   const me = getStoredUser();
   const [following, setFollowing] = useState<boolean | null>(null);
   const [msg, setMsg] = useState('');
-  const profile = useApi(() => api<User>(`/api/v1/users/${username}`), [username]);
+  const profile = useApi(() => api<Record<string, unknown>>(`/api/v1/users/${username}`), [username]);
   const repos = useApi(() => api<Record<string, unknown>>(`/api/v1/repos?owner=${encodeURIComponent(username)}&sort=updated`), [username]);
   const followers = useApi(() => api<Record<string, unknown>>(`/api/v1/users/${username}/followers`), [username]);
   const followingList = useApi(() => api<Record<string, unknown>>(`/api/v1/users/${username}/following`), [username]);
-  const stars = useApi(() => api<Record<string, unknown>>(`/api/v1/users/${username}/stars`), [username]);
   const pinnedRes = useApi(() => api<Record<string, unknown>>(`/api/v1/users/${username}/pinned`), [username]);
-  const u = profile.data;
+  // GET /users/:username mengembalikan {user, repos, starred, ...} — unwrap.
+  // (Tidak ada endpoint /users/:username/stars di backend; daftar star
+  // dibaca dari payload profil yang sama.)
+  const u = unwrap<User>(profile.data, 'user');
   const repoList = listOf<Repo>(repos.data);
   const pinnedList = listOf<Repo>(pinnedRes.data);
   const pinnedNames = new Set(pinnedList.map((r) => repoFull(r)));
   const isOwnProfile = me?.username === username;
 
   async function followToggle() {
+    if (!me) { goLogin(); return; }
     try {
       if (following) await api(`/api/v1/users/${username}/follow`, { method: 'DELETE' });
       else await api(`/api/v1/users/${username}/follow`, { method: 'POST' });
@@ -41,7 +45,15 @@ export default function ProfilePage({ username, tab }: { username: string; tab: 
   }
 
   if (profile.loading) return <Loading />;
-  if (profile.error) return <ErrorBox err={profile.error} onRetry={profile.reload} />;
+  if (profile.error) {
+    // /:name adalah profil user ATAU organisasi (GitHub parity): bila
+    // tidak ada user dengan nama itu, jatuhkan ke profil org sebelum
+    // menyatakan "not found". Tabrakan slug user/org ditangani backend.
+    if (profile.error instanceof ApiError && profile.error.status === 404) {
+      return <OrgFallback slug={username} />;
+    }
+    return <ErrorBox err={profile.error} onRetry={profile.reload} />;
+  }
   if (!u) return <Empty title="User not found" />;
 
   const tabs = [
@@ -108,13 +120,27 @@ export default function ProfilePage({ username, tab }: { username: string; tab: 
             </>
           )}
           {tab === 'repositories' && <RepoList repos={repoList} showPin={isOwnProfile} pinnedNames={pinnedNames} onTogglePin={togglePin} />}
-          {tab === 'stars' && <StarList data={stars.data} loading={stars.loading} error={stars.error} reload={stars.reload} />}
+          {tab === 'stars' && <StarList data={{ starred: (profile.data as { starred?: unknown } | null)?.starred ?? [] }} loading={profile.loading} error={null} reload={profile.reload} />}
           {tab === 'followers' && <UserList data={followers.data} loading={followers.loading} error={followers.error} reload={followers.reload} empty="No followers yet." />}
           {tab === 'following' && <UserList data={followingList.data} loading={followingList.loading} error={followingList.error} reload={followingList.reload} empty="Not following anyone yet." />}
         </div>
       </div>
     </div>
   );
+}
+
+/** Bila /:name bukan user, coba sebagai organisasi. */
+function OrgFallback({ slug }: { slug: string }) {
+  const org = useApi(() => api<Record<string, unknown>>(`/api/v1/orgs/${encodeURIComponent(slug)}`), [slug]);
+  if (org.loading) return <Loading />;
+  if (org.error) {
+    if (org.error instanceof ApiError && org.error.status === 404) {
+      return <Empty title="Not found" hint={`No user or organization named "${slug}".`} />;
+    }
+    return <ErrorBox err={org.error} onRetry={org.reload} />;
+  }
+  if (!org.data) return <Empty title="Not found" hint={`No user or organization named "${slug}".`} />;
+  return <OrgPage org={slug} page="overview" />;
 }
 
 function ContributionGraph({ username }: { username: string }) {

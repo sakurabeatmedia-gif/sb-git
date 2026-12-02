@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { api, listOf, type PullRequest } from '../lib/api';
+import { api, getStoredUser, goLogin, listOf, unwrap, type PullRequest } from '../lib/api';
 import { useApi } from '../lib/hooks';
-import { Button, Card, Empty, ErrorBox, Input, Loading, Markdown, PageTitle, Select, StateBadge, Textarea, timeAgo } from '../components/ui';
+import { Button, Card, Empty, ErrorBox, Input, Loading, Markdown, PageTitle, Select, SignInPrompt, StateBadge, Textarea, timeAgo } from '../components/ui';
 import { navigate } from '../lib/router';
 
 export function PullsPage({ owner, repo }: { owner: string; repo: string }) {
@@ -13,7 +13,11 @@ export function PullsPage({ owner, repo }: { owner: string; repo: string }) {
       <PageTitle
         title="Pull requests"
         subtitle={`${owner}/${repo}`}
-        actions={<Button variant="success" onClick={() => navigate(`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/new`)}>New pull request</Button>}
+        actions={<Button variant="success" onClick={() => {
+          const target = `#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/new`;
+          if (!getStoredUser()) { goLogin(target); return; }
+          navigate(target);
+        }}>New pull request</Button>}
       />
       <div className="mb-4 flex gap-2">
         <Select value={state} onChange={(e) => setState(e.target.value)} aria-label="State">
@@ -61,8 +65,10 @@ export function NewPullPage({ owner, repo }: { owner: string; repo: string }) {
     setBusy(true);
     setError('');
     try {
-      const r = await api<PullRequest>(`/api/v1/repos/${owner}/${repo}/pulls`, { body: { base, head, title, body, draft } });
-      navigate(`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${r.number}`);
+      const r = await api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/pulls`, { body: { base, head, title, body, draft } });
+      const created = unwrap<PullRequest>(r, 'pull');
+      if (!created?.number) throw new Error('Pull request created, but the server did not return its number.');
+      navigate(`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${created.number}`);
     } catch (err) { setError(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); }
   }
   return (
@@ -92,6 +98,7 @@ export function NewPullPage({ owner, repo }: { owner: string; repo: string }) {
 }
 
 export function PullDetailPage({ owner, repo, number }: { owner: string; repo: string; number: number }) {
+  const me = getStoredUser();
   const [tab, setTab] = useState<'conversation' | 'commits' | 'files'>('conversation');
   const [reviewBody, setReviewBody] = useState('');
   const [reviewState, setReviewState] = useState<'approve' | 'request_changes' | 'comment'>('comment');
@@ -99,8 +106,9 @@ export function PullDetailPage({ owner, repo, number }: { owner: string; repo: s
   const [mergeMethod, setMergeMethod] = useState<'merge' | 'squash' | 'rebase'>('merge');
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
-  const pr = useApi(() => api<PullRequest>(`/api/v1/repos/${owner}/${repo}/pulls/${number}`));
-  const p = pr.data;
+  const pr = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/pulls/${number}`));
+  // GET /pulls/:number mengembalikan {pull, diff, merge_blockers, comments} — unwrap.
+  const p = unwrap<PullRequest>(pr.data, 'pull');
 
   async function review(e: React.FormEvent) {
     e.preventDefault();
@@ -152,7 +160,7 @@ export function PullDetailPage({ owner, repo, number }: { owner: string; repo: s
       <PageTitle
         title={p.title}
         subtitle={`#${p.number} · ${p.state} · ${p.base ?? p.base_branch ?? ''} ← ${p.head ?? p.head_branch ?? ''} · opened ${timeAgo(p.created_at)} by ${p.author ?? ''}`}
-        actions={<>{p.state === 'open' ? <Button onClick={() => closeReopen('close')}>Close</Button> : <Button onClick={() => closeReopen('reopen')}>Reopen</Button>}<Button onClick={revert}>Revert</Button></>}
+        actions={me ? <>{p.state === 'open' ? <Button onClick={() => closeReopen('close')}>Close</Button> : <Button onClick={() => closeReopen('reopen')}>Reopen</Button>}<Button onClick={revert}>Revert</Button></> : undefined}
       />
       <div className="mb-4 flex gap-1 border-b border-[#30363d]">
         {(['conversation', 'commits', 'files'] as const).map((t) => (
@@ -175,27 +183,35 @@ export function PullDetailPage({ owner, repo, number }: { owner: string; repo: s
 
           <Card className="mt-4 p-4">
             <h3 className="mb-2 text-sm font-semibold">Submit a review</h3>
-            <form onSubmit={review} className="space-y-3">
-              <Select value={reviewState} onChange={(e) => setReviewState(e.target.value as typeof reviewState)}>
-                <option value="comment">Comment</option>
-                <option value="approve">Approve</option>
-                <option value="request_changes">Request changes</option>
-              </Select>
-              <Textarea value={reviewBody} onChange={(e) => setReviewBody(e.target.value)} rows={3} placeholder="Review comment…" />
-              <Button type="submit">Submit review</Button>
-            </form>
+            {me ? (
+              <form onSubmit={review} className="space-y-3">
+                <Select value={reviewState} onChange={(e) => setReviewState(e.target.value as typeof reviewState)}>
+                  <option value="comment">Comment</option>
+                  <option value="approve">Approve</option>
+                  <option value="request_changes">Request changes</option>
+                </Select>
+                <Textarea value={reviewBody} onChange={(e) => setReviewBody(e.target.value)} rows={3} placeholder="Review comment…" />
+                <Button type="submit">Submit review</Button>
+              </form>
+            ) : (
+              <SignInPrompt action="review this pull request" />
+            )}
           </Card>
 
           <Card className="mt-4 p-4">
             <h3 className="mb-2 text-sm font-semibold">Line comment</h3>
-            <form onSubmit={commentLine} className="space-y-3">
-              <div className="flex gap-2">
-                <Input placeholder="path/to/file.ts" value={lineComment.path} onChange={(e) => setLineComment({ ...lineComment, path: e.target.value })} required />
-                <Input placeholder="Line" value={lineComment.line} onChange={(e) => setLineComment({ ...lineComment, line: e.target.value })} required className="max-w-24" />
-              </div>
-              <Textarea value={lineComment.body} onChange={(e) => setLineComment({ ...lineComment, body: e.target.value })} rows={2} placeholder="Comment on this line…" required />
-              <Button type="submit">Add line comment</Button>
-            </form>
+            {me ? (
+              <form onSubmit={commentLine} className="space-y-3">
+                <div className="flex gap-2">
+                  <Input placeholder="path/to/file.ts" value={lineComment.path} onChange={(e) => setLineComment({ ...lineComment, path: e.target.value })} required />
+                  <Input placeholder="Line" value={lineComment.line} onChange={(e) => setLineComment({ ...lineComment, line: e.target.value })} required className="max-w-24" />
+                </div>
+                <Textarea value={lineComment.body} onChange={(e) => setLineComment({ ...lineComment, body: e.target.value })} rows={2} placeholder="Comment on this line…" required />
+                <Button type="submit">Add line comment</Button>
+              </form>
+            ) : (
+              <SignInPrompt action="comment on lines in this pull request" />
+            )}
           </Card>
           {msg && <p className="mt-3 text-sm text-[#7d8590]">{msg}</p>}
         </div>
@@ -209,21 +225,25 @@ export function PullDetailPage({ owner, repo, number }: { owner: string; repo: s
               <p className="mt-1 text-sm text-[#f85149]">Cannot merge: {blocked ?? 'merge conflicts or failing checks'}. Resolve conflicts first (see below).</p>
             )}
             {mergeable === true && <p className="mt-1 text-sm text-[#3fb950]">No conflicts. This branch can be merged.</p>}
-            <div className="mt-3 space-y-2">
-              <Select value={mergeMethod} onChange={(e) => setMergeMethod(e.target.value as typeof mergeMethod)} className="w-full">
-                <option value="merge">Create a merge commit</option>
-                <option value="squash">Squash and merge</option>
-                <option value="rebase">Rebase and merge</option>
-              </Select>
-              <Button variant="success" onClick={merge} disabled={busy || p.state !== 'open' || !!p.draft} className="w-full justify-center">
-                {busy ? 'Merging…' : 'Merge pull request'}
-              </Button>
-            </div>
+            {me ? (
+              <div className="mt-3 space-y-2">
+                <Select value={mergeMethod} onChange={(e) => setMergeMethod(e.target.value as typeof mergeMethod)} className="w-full">
+                  <option value="merge">Create a merge commit</option>
+                  <option value="squash">Squash and merge</option>
+                  <option value="rebase">Rebase and merge</option>
+                </Select>
+                <Button variant="success" onClick={merge} disabled={busy || p.state !== 'open' || !!p.draft} className="w-full justify-center">
+                  {busy ? 'Merging…' : 'Merge pull request'}
+                </Button>
+              </div>
+            ) : (
+              <div className="mt-3"><SignInPrompt action="merge this pull request" /></div>
+            )}
             <h4 className="mt-4 text-xs font-semibold uppercase tracking-wide text-[#7d8590]">Resolve simple conflicts</h4>
             <p className="mt-1 text-xs text-[#7d8590]">
               For simple competing-line conflicts, edit the conflicting files and submit them below. Complex conflicts must be resolved on the command line.
             </p>
-            <ResolveForm owner={owner} repo={repo} number={number} onDone={setMsg} />
+            {me && <ResolveForm owner={owner} repo={repo} number={number} onDone={setMsg} />}
           </Card>
         </div>
       </div>

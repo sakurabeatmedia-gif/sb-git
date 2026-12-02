@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { api, listOf, type Branch, type Commit, type Tag } from '../lib/api';
+import { api, commitDate, listOf, unwrap, type Branch, type Commit, type Tag } from '../lib/api';
 import { useApi } from '../lib/hooks';
 import { Button, Card, Empty, ErrorBox, Input, Loading, PageTitle, Select, timeAgo } from '../components/ui';
 
@@ -16,7 +16,8 @@ export function CommitsPage({ owner, repo, sha }: { owner: string; repo: string;
   const commits = listOf<Commit>(res.data);
 
   if (sha) {
-    const c = (res.data as Commit | null) ?? commits[0];
+    // GET /git/commits/:sha mengembalikan {commit, diff, stats} — unwrap.
+    const c = unwrap<Commit>(res.data, 'commit') ?? commits[0];
     return (
       <div>
         <PageTitle title={sha.slice(0, 7)} subtitle={`${owner}/${repo} — commit detail`} />
@@ -25,7 +26,7 @@ export function CommitsPage({ owner, repo, sha }: { owner: string; repo: string;
         {c && !res.loading && !res.error && (
           <Card className="p-4">
             <p className="font-semibold">{c.message}</p>
-            <p className="mt-1 text-sm text-[#7d8590]">{c.author_name ?? c.author ?? ''} · {timeAgo(c.date ?? c.committed_at)} · {c.sha}</p>
+            <p className="mt-1 text-sm text-[#7d8590]">{c.author_name ?? c.author ?? ''} · {timeAgo(commitDate(c))} · {c.sha}</p>
             {(c.additions !== undefined || c.deletions !== undefined) && (
               <p className="mt-1 text-sm"><span className="text-[#3fb950]">+{c.additions ?? 0}</span> <span className="text-[#f85149]">-{c.deletions ?? 0}</span></p>
             )}
@@ -58,7 +59,7 @@ export function CommitsPage({ owner, repo, sha }: { owner: string; repo: string;
           <Card key={c.sha} className="px-4 py-3">
             <a href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${c.sha}`} className="text-sm font-semibold">{c.message}</a>
             <p className="mt-0.5 text-xs text-[#7d8590]">
-              {c.author_name ?? c.author ?? ''} committed {timeAgo(c.date ?? c.committed_at)} · <code>{c.sha.slice(0, 7)}</code>
+              {c.author_name ?? c.author ?? ''} committed {timeAgo(commitDate(c))} · <code>{c.sha.slice(0, 7)}</code>
             </p>
           </Card>
         ))}

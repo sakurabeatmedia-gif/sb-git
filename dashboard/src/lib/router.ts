@@ -20,6 +20,7 @@ export type Route =
   | { name: 'pulls' }
   | { name: 'org'; org: string; page: string }
   | { name: 'orgsList' }
+  | { name: 'guide' }
   | { name: 'profile'; username: string; tab: string }
   | { name: 'repo'; owner: string; repo: string; tab: string; sub?: string };
 
@@ -53,6 +54,7 @@ export function parseRoute(hash: string): Route {
   }
   if (a === 'orgs') return { name: 'orgsList' };
   if (a === 'new-org') return { name: 'newOrg' };
+  if (a === 'guide') return { name: 'guide' };
   if (a && b) {
     // #/:owner/:repo[/tab[/sub...]]
     const tab = c ?? 'code';

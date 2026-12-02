@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api, listOf, type Repo } from '../lib/api';
+import { api, listOf, unwrapRepo, type Repo } from '../lib/api';
 import { useApi } from '../lib/hooks';
 import { Badge, Button, Card, ErrorBox, Input, Loading, PageTitle, Select, Textarea } from '../components/ui';
 import { navigate } from '../lib/router';
@@ -9,8 +9,9 @@ type Section = 'general' | 'access' | 'branches' | 'webhooks' | 'secrets' | 'act
 
 export default function RepoSettingsPage({ owner, repo, section }: { owner: string; repo: string; section?: string }) {
   const active = (section as Section) || 'general';
-  const detail = useApi(() => api<Repo>(`/api/v1/repos/${owner}/${repo}`));
-  const r = detail.data;
+  const detail = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}`));
+  // Detail repo terbungkus { repo: {...} } — unwrap dulu (lihat api.ts).
+  const r = unwrapRepo(detail.data);
   const tabs: { key: Section; label: string }[] = [
     { key: 'general', label: 'General' },
     { key: 'access', label: 'Access' },

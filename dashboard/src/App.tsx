@@ -1,6 +1,11 @@
 // SB Git dashboard — multi-page, hash-routed. Every page talks to the
 // real backend API; there is no mock data anywhere in this dashboard.
-import { useState } from 'react';
+//
+// Ronde 4: login wall total dicabut. Rute publik (home, explore, profil,
+// repo + semua tab bacanya, org, gists baca, search, guide) bisa dibuka
+// tanpa login — seperti GitHub, login hanya diminta saat aksi tulis
+// (buat repo, settings, notifikasi, star/fork/komentar, push).
+import { useEffect, useState } from 'react';
 import Login from './pages/Login';
 import Home from './pages/Home';
 import Repositories from './pages/Repositories';
@@ -26,8 +31,9 @@ import NotificationsPage from './pages/Notifications';
 import AccountSettingsPage from './pages/AccountSettings';
 import SearchPage, { GlobalIssuesPage, GlobalPullsPage } from './pages/Search';
 import { NewOrgPage, OrgPage, OrgsListPage } from './pages/Orgs';
+import GuideSection from './pages/Guide';
 import { RepoTabs, Shell } from './components/layout';
-import { clearSession, getToken, api, type Repo } from './lib/api';
+import { canAdminRole, clearSession, getStoredUser, getToken, repoViewerRole, unwrapRepo, api } from './lib/api';
 import { useHashRoute, type Route } from './lib/router';
 import { useApi } from './lib/hooks';
 import { Card } from './components/ui';
@@ -41,12 +47,45 @@ function NotFound({ route }: { route: Route }) {
   );
 }
 
+/**
+ * Rute yang memang butuh login. Semua rute lain terbuka untuk anon.
+ * Di dalam repo, hanya aksi tulis yang butuh auth: settings, buat
+ * issue/PR baru, buat/edit/hapus file, upload. Tab baca (code, issues,
+ * pulls, actions, projects, wiki, discussions, security, insights,
+ * releases, commits, branches, tags, compare, lihat file) terbuka.
+ */
+export function routeNeedsAuth(route: Route): boolean {
+  switch (route.name) {
+    case 'new':
+    case 'newOrg':
+    case 'notifications':
+    case 'settings':
+    case 'repositories':
+    case 'issues':
+    case 'pulls':
+      return true;
+    case 'repo': {
+      if (route.tab === 'settings' || route.tab === 'upload') return true;
+      if ((route.tab === 'issues' || route.tab === 'pulls') && route.sub === 'new') return true;
+      if (route.tab === 'file' || route.tab === 'blob') {
+        const mode = (route.sub ?? '').split('/')[0];
+        if (mode === 'new' || mode === 'edit' || mode === 'delete') return true;
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
 function RepoPage({ route }: { route: Extract<Route, { name: 'repo' }> }) {
   const { owner, repo, tab, sub } = route;
-  const detail = useApi(() => api<Repo>(`/api/v1/repos/${owner}/${repo}`), [owner, repo]);
-  const counts = detail.data
-    ? { issues: detail.data.open_issues ?? detail.data.open_issues_count, pulls: detail.data.open_prs ?? detail.data.open_prs_count }
+  const detail = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}`), [owner, repo]);
+  const r = unwrapRepo(detail.data);
+  const counts = r
+    ? { issues: r.open_issues ?? r.open_issues_count, pulls: r.open_prs ?? r.open_prs_count }
     : undefined;
+  const canAdmin = canAdminRole(repoViewerRole(detail.data, owner, getStoredUser()));
 
   let content: React.ReactNode = null;
   const fileQuery = new URLSearchParams(window.location.hash.split('?')[1] ?? '');
@@ -128,7 +167,7 @@ function RepoPage({ route }: { route: Extract<Route, { name: 'repo' }> }) {
 
   return (
     <>
-      <RepoTabs owner={owner} repo={repo} active={tab === 'file' || tab === 'blob' || tab === 'upload' ? 'code' : tab} counts={counts} />
+      <RepoTabs owner={owner} repo={repo} active={tab === 'file' || tab === 'blob' || tab === 'upload' ? 'code' : tab} counts={counts} canAdmin={canAdmin} />
       {content}
     </>
   );
@@ -138,16 +177,35 @@ export default function App() {
   const [authed, setAuthed] = useState<boolean>(() => getToken() !== null);
   const route = useHashRoute();
 
+  // Anon yang membuka langsung URL rute auth (mis. #/new): ingat tujuan
+  // supaya sesudah login kembali ke sana, bukan ke home.
+  useEffect(() => {
+    if (!authed && routeNeedsAuth(route)) {
+      try {
+        const hash = window.location.hash || '#/';
+        if (hash !== '#/login' && hash !== '#/signup') sessionStorage.setItem('sbgit_return_to', hash);
+      } catch { /* storage unavailable */ }
+    }
+  }, [authed, route]);
+
   function logout() {
     clearSession();
     setAuthed(false);
     window.location.hash = '#/login';
   }
 
-  if (!authed) {
-    return <Login mode={route.name === 'signup' ? 'signup' : 'login'} onLoggedIn={() => setAuthed(true)} />;
+  // Rute login/signup selalu menampilkan form login, apa pun statusnya.
+  // Rute yang butuh auth menampilkan form login bila belum masuk
+  // (dengan catatan "Sign in to continue"); sisanya dirender apa adanya.
+  if (route.name === 'login' || route.name === 'signup' || (!authed && routeNeedsAuth(route))) {
+    return (
+      <Login
+        mode={route.name === 'signup' ? 'signup' : 'login'}
+        onLoggedIn={() => setAuthed(true)}
+        notice={!authed && routeNeedsAuth(route) ? 'Sign in to continue to this page.' : undefined}
+      />
+    );
   }
-
 
   return (
     <Shell route={route} onLogout={logout}>
@@ -167,10 +225,9 @@ export default function App() {
           case 'pulls': return <GlobalPullsPage />;
           case 'org': return <OrgPage org={route.org} page={route.page} />;
           case 'orgsList': return <OrgsListPage />;
+          case 'guide': return <GuideSection />;
           case 'profile': return <ProfilePage username={route.username} tab={route.tab} />;
           case 'repo': return <RepoPage route={route} />;
-          case 'login':
-          case 'signup': return <Home />;
           default: return <NotFound route={route} />;
         }
       })()}
