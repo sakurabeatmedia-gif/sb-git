@@ -26,9 +26,16 @@ for n in 1 2 3 4 5; do
   echo
 done
 echo "================ RINGKASAN ================"
-for n in 1 2 3 4 5; do echo "uji #$n: ${R[$n]}"; done
+overall=0
+for n in 1 2 3 4 5; do echo "uji #$n: ${R[$n]}"; [ "${R[$n]}" = "LULUS" ] || overall=1; done
 echo
 echo "Aturan: satu uji GAGAL = jalurnya ditunda dan dilaporkan apa adanya."
 echo "Khusus uji #1: bila Host-rewrite gagal, jalur B (Cloudflare SaaS)"
 echo "DITUNDA, jalur C (maks 20 domain) jadi satu-satunya domain custom"
 echo "sementara, dan rencana keluar Railway dipercepat."
+echo
+echo "Uji logika lokal (tanpa kredensial, butuh backend lokal + DB uji):"
+echo "  bash scripts/go-no-go/test-local-host-resolution.sh"
+echo "  ./backend/node_modules/.bin/tsx scripts/go-no-go/test-local-provider-mocks.ts"
+[ "$overall" -eq 0 ] && echo "run-all: SEMUA LULUS" || echo "run-all: ADA UJI BELUM LULUS (exit 1)"
+exit $overall

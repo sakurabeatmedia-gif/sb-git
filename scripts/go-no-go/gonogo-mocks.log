@@ -1,0 +1,34 @@
+[domain-sync] no provider token configured — domain sync disabled
+PASS  M0 startDomainSync tanpa token -> null (sync nonaktif, bukan crash)
+PASS  #2-A create langsung berisi dnsRecords (1 record TXT)
+PASS  #2-A create langsung berisi verificationToken
+PASS  #2-A create normal hanya 1 panggilan GraphQL
+PASS  #2-B create minimal tetap mengembalikan dnsRecords (via query lanjutan)
+PASS  #2-B create minimal memakai 2 panggilan (create + customDomain)
+PASS  #2-C 429 -> RailwayApiError status 429 + retryAfter 120 dtk
+PASS  #2-D available=false + pesan 'already in use' tersampaikan
+PASS  #2-E cert FAILED -> status gagal
+PASS  #2-E pesan error provider verbatim (DNS validation failed + DNS_ERROR)
+PASS  #2-F DNS PENDING -> belum_terverifikasi
+PASS  #2-F DNS VALID + cert PENDING -> menunggu_sertifikat
+PASS  #2-F cert ISSUED -> aktif
+PASS  #5-A CF create status pending + ssl pending_validation
+PASS  #5-A CF create membawa TXT pre-validasi
+PASS  #5-A isActive=false saat masih pending
+PASS  #5-B status=active + ssl pending_validation -> menunggu_sertifikat (bukan aktif)
+PASS  #5-B isActive=false saat ssl belum active
+PASS  #5-C status=active + ssl=active -> aktif
+PASS  #5-C isActive=true hanya bila keduanya active
+PASS  #5-D errors[] -> gagal
+PASS  #5-D pesan error verbatim ('does not CNAME to this zone')
+PASS  #5-E ssl expired -> gagal + pesan kedaluwarsa
+PASS  #5-F getQuota 404 -> fallback total_count (used=37, allocated=100, hard_cap=50000)
+PASS  #5-G 401 -> CloudflareApiError 'Invalid access token'
+PASS  H1 parsePagesSubdomain slug strip-ganda (lastIndexOf, helper display)
+PASS  H2 parsePagesSubdomain tolak multi-level (a.b.pages...)
+PASS  H3 isAppHost: origin + git + localhost = app
+PASS  H4 isAppHost: custom/wildcard bukan app
+PASS  H5 siteNotFoundHtml escape XSS (<script> -> &lt;)
+
+Mock #2+#5: PASS=30 FAIL=0
+HASIL: SEMUA KASUS MOCK LULUS — logika provider lokal terbukti; uji live tetap butuh token.
