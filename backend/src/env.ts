@@ -79,18 +79,32 @@ export const config = {
   rateLimitAuth: Number(process.env.RATE_LIMIT_AUTH || 100),
   rateLimitGlobal: Number(process.env.RATE_LIMIT_GLOBAL || 300),
   // Git-over-SSH transport (src/ssh.ts, ronde 6 G-1). Default port
-  // 2222: port 22 butuh root/bind istimewa dan di Railway tidak
-  // terekspos — jalankan SSH di 2222 dan publikasikan lewat
-  // ssh://git@host:2222/owner/repo.git, atau set SSH_PORT=22 bila
-  // deployment memang mendengarkan di 22. SSH_ENABLED=false mematikan
-  // listener SSH saja (HTTP tetap jalan).
+  // 2222: port 22 needs a privileged bind. On Railway the SSH
+  // listener is NOT reachable on the public HTTPS domain or on port
+  // 22: expose it with a Railway TCP Proxy (service Settings →
+  // Networking → TCP Proxy, internal port 2222) and publish the proxy
+  // address here — SSH_PUBLIC_HOST=<proxy host, e.g.
+  // xxx.proxy.rlwy.net>, SSH_PUBLIC_PORT=<proxy port>. The dashboard
+  // then shows ssh://git@<public host>:<public port>/owner/repo.git.
+  // Locally both stay empty and the dashboard falls back to the page
+  // hostname + SSH_PORT. SSH_ENABLED=false disables only the SSH
+  // listener (HTTP keeps running).
   sshPort: Number(process.env.SSH_PORT || 2222),
   sshEnabled:
     process.env.SSH_ENABLED !== "false" && process.env.SSH_ENABLED !== "0",
+  // Public SSH address (Railway TCP Proxy, see comment above).
+  // SSH_PUBLIC_PORT=0 (default) means "same as SSH_PORT".
+  sshPublicHost: process.env.SSH_PUBLIC_HOST || "",
+  sshPublicPort: Number(process.env.SSH_PUBLIC_PORT || 0),
   // Host key SSH: SSH_HOST_KEY_PATH menunjuk file kunci (default
   // data/ssh/host_key, dibuat otomatis bila belum ada); SSH_HOST_KEY
   // berisi PEM kunci itu sendiri (untuk pinning antar-deploy tanpa
   // volume — ditulis ke SSH_HOST_KEY_PATH bila file belum ada).
+  // Untuk host key yang PERSISTEN di Railway, set SSH_HOST_KEY_PATH ke
+  // dalam volume, mis. /data/repos/.ssh/host_key — default
+  // data/ssh/host_key hidup di disk ephemeral dan hilang tiap deploy,
+  // sehingga fingerprint berubah dan klien melihat peringatan
+  // host-key-changed.
   sshHostKeyPath: process.env.SSH_HOST_KEY_PATH || "",
   sshHostKey: process.env.SSH_HOST_KEY || "",
   // TLS for the local HTTPS listener (3443). Real deployments terminate

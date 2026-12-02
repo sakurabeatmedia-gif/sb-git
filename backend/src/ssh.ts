@@ -40,7 +40,11 @@
  * with ssh-keygen). Pin it across deploys with SSH_HOST_KEY (PEM
  * content) or SSH_HOST_KEY_PATH — otherwise each fresh deploy (no
  * volume) generates a new host key and clients see a host-key-changed
- * warning, exactly as with any fresh sshd.
+ * warning, exactly as with any fresh sshd. For a persistent host key
+ * on Railway, point SSH_HOST_KEY_PATH inside the volume, e.g.
+ * `/data/repos/.ssh/host_key` (ensureHostKey creates the parent
+ * directory); never put a host key under plain `/data` outside the
+ * volume mount — it does not survive redeploys.
  */
 import * as crypto from "crypto";
 import * as fs from "fs";
@@ -71,10 +75,15 @@ export type SshInfo = {
   enabled: boolean;
   port: number | null;
   host_key_fingerprint: string | null;
+  /** Public address clients actually connect to (Railway TCP Proxy).
+   * Null/0 when unset — the dashboard then falls back to the page
+   * hostname + internal port. */
+  public_host: string | null;
+  public_port: number | null;
 };
 
 /** Live state for GET /api/v1/ssh/info (set by startSshServer). */
-const liveInfo: SshInfo = { enabled: false, port: null, host_key_fingerprint: null };
+const liveInfo: SshInfo = { enabled: false, port: null, host_key_fingerprint: null, public_host: null, public_port: null };
 
 /** Public info endpoint: host/port/fingerprint only — nothing sensitive. */
 export function registerSshInfoRoute(app: FastifyInstance): void {
@@ -82,6 +91,8 @@ export function registerSshInfoRoute(app: FastifyInstance): void {
     enabled: liveInfo.enabled,
     port: liveInfo.port,
     host_key_fingerprint: liveInfo.host_key_fingerprint,
+    public_host: liveInfo.public_host,
+    public_port: liveInfo.public_port,
     user: "git",
   }));
 }
@@ -373,10 +384,15 @@ export async function startSshServer(): Promise<SshInfo> {
   liveInfo.enabled = true;
   liveInfo.port = config.sshPort;
   liveInfo.host_key_fingerprint = fingerprint;
+  liveInfo.public_host = config.sshPublicHost || null;
+  liveInfo.public_port = config.sshPublicPort || config.sshPort;
   // eslint-disable-next-line no-console
   console.log(
     `[sbgit] SSH (git transport) listening on ${config.host}:${config.sshPort}` +
-      (fingerprint ? ` — host key ${fingerprint}` : ""),
+      (fingerprint ? ` — host key ${fingerprint}` : "") +
+      (config.sshPublicHost
+        ? ` — public ssh://git@${config.sshPublicHost}:${config.sshPublicPort || config.sshPort}`
+        : ""),
   );
   return liveInfo;
 }

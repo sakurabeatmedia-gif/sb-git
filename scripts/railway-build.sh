@@ -41,6 +41,20 @@ if ! command -v git >/dev/null 2>&1; then
 fi
 echo "[railway-build] git $(git --version)"
 
+# The SSH transport generates its host key with `ssh-keygen`
+# (backend/src/ssh.ts, ensureHostKey). Railway's Nixpacks image ships
+# neither ssh-keygen nor openssh, so install the client package the
+# same way as `git` above — otherwise the SSH server fails to start
+# with "could not generate SSH host key (ssh-keygen failed)".
+if ! command -v ssh-keygen >/dev/null 2>&1; then
+  echo "[railway-build] ssh-keygen binary missing — trying apt-get install openssh-client ..."
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get update -qq && apt-get install -y -qq openssh-client
+  fi
+  command -v ssh-keygen >/dev/null 2>&1 || { echo "[railway-build] ERROR: ssh-keygen binary is required at runtime (SSH host key generation) and could not be installed" >&2; exit 1; }
+fi
+echo "[railway-build] ssh-keygen $(command -v ssh-keygen)"
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT/backend"
 npm ci --include=dev

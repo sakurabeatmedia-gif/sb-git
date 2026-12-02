@@ -97,9 +97,25 @@ Git-over-SSH is implemented (round 6, G-1): clone/fetch/push with
 when the server's SSH port is not 22), authenticating with an SSH key
 stored in Settings → SSH keys (or a repo deploy key). The SSH server
 listens on `SSH_PORT` (default 2222); `GET /api/v1/ssh/info` reports
-whether it is up, its port, and its host-key fingerprint. Public repos
-are readable by any registered key; private repos answer "not found"
-to keys without read access, exactly like the HTTPS transport.
+whether it is up, its port, its public host/port, and its host-key
+fingerprint. Public repos are readable by any registered key; private
+repos answer "not found" to keys without read access, exactly like the
+HTTPS transport.
+
+On Railway the SSH listener is **not** reachable on the public HTTPS
+domain (`git.sbmedia.my.id`) or on port 22 — expose it with a Railway
+TCP Proxy (service Settings → Networking → TCP Proxy, internal port
+2222) and publish the proxy address with `SSH_PUBLIC_HOST` (proxy
+hostname, e.g. `xxx.proxy.rlwy.net`) and `SSH_PUBLIC_PORT` (proxy
+port). The dashboard then shows
+`ssh://git@<proxy-host>:<proxy-port>/owner/repo.git`. Pin the host key
+across redeploys with `SSH_HOST_KEY_PATH` pointing inside the volume,
+e.g. `/data/repos/.ssh/host_key` (the default `data/ssh/host_key` is
+ephemeral and a new key is generated on every redeploy, so clients see
+a host-key-changed warning). The build script installs `ssh-keygen`
+(`openssh-client`) automatically — Railway's Nixpacks image does not
+ship it. Do not use a custom domain for SSH: Railway TCP Proxy ports
+cannot be reached through a custom domain's port 22/2222.
 
 ## Features and status
 
@@ -150,6 +166,11 @@ Railway trial needs no bank card (free trial credit). The general shape:
      `openssl rand -hex 32`), `REPOS_DIR` (a persistent volume mounted
      at e.g. `/data/repos`), `PUBLIC_URL` (the public domain), and
      `SBGIT_ADMIN_EMAIL` / `SBGIT_ADMIN_PASSWORD` for the first seed run.
+     For SSH: set `SSH_HOST_KEY_PATH=/data/repos/.ssh/host_key` (host key
+     persists on the volume), then add a TCP Proxy (service Settings →
+     Networking → TCP Proxy, internal port 2222) and set
+     `SSH_PUBLIC_HOST` / `SSH_PUBLIC_PORT` to the proxy hostname/port
+     Railway gives you — see "Git-over-SSH" above.
      Add a Volume mounted at the `REPOS_DIR` path — without it, bare
      repos are lost on redeploy. Auto-deploy does not reliably trigger
      for new commits (same as ForgeBase); trigger redeploys manually
@@ -180,5 +201,7 @@ be pushed.
   bundled. These limits are also stated in the UI where they apply.
   (Git-over-SSH used to be on this list; it is implemented since
   round 6 — see "Git-over-SSH" above. The SSH listener defaults to
-  port 2222; set `SSH_PORT=22` when the deployment listens on 22, and
-  pin the host key across deploys with `SSH_HOST_KEY`.)
+  port 2222; on Railway expose it with a TCP Proxy and set
+  `SSH_PUBLIC_HOST`/`SSH_PUBLIC_PORT`, and pin the host key across
+  deploys with `SSH_HOST_KEY_PATH` inside the volume — never with
+  `SSH_PORT=22`, which is not reachable on Railway.)

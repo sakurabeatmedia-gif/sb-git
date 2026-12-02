@@ -121,9 +121,19 @@ export default function RepoCode({ owner, repo, canAdminProbe }: { owner: string
   const sshEnabled = sshInfo.data?.enabled === true;
   const sshPort = typeof sshInfo.data?.port === 'number' ? (sshInfo.data.port as number) : null;
   const sshFingerprint = typeof sshInfo.data?.host_key_fingerprint === 'string' ? (sshInfo.data.host_key_fingerprint as string) : '';
-  const sshUrl = sshEnabled && sshPort !== null && sshPort !== 22
-    ? `ssh://git@${hostname}:${sshPort}/${owner}/${repo}.git`
-    : `git@${hostname}:${owner}/${repo}.git`;
+  // Alamat publik SSH (Railway TCP Proxy): bila terisi, klien harus
+  // memakai host+port proxy itu — hostname halaman + port internal
+  // (git.sbmedia.my.id:2222) TIDAK bisa dijangkau. Bila kosong,
+  // fallback ke hostname halaman + port internal (perilaku lokal).
+  const sshPublicHost = typeof sshInfo.data?.public_host === 'string' && sshInfo.data.public_host ? (sshInfo.data.public_host as string) : '';
+  const sshPublicPort = typeof sshInfo.data?.public_port === 'number' ? (sshInfo.data.public_port as number) : null;
+  const sshUrl = !sshEnabled
+    ? ''
+    : sshPublicHost && sshPublicPort !== null
+      ? `ssh://git@${sshPublicHost}:${sshPublicPort}/${owner}/${repo}.git`
+      : sshPort !== null && sshPort !== 22
+        ? `ssh://git@${hostname}:${sshPort}/${owner}/${repo}.git`
+        : `git@${hostname}:${owner}/${repo}.git`;
   const cliCommand = `gh repo clone ${owner}/${repo}`;
   const zipUrl = `/api/v1/repos/${owner}/${repo}/archive/${encodeURIComponent(currentRef)}.zip`;
   const langs = r ? languageRows(r) : [];
@@ -191,13 +201,18 @@ export default function RepoCode({ owner, repo, canAdminProbe }: { owner: string
   if (!r) return <Empty title="Repository not found" />;
 
   const crumbs = path ? path.split('/').filter(Boolean) : [];
-  const cloneCommand = codeTab === 'https' ? `git clone ${httpsUrl}` : codeTab === 'ssh' ? `git clone ${sshUrl}` : cliCommand;
+  // Tab SSH disembunyikan bila transport SSH mati — jangan pernah
+  // menawarkan perintah `git clone git@...` yang tidak bisa jalan.
+  const codeTabs = sshEnabled ? (['https', 'ssh', 'cli'] as const) : (['https', 'cli'] as const);
+  const cloneCommand = codeTab === 'https' ? `git clone ${httpsUrl}` : codeTab === 'ssh' ? (sshUrl ? `git clone ${sshUrl}` : '') : cliCommand;
   const cloneNote = codeTab === 'ssh'
     ? (!sshEnabled
       ? 'SSH transport is not available on this SB Git server.'
-      : sshPort !== null && sshPort !== 22
-        ? `Clone & push with SSH on port ${sshPort} — add your SSH key in Settings → SSH keys first.`
-        : 'Clone & push with SSH — add your SSH key in Settings → SSH keys first.')
+      : sshPublicHost && sshPublicPort !== null
+        ? `Clone & push with SSH via ${sshPublicHost}:${sshPublicPort} — add your SSH key in Settings → SSH keys first.`
+        : sshPort !== null && sshPort !== 22
+          ? `Clone & push with SSH on port ${sshPort} — add your SSH key in Settings → SSH keys first.`
+          : 'Clone & push with SSH — add your SSH key in Settings → SSH keys first.')
     : codeTab === 'cli'
       ? 'Requires the GitHub CLI (gh) — it works against any git remote once configured.'
       : 'Clone & push with HTTPS + personal access token.';
@@ -246,7 +261,7 @@ export default function RepoCode({ owner, repo, canAdminProbe }: { owner: string
             {codeOpen && (
               <div className="absolute left-0 z-20 mt-1 w-80 max-w-[90vw] overflow-hidden rounded-md border border-[#30363d] bg-[#161b22] shadow-lg">
                 <div className="flex border-b border-[#30363d]">
-                  {(['https', 'ssh', 'cli'] as const).map((t) => (
+                  {codeTabs.map((t) => (
                     <button
                       key={t}
                       type="button"
@@ -257,10 +272,12 @@ export default function RepoCode({ owner, repo, canAdminProbe }: { owner: string
                 </div>
                 <div className="p-3">
                   <p className="mb-2 text-xs text-[#7d8590]">{cloneNote}</p>
-                  <div className="flex gap-1">
-                    <code className="min-w-0 flex-1 truncate rounded border border-[#30363d] bg-[#0d1117] px-2 py-1 text-xs">{cloneCommand}</code>
-                    <Button onClick={() => copy('code', cloneCommand)}>{copied === 'code' ? 'Copied' : 'Copy'}</Button>
-                  </div>
+                  {cloneCommand ? (
+                    <div className="flex gap-1">
+                      <code className="min-w-0 flex-1 truncate rounded border border-[#30363d] bg-[#0d1117] px-2 py-1 text-xs">{cloneCommand}</code>
+                      <Button onClick={() => copy('code', cloneCommand)}>{copied === 'code' ? 'Copied' : 'Copy'}</Button>
+                    </div>
+                  ) : null}
                   {codeTab === 'ssh' && sshFingerprint && (
                     <p className="mt-2 break-all text-xs text-[#7d8590]">Host key: <code>{sshFingerprint}</code></p>
                   )}

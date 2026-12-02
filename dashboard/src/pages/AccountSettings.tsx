@@ -384,12 +384,17 @@ function SshSection() {
   const sshEnabled = sshInfo.data?.enabled === true;
   const sshPort = typeof sshInfo.data?.port === 'number' ? (sshInfo.data.port as number) : null;
   const sshFingerprint = typeof sshInfo.data?.host_key_fingerprint === 'string' ? (sshInfo.data.host_key_fingerprint as string) : '';
-  const sshHost = window.location.hostname;
-  const sshExample = sshEnabled && sshPort !== null && sshPort !== 22
-    ? `ssh://git@${sshHost}:${sshPort}/username/repo.git`
+  // Alamat publik SSH (Railway TCP Proxy) bila terisi; fallback ke
+  // hostname halaman + port internal (perilaku lokal).
+  const sshPublicHost = typeof sshInfo.data?.public_host === 'string' && sshInfo.data.public_host ? (sshInfo.data.public_host as string) : '';
+  const sshPublicPort = typeof sshInfo.data?.public_port === 'number' ? (sshInfo.data.public_port as number) : null;
+  const sshHost = sshPublicHost || window.location.hostname;
+  const sshPortForUrl = sshPublicPort ?? sshPort;
+  const sshExample = sshEnabled && sshPortForUrl !== null && sshPortForUrl !== 22
+    ? `ssh://git@${sshHost}:${sshPortForUrl}/username/repo.git`
     : `git@${sshHost}:username/repo.git`;
-  const sshTestCommand = sshEnabled && sshPort !== null && sshPort !== 22
-    ? `ssh -T git@${sshHost} -p ${sshPort}`
+  const sshTestCommand = sshEnabled && sshPortForUrl !== null && sshPortForUrl !== 22
+    ? `ssh -T git@${sshHost} -p ${sshPortForUrl}`
     : `ssh -T git@${sshHost}`;
   async function add(e: React.FormEvent) {
     e.preventDefault();
