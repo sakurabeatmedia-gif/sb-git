@@ -37,7 +37,10 @@ async function main(): Promise<number> {
   const gitDir = path.isAbsolute(gitDirRaw)
     ? gitDirRaw
     : path.resolve(process.cwd(), gitDirRaw);
-  // Derive owner/repo from "<repos>/<owner>/<repo>.git".
+  // Derive owner/repo from "<repos>/<owner>/<repo>.git" (personal) or
+  // "<repos>/orgs/<org>/<repo>.git" (org, skema item 4 ronde 3): dua
+  // segmen terakhir selalu <owner>/<repo>, jadi derivasi ini benar
+  // untuk kedua layout.
   const repoBase = gitDir.replace(/\.git$/, "");
   const repoName = repoBase.split("/").pop() || "";
   const ownerName = repoBase.split("/").slice(-2, -1)[0] || "";

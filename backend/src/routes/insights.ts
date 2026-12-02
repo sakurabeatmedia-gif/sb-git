@@ -42,7 +42,7 @@ export function registerInsightsRoutes(app: FastifyInstance): void {
     const closedIssues = await q(`SELECT count(*)::int AS c FROM issues WHERE repo_id=$1 AND closed_at >= ${since}`);
     const openedPrs = await q(`SELECT count(*)::int AS c FROM prs WHERE repo_id=$1 AND created_at >= ${since}`);
     const mergedPrs = await q(`SELECT count(*)::int AS c FROM prs WHERE repo_id=$1 AND merged_at >= ${since}`);
-    const bare = repoBarePath(repo.owner_name, repo.name);
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
     let commits = 0;
     try {
       const { stdout } = await git(["rev-list", "--count", "--since=7 days ago", "HEAD"], bare);
@@ -59,7 +59,7 @@ export function registerInsightsRoutes(app: FastifyInstance): void {
   app.get(`${base}/contributors`, async (req) => {
     const p = req.params as { owner: string; repo: string };
     const { repo } = await requireRepoRead(req, p.owner, p.repo);
-    const bare = repoBarePath(repo.owner_name, repo.name);
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
     const { stdout } = await git(["log", "--format=%an%x00%ae%x00%at", "HEAD"], bare).catch(() => ({ stdout: "", stderr: "" }));
     const map = new Map<string, { name: string; email: string; commits: number; last_commit: string }>();
     for (const line of stdout.split("\n").filter(Boolean)) {
@@ -79,7 +79,7 @@ export function registerInsightsRoutes(app: FastifyInstance): void {
     const { repo } = await requireRepoRead(req, p.owner, p.repo);
     const q = req.query as { weeks?: string };
     const weeks = Math.min(Math.max(Number(q.weeks) || 52, 1), 104);
-    const bare = repoBarePath(repo.owner_name, repo.name);
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
     const { stdout } = await git(["log", "--format=%at", `--since=${weeks} weeks ago`, "HEAD"], bare).catch(() => ({ stdout: "", stderr: "" }));
     const now = Date.now();
     const buckets = new Array<number>(weeks).fill(0);
@@ -102,7 +102,7 @@ export function registerInsightsRoutes(app: FastifyInstance): void {
     const { repo } = await requireRepoRead(req, p.owner, p.repo);
     const q = req.query as { weeks?: string };
     const weeks = Math.min(Math.max(Number(q.weeks) || 52, 1), 104);
-    const bare = repoBarePath(repo.owner_name, repo.name);
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
     const { stdout } = await git(["log", "--format=COMMIT %at", "--numstat", `--since=${weeks} weeks ago`, "HEAD"], bare).catch(() => ({ stdout: "", stderr: "" }));
     const now = Date.now();
     const buckets = Array.from({ length: weeks }, () => ({ additions: 0, deletions: 0 }));
@@ -167,7 +167,7 @@ export function registerInsightsRoutes(app: FastifyInstance): void {
         WHERE r.forked_from = $1 ORDER BY r.created_at`,
       [repo.id],
     ).catch(() => ({ rows: [] }));
-    const bare = repoBarePath(repo.owner_name, repo.name);
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
     let commits = 0;
     try {
       const { stdout } = await git(["rev-list", "--count", "HEAD"], bare);
@@ -184,7 +184,7 @@ export function registerInsightsRoutes(app: FastifyInstance): void {
   app.get(`${base}/community`, async (req) => {
     const p = req.params as { owner: string; repo: string };
     const { repo } = await requireRepoRead(req, p.owner, p.repo);
-    const bare = repoBarePath(repo.owner_name, repo.name);
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
     const ref = `refs/heads/${repo.default_branch}`;
     const checks: { name: string; present: boolean; path: string | null }[] = [];
     const candidates: [string, string[]][] = [

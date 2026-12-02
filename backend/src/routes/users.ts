@@ -96,11 +96,15 @@ export function registerUserRoutes(app: FastifyInstance): void {
     if (!user) return reply.code(404).send({ error: "User not found" });
 
     const reposR = await pool.query(
-      `SELECT r.*, u.username AS owner_username,
+      // owner_username = slug org untuk repo org (bukan username pembuat):
+      // sebelum ini kontribusi commit repo org tidak pernah terhitung
+      // karena repoDiskPath() dipanggil dengan nama pembuat.
+      `SELECT r.*, COALESCE(o.slug, u.username) AS owner_username,
               (SELECT COUNT(*)::int FROM stars s WHERE s.repo_id=r.id) AS stars,
               (SELECT COUNT(*)::int FROM repos f WHERE f.forked_from=r.id) AS forks,
               (SELECT COUNT(*)::int FROM watches w WHERE w.repo_id=r.id) AS watchers
        FROM repos r JOIN users u ON u.id=r.owner_id
+       LEFT JOIN orgs o ON o.id=r.org_id
        WHERE r.owner_id=$1
          AND (r.visibility='public' OR r.owner_id=$2 OR $3::boolean)
        ORDER BY r.updated_at DESC`,
@@ -144,7 +148,7 @@ export function registerUserRoutes(app: FastifyInstance): void {
     let totalCommits = 0;
     const fs = await import("fs");
     for (const r of reposR.rows.slice(0, 50)) {
-      const barePath = repoDiskPath(r.owner_username, r.name);
+      const barePath = repoDiskPath(r.owner_username, r.name, !!r.org_id);
       if (!fs.existsSync(barePath)) continue;
       const logR = await runOk("git", [
         "--git-dir", barePath, "log", "--all",

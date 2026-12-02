@@ -1,8 +1,9 @@
+import * as path from "path";
 import { spawn } from "child_process";
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { pool } from "../db";
 import { config } from "../env";
-import { gitServerConfigParams } from "../git";
+import { gitServerConfigParams, resolveRepoDiskPath } from "../git";
 import {
   DbUser,
   authenticate,
@@ -116,12 +117,22 @@ export function registerGitRoutes(app: FastifyInstance): void {
       Buffer.isBuffer(req.body) ? (req.body as Buffer) : undefined;
     const rawUrl = req.raw.url || "";
     const queryString = rawUrl.includes("?") ? rawUrl.split("?").slice(1).join("?") : "";
+    // PATH_INFO diterjemahkan ke path disk SEBENARNYA (Tim SB Git
+    // Lanjutan, ronde 3, item 4): repo org hidup di
+    // <reposDir>/orgs/<org>/<repo>.git, jadi http-backend tidak boleh
+    // diberi path URL mentah (/<owner>/<repo>.git) — ia akan mencari
+    // di lokasi personal. resolveRepoDiskPath() juga menangani repo org
+    // lama yang masih di path lama (fallback).
+    const diskRel = path
+      .relative(config.reposDir, resolveRepoDiskPath(owner, repoName, !!repo.org_id))
+      .split(path.sep)
+      .join("/");
     const pathInfo =
       kind === "info-refs"
-        ? `/${owner}/${repoName}.git/info/refs`
+        ? `/${diskRel}/info/refs`
         : kind === "upload-pack"
-          ? `/${owner}/${repoName}.git/git-upload-pack`
-          : `/${owner}/${repoName}.git/git-receive-pack`;
+          ? `/${diskRel}/git-upload-pack`
+          : `/${diskRel}/git-receive-pack`;
 
     const child = spawn("git", ["http-backend"], {
       env: {

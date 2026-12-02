@@ -192,8 +192,28 @@ export interface RepoRow {
   owner_name: string; // username or org slug
 }
 
-export function repoBarePath(ownerName: string, repoName: string): string {
-  return path.join(config.reposDir, ownerName, `${repoName}.git`);
+/**
+ * Disk layout bare repo (Tim SB Git Lanjutan, ronde 3, item 4) —
+ * cermin dari src/git.ts (file ini sengaja tidak mengimpor git.ts).
+ *
+ *   personal: <reposDir>/<owner>/<repo>.git
+ *   org:      <reposDir>/orgs/<org>/<repo>.git
+ *
+ * Kompatibilitas mundur: repo org yang SUDAH ADA di live masih di path
+ * lama. repoBarePath() di bawah adalah varian resolving: path baru
+ * diutamakan, bila tidak ada, fallback ke path lama; bila keduanya
+ * tidak ada, kembalikan path baru (target pembuatan). Tidak ada migrasi
+ * otomatis massal — repo lama pindah ke skema baru secara malas saat
+ * di-transfer (rename) atau dihapus-dibuat ulang.
+ */
+export const ORG_REPOS_SUBDIR = "orgs";
+
+export function repoBarePath(ownerName: string, repoName: string, isOrg = false): string {
+  if (!isOrg) return path.join(config.reposDir, ownerName, `${repoName}.git`);
+  const next = path.join(config.reposDir, ORG_REPOS_SUBDIR, ownerName, `${repoName}.git`);
+  if (fs.existsSync(next)) return next;
+  const legacy = path.join(config.reposDir, ownerName, `${repoName}.git`);
+  return fs.existsSync(legacy) ? legacy : next;
 }
 
 export async function resolveRepo(owner: string, name: string): Promise<RepoRow> {

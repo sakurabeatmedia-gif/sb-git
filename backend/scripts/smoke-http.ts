@@ -20,7 +20,9 @@
  *   4. Host origin TANPA secret -> alur dashboard (BUKAN Pages 404):
  *      membuktikan gerbang secret membedakan kedua kasus di atas.
  *   5. Host aplikasi -> dashboard (bukan Pages 404).
- *   6. GET daftar domain repo tak ada -> 404 Repository not found.
+ *   6. GET daftar domain repo tak ada -> 404 "repository not found:
+ *      nope/nope" (pola case-insensitive; format aktual huruf kecil
+ *      + suffix sejak access-fix 58934932).
  *   7. Alias base /domains berperilaku sama dengan /settings/domains.
  *   8. GET /health -> 200 { ok, db: true }.
  *   9. Matriks oracle repo privat 3x3 (Tim SB Git Lanjutan, 3a):
@@ -222,18 +224,23 @@ async function main(): Promise<void> {
   );
 
   // 6. Daftar domain repo tak ada -> 404 Repository not found.
+  // Format aktual (sejak access-fix 58934932): "repository not found:
+  // <owner>/<repo>" huruf kecil + suffix — cek POLA (case-insensitive),
+  // bukan string kapital yang sudah kedaluwarsa (Tim SB Git Lanjutan,
+  // ronde 3, item 6).
+  const repoNotFound = (body: string): boolean => /repository not found/i.test(body);
   r = await app.inject({ method: "GET", url: "/api/v1/repos/nope/nope/settings/domains" });
   check(
-    "GET settings/domains repo tak ada -> 404 Repository not found",
-    r.statusCode === 404 && r.body.includes("Repository not found"),
+    "GET settings/domains repo tak ada -> 404 repository not found: nope/nope",
+    r.statusCode === 404 && repoNotFound(r.body) && r.body.includes("nope/nope"),
     `status=${r.statusCode} body=${r.body.slice(0, 120)}`,
   );
 
   // 7. Alias base /domains berperilaku sama.
   r = await app.inject({ method: "GET", url: "/api/v1/repos/nope/nope/domains" });
   check(
-    "GET /domains (alias) repo tak ada -> 404 Repository not found",
-    r.statusCode === 404 && r.body.includes("Repository not found"),
+    "GET /domains (alias) repo tak ada -> 404 repository not found: nope/nope",
+    r.statusCode === 404 && repoNotFound(r.body) && r.body.includes("nope/nope"),
     `status=${r.statusCode} body=${r.body.slice(0, 120)}`,
   );
 

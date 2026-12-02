@@ -7,7 +7,7 @@
  * saat modul pertama kali diimpor (dan menolak start tanpa
  * ADMIN_JWT_SECRET kecuali ALLOW_INSECURE_DEFAULTS=true).
  *
- * Menguji: normalizeHostname, isApex, parsePagesSubdomain, toUiStatus,
+ * Menguji: normalizeHostname, isApex, toUiStatus,
  * buildVerification, effectiveHostname (termasuk gerbang secret),
  * isAppHost, siteNotFoundHtml (escaping).
  * resolvePagesRepo TIDAK diuji di sini (butuh DB) — lihat smoke-http.ts.
@@ -62,20 +62,16 @@ check("www.toko-x.com bukan apex", routes.isApex("www.toko-x.com"), false);
 check("a.b.co.id bukan apex", routes.isApex("a.b.co.id"), false);
 check("b.co.id apex", routes.isApex("b.co.id"), true);
 
-console.log("== parsePagesSubdomain (helper murni; routing memakai SQL, lihat D4) ==");
-check(
-  "slug sederhana",
-  host.parsePagesSubdomain("fikri-sbmediawebsite.pages.sbmedia.my.id"),
-  { owner: "fikri", repo: "sbmediawebsite" },
-);
-check(
-  "slug ber-strip: lastIndexOf (AMBIGU — routing SQL yang menentukan)",
-  host.parsePagesSubdomain("fikri-sbmedia-sbmedia-website.pages.sbmedia.my.id"),
-  { owner: "fikri-sbmedia-sbmedia", repo: "website" },
-);
-check("bukan suffix pages", host.parsePagesSubdomain("toko-x.com"), null);
-check("slug dua level ditolak", host.parsePagesSubdomain("a.b.pages.sbmedia.my.id"), null);
-check("apex pages saja ditolak", host.parsePagesSubdomain("pages.sbmedia.my.id"), null);
+// parsePagesSubdomain DIHAPUS (lihat D4 di src/domains/host.ts): slug
+// "<owner>-<repo>" tidak bisa dipecah kembali menjadi owner/repo —
+// lastIndexOf("-") ambigu bila owner/repo mengandung strip (mis.
+// "fikri-sbmedia-sbmedia-website" bisa dibaca owner "fikri-sbmedia" +
+// repo "sbmedia-website" atau owner "fikri-sbmedia-sbmedia" + repo
+// "website"). Routing memakai pencocokan slug eksak di SQL
+// (resolvePagesRepo, butuh DB — lihat smoke-http.ts), dan siapa pun yang
+// butuh owner/repo harus memakai data eksplisit dari objek repo
+// (owner_username + name), bukan menebak dari slug. Jadi tidak ada lagi
+// yang diuji di sini untuk pemecahan slug.
 
 console.log("== toUiStatus (DB Indonesia -> kosakata dashboard) ==");
 check("aktif -> active", routes.toUiStatus("aktif"), "active");

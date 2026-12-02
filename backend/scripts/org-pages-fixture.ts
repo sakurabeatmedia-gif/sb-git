@@ -21,10 +21,11 @@
  *     `acme-<sfx>` + repo org publik `web`: keduanya menghasilkan
  *     slug Pages yang sama (`acme-<sfx>-web`) — tabrakan lintas
  *     cabang, resolve harus 404 + log `[pages] ambiguous Pages slug`.
- *     CATATAN: keduanya berbagi path disk `acme-<sfx>/web.git`
- *     (owner_username sama) — tabrakan disk di luar scope 3c; yang
- *     diuji hanya resolve slug -> 404, jadi gh-pages cukup dipublish
- *     sekali ke path itu.
+ *     Sejak pemisahan path disk (Tim SB Git Lanjutan, ronde 3, item
+ *     4) keduanya TIDAK LAGI berbagi direktori: personal di
+ *     `<reposDir>/acme-<sfx>/web.git`, org di
+ *     `<reposDir>/orgs/acme-<sfx>/web.git`; gh-pages dipublish ke
+ *     masing-masing path (sebelumnya satu path dipakai bersama).
  *   - baris custom_domains `orgsite-<sfx>.example.test` status aktif
  *     (provider cloudflare) menunjuk repo org `site` — custom domain
  *     repo org tetap jalan (cabang custom-domain tidak berubah).
@@ -128,9 +129,13 @@ export async function setupOrgPagesFixture(
   r = await post(`/api/v1/orgs/${acme}/repos`, creatorToken, { name: "web", visibility: "public" });
   if (r.statusCode !== 200) throw fail("buat repo org acme/web", r);
 
-  publishGhPages(path.join(reposDir, org, "site.git"), `ORG SITE ${org}/site`);
+  // Repo org di bawah orgs/ (skema item 4, ronde 3); repo personal
+  // tetap di path lama. Keduanya dipublish terpisah — sebelumnya satu
+  // path dipakai bersama karena layout disk bertabrakan.
+  publishGhPages(path.join(reposDir, "orgs", org, "site.git"), `ORG SITE ${org}/site`);
   publishGhPages(path.join(reposDir, creator, "personal-site.git"), `PERSONAL ${creator}/personal-site`);
-  publishGhPages(path.join(reposDir, acme, "web.git"), `ORG ${acme}/web`);
+  publishGhPages(path.join(reposDir, acme, "web.git"), `PERSONAL ${acme}/web`);
+  publishGhPages(path.join(reposDir, "orgs", acme, "web.git"), `ORG ${acme}/web`);
 
   const creatorRow = await db.pool.query("SELECT id FROM users WHERE username=$1", [creator]);
   await db.pool.query(
@@ -151,5 +156,9 @@ export async function cleanupOrgPagesFixture(
   await db.pool.query("DELETE FROM orgs WHERE slug=$1 OR slug=$2", [f.org, f.acme]);
   for (const dir of [f.org, f.creator, f.acme]) {
     fs.rmSync(path.join(f.reposDir, dir), { recursive: true, force: true });
+  }
+  // Repo org hidup di bawah orgs/ (skema item 4, ronde 3).
+  for (const dir of [f.org, f.acme]) {
+    fs.rmSync(path.join(f.reposDir, "orgs", dir), { recursive: true, force: true });
   }
 }

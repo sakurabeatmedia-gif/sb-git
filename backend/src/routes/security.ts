@@ -20,8 +20,8 @@ import {
 
 interface Dep { ecosystem: string; name: string; version: string; direct: boolean }
 
-async function parseManifests(owner: string, repoName: string, ref: string): Promise<Dep[]> {
-  const bare = repoBarePath(owner, repoName);
+async function parseManifests(owner: string, repoName: string, ref: string, isOrg = false): Promise<Dep[]> {
+  const bare = repoBarePath(owner, repoName, isOrg);
   const deps: Dep[] = [];
   const pkg = await showFile(bare, ref, "package.json");
   if (pkg) {
@@ -75,7 +75,7 @@ export function registerSecurityRoutes(app: FastifyInstance): void {
   app.get(`${base}/overview`, async (req) => {
     const p = req.params as { owner: string; repo: string };
     const { repo, role } = await requireRepoRead(req, p.owner, p.repo);
-    const bare = repoBarePath(repo.owner_name, repo.name);
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
     const ref = `refs/heads/${repo.default_branch}`;
     const securityMd = await showFile(bare, ref, "SECURITY.md");
     // open_vulnerability_reports counts PRIVATE reports (the reports
@@ -108,7 +108,7 @@ export function registerSecurityRoutes(app: FastifyInstance): void {
   app.get(`${base}/policy`, async (req) => {
     const p = req.params as { owner: string; repo: string };
     const { repo } = await requireRepoRead(req, p.owner, p.repo);
-    const bare = repoBarePath(repo.owner_name, repo.name);
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
     const ref = `refs/heads/${repo.default_branch}`;
     const content = await showFile(bare, ref, "SECURITY.md") || await showFile(bare, ref, ".github/SECURITY.md");
     if (!content) throw notFound("no SECURITY.md in this repository");
@@ -167,7 +167,7 @@ export function registerSecurityRoutes(app: FastifyInstance): void {
     const q = req.query as { ref?: string; refresh?: string };
     const ref = q.ref || `refs/heads/${repo.default_branch}`;
     if (q.refresh === "true") {
-      const deps = await parseManifests(repo.owner_name, repo.name, ref);
+      const deps = await parseManifests(repo.owner_name, repo.name, ref, !!repo.org_id);
       await pool.query("DELETE FROM dependencies WHERE repo_id=$1 AND ref=$2", [repo.id, ref]);
       for (const d of deps) {
         await pool.query(
@@ -181,7 +181,7 @@ export function registerSecurityRoutes(app: FastifyInstance): void {
       "SELECT ecosystem, name, version, direct FROM dependencies WHERE repo_id=$1 AND ref=$2 ORDER BY ecosystem, name",
       [repo.id, ref],
     );
-    const manifests = await listTreeFiles(repoBarePath(repo.owner_name, repo.name), ref, "");
+    const manifests = await listTreeFiles(repoBarePath(repo.owner_name, repo.name, !!repo.org_id), ref, "");
     const found = manifests.filter((f) => ["package.json", "requirements.txt", "go.mod", "Cargo.toml"].includes(f.split("/").pop() || ""));
     return { ref, manifests: found, dependencies: rows };
   });
@@ -196,10 +196,10 @@ export function registerSecurityRoutes(app: FastifyInstance): void {
       [repo.id, ref],
     );
     if (!rows.length) {
-      const deps = await parseManifests(repo.owner_name, repo.name, ref);
+      const deps = await parseManifests(repo.owner_name, repo.name, ref, !!repo.org_id);
       rows = deps.map((d) => ({ ecosystem: d.ecosystem, name: d.name, version: d.version }));
     }
-    const bare = repoBarePath(repo.owner_name, repo.name);
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
     const headSha = await git(["rev-parse", ref], bare).then((r) => r.stdout.trim()).catch(() => "");
     const sbom = {
       spdxVersion: "SPDX-2.3",

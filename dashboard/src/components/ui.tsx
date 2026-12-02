@@ -1,7 +1,7 @@
 // Shared UI primitives — GitHub-dark theme (#0d1117 bg, #161b22 panel,
 // #58a6ff accent). No emoji icons anywhere.
 import type { ReactNode } from 'react';
-import { ApiError } from '../lib/api';
+import { ApiError, isGenericRouteNotFound } from '../lib/api';
 import { renderMarkdown } from '../lib/md';
 
 export function Button({
@@ -102,16 +102,27 @@ export function Unavailable({ feature, detail }: { feature: string; detail?: str
 export function ErrorBox({ err, onRetry }: { err: unknown; onRetry?: () => void }) {
   const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err);
   const status = err instanceof ApiError ? err.status : undefined;
-  const unavailable = status === 404 || status === 501;
+  // 404 ada dua macam (lihat isGenericRouteNotFound di lib/api.ts):
+  // route memang tidak ada -> "Belum tersedia di backend"; resource
+  // tidak ada / pemanggil tidak berhak -> "Tidak ditemukan" dengan pesan
+  // server apa adanya. 501 tetap "belum tersedia" (endpoint belum ada).
+  const routeNotFound = isGenericRouteNotFound(err);
+  const resourceNotFound = status === 404 && !routeNotFound;
+  const unavailable = status === 501 || routeNotFound;
   return (
     <Card className="p-4">
       <p className="text-sm font-medium text-[#f85149]">
-        {unavailable ? 'Belum tersedia di backend' : 'Gagal memuat data'}
+        {unavailable ? 'Belum tersedia di backend' : resourceNotFound ? 'Tidak ditemukan' : 'Gagal memuat data'}
       </p>
       <p className="mt-1 text-sm text-[#7d8590]">{msg}</p>
       {unavailable && (
         <p className="mt-1 text-sm text-[#7d8590]">
           Endpoint ini belum diimplementasikan backend. Halaman menampilkan pesan ini, bukan data karangan.
+        </p>
+      )}
+      {resourceNotFound && (
+        <p className="mt-1 text-sm text-[#7d8590]">
+          Resource yang diminta tidak ada, atau Anda tidak memiliki akses ke sana.
         </p>
       )}
       {onRetry && <Button className="mt-3" onClick={onRetry}>Coba lagi</Button>}

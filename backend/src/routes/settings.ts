@@ -20,7 +20,7 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import type { FastifyInstance } from "fastify";
-import { pool } from "../collab-shared";
+import { config, pool } from "../collab-shared";
 import {
   badRequest, notFound, requireRepoRole, requireRepoRoleOr404, getUserByUsername,
   encryptSecret, decryptSecret, hmacSign, auditLog, repoBarePath,
@@ -352,7 +352,7 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
     async function nameClashExists(): Promise<boolean> {
       if (targetUser) {
         const c = await pool.query(
-          "SELECT 1 FROM repos WHERE owner_id=$1 AND lower(name)=lower($2) AND id<>$3",
+          "SELECT 1 FROM repos WHERE owner_id=$1 AND org_id IS NULL AND lower(name)=lower($2) AND id<>$3",
           [targetUser.id, repo.name, repo.id],
         );
         return c.rows.length > 0;
@@ -368,15 +368,19 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
         ? `${targetUser.username} already has a repository named ${repo.name}`
         : `organisation ${newOwnerName} already has a repository named ${repo.name}`);
     }
-    const oldPath = repoBarePath(repo.owner_name, repo.name);
-    const newPath = repoBarePath(newOwnerName, repo.name);
+    // Path disk: oldPath resolving (repo org lama masih di path lama —
+    // fallback di repoBarePath), newPath kanonis skema baru untuk
+    // pemilik tujuan (org -> orgs/<org>/..., user -> <user>/...).
+    // Transfer sekaligus lazy-move repo org lama ke skema baru.
+    const oldPath = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
+    const newPath = repoBarePath(newOwnerName, repo.name, !targetUser);
     if (fs.existsSync(newPath)) throw badRequest(`a repository directory already exists at ${newOwnerName}/${repo.name}`);
     // L1: a repo whose bare directory is missing on disk must not be
     // "transferred successfully" — without git data the transfer is a
     // lie (clone/push would 404 under the new owner). Fail loudly and
     // move nothing instead.
     if (!fs.existsSync(oldPath)) {
-      throw badRequest(`repository data not found on disk: ${repo.owner_name}/${repo.name} — transfer aborted, nothing was moved (ask an admin to restore data/repos/${repo.owner_name}/${repo.name}.git)`);
+      throw badRequest(`repository data not found on disk: ${repo.owner_name}/${repo.name} — transfer aborted, nothing was moved (ask an admin to restore ${path.relative(config.reposDir, oldPath)})`);
     }
     // L3: remember the source org (if any) before the UPDATE rewrites it.
     const fromOrgId: string | null = (repo as { org_id?: string | null }).org_id || null;

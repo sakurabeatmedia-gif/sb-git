@@ -109,7 +109,7 @@ export function registerOrgRoutes(app: FastifyInstance): void {
     if (b.visibility && !["public", "private"].includes(b.visibility)) throw badRequest("visibility must be public or private");
     const dup = await pool.query("SELECT 1 FROM repos WHERE org_id=$1 AND lower(name)=lower($2)", [org.id, b.name]);
     if (dup.rows.length) throw badRequest(`repository already exists in this org: ${b.name}`);
-    await createBareRepo(org.slug, b.name);
+    await createBareRepo(org.slug, b.name, true);
     const { rows } = await pool.query(
       `INSERT INTO repos (owner_id, org_id, owner_type, name, description, visibility)
        VALUES ($1,$2,'org',$3,$4,$5) RETURNING id, name, description, visibility, default_branch`,
@@ -160,7 +160,22 @@ export function registerOrgRoutes(app: FastifyInstance): void {
     if (!target) throw notFound("user not found");
     const { rowCount } = await pool.query("DELETE FROM org_members WHERE org_id=$1 AND user_id=$2", [org.id, target.id]);
     if (!rowCount) throw notFound("member not found");
-    await auditLog(user.id, "org.member.remove", "org_member", target.id, { org: org.slug }, org.id, null);
+    // GitHub parity: removing a member from the org also revokes every
+    // explicit collaborator grant they hold on this org's repos. Without
+    // this, a leftover collaborators row keeps granting access: roleFor
+    // falls through to the collaborators table once the org membership
+    // is gone, so a removed member with an Admin grant could still read
+    // (and write) the org's private repos. The join on repos.org_id
+    // scopes the cleanup to this org only — grants on the user's own
+    // personal repos (org_id IS NULL) and on other orgs are untouched.
+    // Demoting a member (POST upsert with a lower role) does NOT touch
+    // collaborator grants; only removal does.
+    const revoked = await pool.query(
+      `DELETE FROM collaborators c USING repos r
+        WHERE c.repo_id = r.id AND r.org_id = $1 AND c.user_id = $2`,
+      [org.id, target.id],
+    );
+    await auditLog(user.id, "org.member.remove", "org_member", target.id, { org: org.slug, collaborator_grants_revoked: revoked.rowCount ?? 0 }, org.id, null);
     return { ok: true };
   });
 

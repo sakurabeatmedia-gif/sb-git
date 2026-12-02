@@ -77,7 +77,7 @@ export function registerReleaseRoutes(app: FastifyInstance): void {
     const b = (req.body || {}) as { tag_name?: string; name?: string; body?: string; draft?: boolean; prerelease?: boolean; target_commitish?: string };
     if (!b.tag_name) throw badRequest("tag_name is required");
     if (!/^[A-Za-z0-9._/-]+$/.test(b.tag_name)) throw badRequest("invalid tag_name");
-    const bare = repoBarePath(repo.owner_name, repo.name);
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
     const target = b.target_commitish || repo.default_branch;
     const targetRef = target.startsWith("refs/") ? target : `refs/heads/${target}`;
     if (!(await gitOk(["rev-parse", "--verify", "--quiet", targetRef], bare))) {

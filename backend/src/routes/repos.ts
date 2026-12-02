@@ -258,7 +258,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     }
     const visibility = body.visibility === "private" ? "private" : "public";
     const dup = await pool.query(
-      "SELECT 1 FROM repos WHERE owner_id=$1 AND name=$2",
+      "SELECT 1 FROM repos WHERE owner_id=$1 AND org_id IS NULL AND lower(name)=lower($2)",
       [user.id, name],
     );
     if (dup.rows.length) return reply.code(400).send({ error: "A repository with this name already exists" });
@@ -369,7 +369,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const counts = await repoCounts(repo.id);
     const open = await openCounts(repo);
     let languages: Record<string, number> = {};
-    const barePath = repoDiskPath(repo.owner_username!, repo.name);
+    const barePath = repoDiskPath(repo.owner_username!, repo.name, !!repo.org_id);
     if (fs.existsSync(barePath)) {
       try {
         const sha = await headSha(barePath);
@@ -434,7 +434,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
       return reply.code(400).send({ error: "visibility must be public or private" });
     }
     if (body.default_branch) {
-      const barePath = repoDiskPath(repo.owner_username!, repo.name);
+      const barePath = repoDiskPath(repo.owner_username!, repo.name, !!repo.org_id);
       const branches = await listBranches(barePath);
       if (!branches.some((b) => b.name === body.default_branch)) {
         return reply.code(400).send({ error: `Branch does not exist: ${body.default_branch}` });
@@ -479,7 +479,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
       return reply.code(400).send({ error: "Confirm deletion by sending {\"name\": \"<repo name>\"}" });
     }
     await pool.query("DELETE FROM repos WHERE id=$1", [repo.id]);
-    await deleteBareRepo(repo.owner_username!, repo.name);
+    await deleteBareRepo(repo.owner_username!, repo.name, !!repo.org_id);
     await audit(user.id, "repo.delete", null, { name: `${repo.owner_username}/${repo.name}` });
     return reply.send({ ok: true });
   });
@@ -506,7 +506,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const name = (body.name || inferred).trim();
     if (!isValidRepoName(name)) return reply.code(400).send({ error: "Invalid repo name" });
     const visibility = body.visibility === "private" ? "private" : "public";
-    const dup = await pool.query("SELECT 1 FROM repos WHERE owner_id=$1 AND name=$2", [user.id, name]);
+    const dup = await pool.query("SELECT 1 FROM repos WHERE owner_id=$1 AND org_id IS NULL AND lower(name)=lower($2)", [user.id, name]);
     if (dup.rows.length) return reply.code(400).send({ error: "A repository with this name already exists" });
 
     const barePath = repoDiskPath(user.username, name);
@@ -665,9 +665,9 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     if (body.owner && body.owner.toLowerCase() !== user.username.toLowerCase()) {
       return reply.code(400).send({ error: "Forking into another account is not supported in v1" });
     }
-    const dup = await pool.query("SELECT 1 FROM repos WHERE owner_id=$1 AND name=$2", [user.id, src.name]);
+    const dup = await pool.query("SELECT 1 FROM repos WHERE owner_id=$1 AND org_id IS NULL AND lower(name)=lower($2)", [user.id, src.name]);
     if (dup.rows.length) return reply.code(400).send({ error: "You already have a fork of this repository" });
-    const srcPath = repoDiskPath(src.owner_username!, src.name);
+    const srcPath = repoDiskPath(src.owner_username!, src.name, !!src.org_id);
     const dstPath = repoDiskPath(user.username, src.name);
     if (!fs.existsSync(srcPath)) return reply.code(404).send({ error: "Source repository has no git data on disk" });
     fs.mkdirSync(path.dirname(dstPath), { recursive: true });
@@ -706,7 +706,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const loaded = await loadRepoOr404(req, reply);
     if (!loaded) return;
     const q = req.query as { ref?: string; path?: string };
-    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name, !!loaded.repo.org_id);
     if (!fs.existsSync(barePath)) return reply.send({ entries: [], ref: null, path: q.path || "" });
     try {
       const sha = await resolveRef(barePath, q.ref, loaded.repo.default_branch);
@@ -728,7 +728,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     if (!loaded) return;
     const q = req.query as { ref?: string; path?: string };
     if (!q.path) return reply.code(400).send({ error: "path is required" });
-    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name, !!loaded.repo.org_id);
     try {
       const sha = await resolveRef(barePath, q.ref, loaded.repo.default_branch);
       const blob = await readBlob(barePath, sha, q.path);
@@ -751,7 +751,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     if (!loaded) return;
     const q = req.query as { ref?: string; path?: string };
     if (!q.path) return reply.code(400).send({ error: "path is required" });
-    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name, !!loaded.repo.org_id);
     try {
       const sha = await resolveRef(barePath, q.ref, loaded.repo.default_branch);
       const lines = await blameFile(barePath, sha, q.path);
@@ -765,7 +765,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const loaded = await loadRepoOr404(req, reply);
     if (!loaded) return;
     const q = req.query as { ref?: string; path?: string; author?: string; limit?: string };
-    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name, !!loaded.repo.org_id);
     if (!fs.existsSync(barePath)) return reply.send({ commits: [] });
     try {
       const sha = await resolveRef(barePath, q.ref, loaded.repo.default_branch);
@@ -784,7 +784,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const loaded = await loadRepoOr404(req, reply);
     if (!loaded) return;
     const { sha } = req.params as { sha: string };
-    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name, !!loaded.repo.org_id);
     try {
       const full = await resolveRef(barePath, sha, loaded.repo.default_branch);
       const result = await commitDiff(barePath, full);
@@ -801,7 +801,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const { spec } = req.params as { spec: string };
     const m = spec.match(/^(.+)\.\.\.(.+)$/);
     if (!m) return reply.code(400).send({ error: "Compare spec must be base...head" });
-    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name, !!loaded.repo.org_id);
     try {
       const result = await compareRefs(barePath, decodeURIComponent(m[1]), decodeURIComponent(m[2]));
       return reply.send(result);
@@ -813,7 +813,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
   app.get("/api/v1/repos/:owner/:repo/git/branches", async (req, reply) => {
     const loaded = await loadRepoOr404(req, reply);
     if (!loaded) return;
-    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name, !!loaded.repo.org_id);
     if (!fs.existsSync(barePath)) return reply.send({ branches: [] });
     return reply.send({ branches: await listBranches(barePath) });
   });
@@ -829,7 +829,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     if (!/^[A-Za-z0-9._\-\/]+$/.test(name) || name.includes("..")) {
       return reply.code(400).send({ error: "Invalid branch name" });
     }
-    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name, !!loaded.repo.org_id);
     try {
       const fromSha = await resolveRef(barePath, body.from, loaded.repo.default_branch);
       const exists = await runOk("git", ["--git-dir", barePath, "show-ref", "--verify", `refs/heads/${name}`]);
@@ -852,7 +852,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     if (name === loaded.repo.default_branch) {
       return reply.code(400).send({ error: "Cannot delete the default branch" });
     }
-    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name, !!loaded.repo.org_id);
     const r = await runOk("git", ["--git-dir", barePath, "update-ref", "-d", `refs/heads/${name}`]);
     if (r.code !== 0) return reply.code(404).send({ error: "Branch not found" });
     return reply.send({ ok: true });
@@ -861,7 +861,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
   app.get("/api/v1/repos/:owner/:repo/git/tags", async (req, reply) => {
     const loaded = await loadRepoOr404(req, reply);
     if (!loaded) return;
-    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name, !!loaded.repo.org_id);
     if (!fs.existsSync(barePath)) return reply.send({ tags: [] });
     return reply.send({ tags: await listTags(barePath) });
   });
@@ -875,7 +875,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const body = (req.body || {}) as { name?: string; ref?: string; message?: string };
     const name = (body.name || "").trim();
     if (!/^[A-Za-z0-9._\-]+$/.test(name)) return reply.code(400).send({ error: "Invalid tag name" });
-    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name, !!loaded.repo.org_id);
     try {
       const sha = await resolveRef(barePath, body.ref, loaded.repo.default_branch);
       if (body.message) {
@@ -906,7 +906,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     if (!["create", "update", "delete"].includes(mode)) return reply.code(400).send({ error: "mode must be create, update or delete" });
     if (mode !== "delete" && body.content === undefined) return reply.code(400).send({ error: "content is required" });
     const branch = (body.branch || loaded.repo.default_branch).trim();
-    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name, !!loaded.repo.org_id);
     try {
       let baseSha: string | null = null;
       const branchR = await runOk("git", ["--git-dir", barePath, "rev-parse", "--verify", `refs/heads/${branch}^{commit}`]);
@@ -970,7 +970,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
       return reply.code(400).send({ error: "Invalid dir" });
     }
     const branch = (fields.branch || loaded.repo.default_branch).trim();
-    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name, !!loaded.repo.org_id);
     const seen = new Set<string>();
     const ops: Array<{ path: string; content: Buffer; mode: "update" }> = [];
     for (const f of files) {
@@ -1023,7 +1023,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const loaded = await loadRepoOr404(req, reply);
     if (!loaded) return;
     const { ref } = req.params as { ref: string };
-    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name, !!loaded.repo.org_id);
     try {
       const sha = await resolveRef(barePath, ref, loaded.repo.default_branch);
       const { execFile } = await import("child_process");
@@ -1045,7 +1045,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const loaded = await loadRepoOr404(req, reply);
     if (!loaded) return;
     const { ref } = req.params as { ref: string };
-    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name, !!loaded.repo.org_id);
     try {
       const sha = await resolveRef(barePath, ref, loaded.repo.default_branch);
       const { execFile } = await import("child_process");
@@ -1068,7 +1068,7 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     if (!loaded) return;
     const { ref } = req.params as { ref: string; "*": string };
     const filePath = (req.params as { "*": string })["*"] || "";
-    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name);
+    const barePath = repoDiskPath(loaded.repo.owner_username!, loaded.repo.name, !!loaded.repo.org_id);
     try {
       const sha = await resolveRef(barePath, ref, loaded.repo.default_branch);
       const blob = await readBlob(barePath, sha, filePath);
@@ -1107,7 +1107,7 @@ export async function servePagesRepo(
   repo: DbRepo,
 ): Promise<void> {
   const sub = ((req.params as { "*": string })["*"] || "").replace(/^\/+/, "");
-  const barePath = repoDiskPath(repo.owner_username!, repo.name);
+  const barePath = repoDiskPath(repo.owner_username!, repo.name, !!repo.org_id);
   if (!fs.existsSync(barePath)) {
     return reply.code(404).type("text/plain").send("This repository has no Pages site yet (publish a gh-pages branch or a /docs folder on the default branch)");
   }

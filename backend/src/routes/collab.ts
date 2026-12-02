@@ -269,7 +269,7 @@ export function registerCollabRoutes(app: FastifyInstance): void {
       if (repo.visibility !== "public" && !role) throw notFound("repository not found");
       const term = qual.text;
       if (!term) throw badRequest("code search requires a search term");
-      const bare = repoBarePath(repo.owner_name, repo.name);
+      const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
       const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), "sbgit-code-"));
       try {
         const ref = `refs/heads/${repo.default_branch}`;

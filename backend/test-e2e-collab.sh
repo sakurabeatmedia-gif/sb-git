@@ -554,6 +554,43 @@ expect "removed creator cannot PATCH private org repo" 403 -X PATCH "$BASE/api/v
   -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' \
   -d '{"description":"should fail"}'
 
+# --- 3c: removing an org member revokes their collaborator grants ---
+# Regression test (temuan verifikasi live 2026-12-02 17:27 WIB): a
+# removed member kept their explicit collaborator Admin grant on the
+# org's private repo, so GET still returned 200 until the grant was
+# revoked manually (DELETE collaborators). Removing the member must
+# now revoke the grant on every repo of that org. Grants on personal
+# repos (outside the org) must survive the removal.
+expect "re-invite creator to org as member" 200 -X POST "$BASE/api/v1/orgs/$ORG/members" \
+  -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' \
+  -d "{\"username\":\"$U1\",\"role\":\"member\"}"
+expect "org owner grants creator collaborator Admin on private org repo" 200 -X POST "$BASE/api/v1/repos/$ORG/org-priv/settings/collaborators" \
+  -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' \
+  -d "{\"username\":\"$U1\",\"role\":\"Admin\"}"
+expect "collaborator Admin can PATCH private org repo (grant effective)" 200 -X PATCH "$BASE/api/v1/repos/$ORG/org-priv" \
+  -H "Authorization: Bearer $T1" -H 'Content-Type: application/json' \
+  -d '{"description":"collab admin again"}'
+expect "user2 creates private personal repo (grant must survive)" 201 -X POST "$BASE/api/v1/repos" \
+  -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' \
+  -d '{"name":"personal-keep","description":"personal repo","visibility":"private"}'
+expect "user2 grants user1 collaborator Write on personal repo" 200 -X POST "$BASE/api/v1/repos/$U2/personal-keep/settings/collaborators" \
+  -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' \
+  -d "{\"username\":\"$U1\",\"role\":\"Write\"}"
+expect "user1 reads private personal repo via collaborator grant (baseline)" 200 "$BASE/api/v1/repos/$U2/personal-keep" \
+  -H "Authorization: Bearer $T1"
+expect "org owner removes creator from org again" 200 -X DELETE "$BASE/api/v1/orgs/$ORG/members/$U1" \
+  -H "Authorization: Bearer $T2"
+expect "removed member cannot READ private org repo anymore (grant revoked)" 404 "$BASE/api/v1/repos/$ORG/org-priv" \
+  -H "Authorization: Bearer $T1"
+expect "org collaborators list loads after removal" 200 "$BASE/api/v1/repos/$ORG/org-priv/settings/collaborators" \
+  -H "Authorization: Bearer $T2"
+expect_json "org collaborators list excludes removed member" '.collaborators | map(.username) | index("'"$U1"'") == null'
+expect "removed member still READS private personal repo (grant survives)" 200 "$BASE/api/v1/repos/$U2/personal-keep" \
+  -H "Authorization: Bearer $T1"
+expect "personal repo collaborators list loads after removal" 200 "$BASE/api/v1/repos/$U2/personal-keep/settings/collaborators" \
+  -H "Authorization: Bearer $T2"
+expect_json "personal collaborators list still has removed member" '.collaborators | map(.username) | contains(["'"$U1"'"])'
+
 # --- search qualifiers ---
 expect "search repos stars qualifier" 200 "$BASE/api/v1/search?q=collab&type=repos" -H "Authorization: Bearer $T1"
 expect "search issues is:closed" 200 "$BASE/api/v1/search?q=is:closed&type=issues&repo=$U1/collab" -H "Authorization: Bearer $T1"

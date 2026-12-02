@@ -31,12 +31,58 @@ export function scanTextForSecrets(text: string): string[] {
   return [...new Set(hits)];
 }
 
-export function repoDiskPath(owner: string, repo: string): string {
+/**
+ * Disk layout bare repo (Tim SB Git Lanjutan, ronde 3, item 4).
+ *
+ *   personal: <reposDir>/<owner>/<repo>.git          (tidak berubah)
+ *   org:      <reposDir>/orgs/<org>/<repo>.git        (BARU)
+ *
+ * Sebelumnya repo org berbagi layout personal, sehingga personal
+ * acme/web dan org acme/web bertabrakan pada SATU direktori yang sama
+ * (createBareRepo diam-diam memakai ulang dir yang sudah ada).
+ *
+ * Kompatibilitas mundur: repo org yang SUDAH ADA di live masih di path
+ * lama. Semua pembacaan memakai resolveRepoDiskPath(): path baru
+ * diutamakan, bila tidak ada, fallback ke path lama; bila keduanya
+ * tidak ada, kembalikan path baru (target pembuatan). TIDAK ada migrasi
+ * otomatis massal — repo lama pindah ke skema baru secara malas
+ * (lazy-move) saat di-transfer (rename) atau saat dihapus-dibuat ulang.
+ */
+export const ORG_REPOS_SUBDIR = "orgs";
+
+/** Path lama (dipakai repo personal, dan repo org sebelum pemisahan). */
+export function legacyRepoDiskPath(owner: string, repo: string): string {
   return path.join(config.reposDir, owner, `${repo}.git`);
 }
 
-export function repoExistsOnDisk(owner: string, repo: string): boolean {
-  return fs.existsSync(repoDiskPath(owner, repo));
+/** Path kanonis (target pembuatan): org di bawah orgs/, personal tetap. */
+export function newRepoDiskPath(owner: string, repo: string, isOrg = false): string {
+  return isOrg
+    ? path.join(config.reposDir, ORG_REPOS_SUBDIR, owner, `${repo}.git`)
+    : legacyRepoDiskPath(owner, repo);
+}
+
+/**
+ * Path baca dengan fallback skema lama (lihat header di atas): repo org
+ * baru diutamakan, bila tidak ada, fallback ke path lama; bila keduanya
+ * tidak ada, kembalikan path baru (target pembuatan). Untuk repo
+ * personal hasilnya sama dengan newRepoDiskPath().
+ */
+export function repoDiskPath(owner: string, repo: string, isOrg = false): string {
+  if (!isOrg) return legacyRepoDiskPath(owner, repo);
+  const next = newRepoDiskPath(owner, repo, true);
+  if (fs.existsSync(next)) return next;
+  const legacy = legacyRepoDiskPath(owner, repo);
+  return fs.existsSync(legacy) ? legacy : next;
+}
+
+/** Alias eksplisit untuk repoDiskPath() (dipakai transport git). */
+export function resolveRepoDiskPath(owner: string, repo: string, isOrg = false): string {
+  return repoDiskPath(owner, repo, isOrg);
+}
+
+export function repoExistsOnDisk(owner: string, repo: string, isOrg = false): boolean {
+  return fs.existsSync(resolveRepoDiskPath(owner, repo, isOrg));
 }
 
 /** Absolute path of the compiled (or source) pre-receive hook runner. */
@@ -104,8 +150,11 @@ export function installPreReceiveHook(_barePath: string): void {
 }
 
 /** Create a bare repo on disk with main as default branch. */
-export async function createBareRepo(owner: string, repo: string): Promise<string> {
-  const barePath = repoDiskPath(owner, repo);
+export async function createBareRepo(owner: string, repo: string, isOrg = false): Promise<string> {
+  // Target pembuatan SELALU skema baru (newRepoDiskPath, bukan varian
+  // resolving): repo org baru tidak boleh "jatuh" ke path lama hanya
+  // karena ada direktori yatim di sana.
+  const barePath = newRepoDiskPath(owner, repo, isOrg);
   fs.mkdirSync(path.dirname(barePath), { recursive: true });
   if (!fs.existsSync(barePath)) {
     await run("git", ["init", "--bare", "--initial-branch=main", barePath]);
@@ -118,10 +167,16 @@ export async function createBareRepo(owner: string, repo: string): Promise<strin
   return barePath;
 }
 
-export async function deleteBareRepo(owner: string, repo: string): Promise<void> {
-  const barePath = repoDiskPath(owner, repo);
-  if (fs.existsSync(barePath)) {
-    fs.rmSync(barePath, { recursive: true, force: true });
+export async function deleteBareRepo(owner: string, repo: string, isOrg = false): Promise<void> {
+  // Org: hapus kedua kandidat (baru + lama) supaya tidak ada yatim
+  // dari skema lama yang tertinggal di disk.
+  const candidates = isOrg
+    ? [newRepoDiskPath(owner, repo, true), legacyRepoDiskPath(owner, repo)]
+    : [legacyRepoDiskPath(owner, repo)];
+  for (const barePath of candidates) {
+    if (fs.existsSync(barePath)) {
+      fs.rmSync(barePath, { recursive: true, force: true });
+    }
   }
 }
 

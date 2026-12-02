@@ -17,6 +17,26 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * True bila error ini adalah 404 generik "route tidak ada" dari backend.
+ * Backend membedakan dua macam 404 (lihat backend/src/index.ts dan
+ * backend/src/collab-shared.ts):
+ *  (a) route memang tidak ada — catch-all menjawab body generik persis
+ *      {"error":"Not found"} (mis. GET /api/v1/typo);
+ *  (b) resource tidak ada / pemanggil tidak berhak — body SPESIFIK,
+ *      mis. "Repository not found", "repository not found: owner/repo",
+ *      "organisation not found: slug", "User not found", "Domain not found".
+ * Hanya (a) yang boleh dilabeli "Belum tersedia di backend". 404 lain
+ * adalah resource yang tidak ditemukan, bukan endpoint yang belum ada.
+ * Pesan fallback parseError ("Request failed (404)", tanpa body error)
+ * juga BUKAN (a), jadi ikut tergolong resource-tidak-ditemukan.
+ */
+export function isGenericRouteNotFound(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return false;
+  if (err.status !== 404) return false;
+  return typeof err.message === 'string' && err.message.trim().toLowerCase() === 'not found';
+}
+
 export function getToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
 }

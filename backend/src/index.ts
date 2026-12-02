@@ -223,20 +223,31 @@ async function main(): Promise<void> {
   if (tls) {
     // Second app instance with the same routes, served over TLS.
     // trustProxy: see buildApp — same shared-bucket rate-limit problem.
-    const httpsApp = Fastify({
-      logger: false,
-      trustProxy: true,
-      bodyLimit: 50 * 1024 * 1024,
-      https: {
-        key: fs.readFileSync(tls.key),
-        cert: fs.readFileSync(tls.cert),
-      },
-    });
-    if (config.pagesService) registerPagesOnlyRoutes(httpsApp);
-    else registerHttpsRoutes(httpsApp);
-    await httpsApp.listen({ port: config.httpsPort, host: config.host });
-    // eslint-disable-next-line no-console
-    console.log(`[sbgit] HTTPS listening on https://${config.host}:${config.httpsPort}`);
+    // Listener HTTPS ini SEKUNDER: bila gagal (mis. port 3443 sudah
+    // dipakai proses lain / EADDRINUSE), server TIDAK boleh mati —
+    // HTTP sudah jalan dan tetap melayani; kegagalan ini hanya warning
+    // di log (Tim SB Git Lanjutan, ronde 3, item 2).
+    try {
+      const httpsApp = Fastify({
+        logger: false,
+        trustProxy: true,
+        bodyLimit: 50 * 1024 * 1024,
+        https: {
+          key: fs.readFileSync(tls.key),
+          cert: fs.readFileSync(tls.cert),
+        },
+      });
+      if (config.pagesService) registerPagesOnlyRoutes(httpsApp);
+      else registerHttpsRoutes(httpsApp);
+      await httpsApp.listen({ port: config.httpsPort, host: config.host });
+      // eslint-disable-next-line no-console
+      console.log(`[sbgit] HTTPS listening on https://${config.host}:${config.httpsPort}`);
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.warn(
+        `[sbgit] WARNING: HTTPS listener failed (${(err as Error).message}) — continuing with HTTP only on http://${config.host}:${config.port}`,
+      );
+    }
   } else {
     // eslint-disable-next-line no-console
     console.log("[sbgit] no TLS cert/key found (data/tls/cert.pem + key.pem) — HTTPS listener disabled; run scripts/gen-local-cert.sh for local HTTPS tests");

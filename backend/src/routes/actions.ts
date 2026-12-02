@@ -14,8 +14,8 @@ import {
 } from "../collab-shared";
 import { parseWorkflow, type Workflow } from "../workflow-parse";
 
-async function loadWorkflow(repoOwner: string, repoName: string, ref: string, workflowFile: string): Promise<{ wf: Workflow; content: string }> {
-  const bare = repoBarePath(repoOwner, repoName);
+async function loadWorkflow(repoOwner: string, repoName: string, ref: string, workflowFile: string, isOrg = false): Promise<{ wf: Workflow; content: string }> {
+  const bare = repoBarePath(repoOwner, repoName, isOrg);
   const content = await showFile(bare, ref, `.github/workflows/${workflowFile}`);
   if (!content) throw notFound(`workflow not found: ${workflowFile}`);
   let wf: Workflow;
@@ -67,13 +67,13 @@ export function registerActionRoutes(app: FastifyInstance): void {
     const { repo } = await requireRepoRead(req, p.owner, p.repo);
     const q = req.query as { ref?: string };
     const ref = q.ref || `refs/heads/${repo.default_branch}`;
-    const bare = repoBarePath(repo.owner_name, repo.name);
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
     const files = (await listTreeFiles(bare, ref, ".github/workflows")).filter((f) => /\.ya?ml$/.test(f));
     const out: Record<string, unknown>[] = [];
     for (const f of files) {
       const name = f.split("/").pop()!;
       try {
-        const { wf } = await loadWorkflow(repo.owner_name, repo.name, ref, name);
+        const { wf } = await loadWorkflow(repo.owner_name, repo.name, ref, name, !!repo.org_id);
         out.push({ name: wf.name || name, path: f, file: name, on: wf.on, inputs: wf.inputs, jobs: wf.jobs.map((j) => ({ id: j.id, name: j.name || j.id, runs_on: j.runsOn, steps: j.steps.length })) });
       } catch {
         out.push({ name, path: f, file: name, parse_error: true });
@@ -87,7 +87,7 @@ export function registerActionRoutes(app: FastifyInstance): void {
     const { repo } = await requireRepoRead(req, p.owner, p.repo);
     const q = req.query as { ref?: string };
     const ref = q.ref || `refs/heads/${repo.default_branch}`;
-    const { wf, content } = await loadWorkflow(repo.owner_name, repo.name, ref, p.name);
+    const { wf, content } = await loadWorkflow(repo.owner_name, repo.name, ref, p.name, !!repo.org_id);
     return { workflow: { name: wf.name || p.name, path: `.github/workflows/${p.name}`, on: wf.on, inputs: wf.inputs, jobs: wf.jobs }, content };
   });
 
@@ -146,7 +146,7 @@ export function registerActionRoutes(app: FastifyInstance): void {
     await requireActionsEnabled(repo.id);
     const b = (req.body || {}) as { ref?: string; inputs?: Record<string, unknown>; environment?: string };
     const ref = b.ref || repo.default_branch;
-    const bare = repoBarePath(repo.owner_name, repo.name);
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
     const refFull = ref.startsWith("refs/") ? ref : `refs/heads/${ref}`;
     if (!(await (async () => { try { await git(["rev-parse", "--verify", "--quiet", refFull], bare); return true; } catch { return false; } })())) {
       throw badRequest(`ref not found: ${ref}`);

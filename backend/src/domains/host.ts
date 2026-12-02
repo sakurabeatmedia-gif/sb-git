@@ -29,8 +29,16 @@
  *      (`username || '-' || name`), satu query, tanpa tebak-tebakan
  *      posisi strip. Bila dua repo menghasilkan slug yang sama persis
  *      (tabrakan), kembalikan null + log error — jangan sajikan salah
- *      satu secara acak. `parsePagesSubdomain` tetap ada sebagai helper
- *      murni (untuk tes + display), bukan sebagai penentu routing.
+ *      satu secara acak. `parsePagesSubdomain` (dulu helper murni
+ *      berbasis `lastIndexOf("-")`) SUDAH DIHAPUS: slug tidak bisa
+ *      dipecah kembali menjadi owner/repo — pemecahannya ambigu bila
+ *      owner/repo mengandung strip (mis. owner `fikri-sbmedia` +
+ *      repo `sbmedia-website` vs owner `fikri-sbmedia-sbmedia` +
+ *      repo `website` menghasilkan slug yang sama
+ *      `fikri-sbmedia-sbmedia-website`). Siapa pun yang butuh
+ *      owner/repo harus memakai data eksplisit dari objek repo hasil
+ *      `resolvePagesRepo` / `getRepoById` (`owner_username` + `name`),
+ *      bukan menebak dari slug.
  * D4a — Repo ORG (Opsi 1, 2026-12-02): format kanonis repo org adalah
  *      `<org>-<repo>` (slug org, BUKAN username pembuatnya). Cabang
  *      personal `resolvePagesRepo` difilter `r.org_id IS NULL`
@@ -38,7 +46,9 @@
  *      pembuat (`<creator>-<repo>` -> 404); cabang org baru JOIN
  *      `orgs` dan memakai `o.slug` sebagai owner_username (konsisten
  *      dengan getRepoById / COALESCE(o.slug, u.username), jadi path
- *      disk Pages tetap `data/repos/<org-slug>/<repo>.git`). Aturan
+ *      disk Pages repo org baru `data/repos/orgs/<org-slug>/<repo>.git`
+ *      (repo org lama masih `data/repos/<org-slug>/<repo>.git` —
+ *      fallback di repoDiskPath). Aturan
  *      tabrakan D4 kini mencakup tabrakan LINTAS cabang: bila slug
  *      yang sama cocok di kedua cabang (mis. user `acme` + repo
  *      `web` vs org `acme` + repo `web`), total baris > 1 -> null +
@@ -107,17 +117,6 @@ export function isAppHost(hostname: string): boolean {
     hostname === config.pagesOriginHost ||
     hostname === ""
   );
-}
-
-/** Slug Pages jalur A: "<owner>-<repo>.pages.sbmedia.my.id". */
-export function parsePagesSubdomain(hostname: string): { owner: string; repo: string } | null {
-  const suffix = `.${config.pagesSuffix}`;
-  if (!hostname.endsWith(suffix)) return null;
-  const slug = hostname.slice(0, -suffix.length);
-  if (!slug || slug.includes(".")) return null; // wildcard satu level saja
-  const dash = slug.lastIndexOf("-");
-  if (dash <= 0 || dash === slug.length - 1) return null;
-  return { owner: slug.slice(0, dash), repo: slug.slice(dash + 1) };
 }
 
 /**

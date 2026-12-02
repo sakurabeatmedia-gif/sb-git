@@ -103,7 +103,17 @@ async function runJob(job: JobPayload): Promise<void> {
     await fs.promises.mkdir(config.runnerWorkDir, { recursive: true });
     await fs.promises.rm(workDir, { recursive: true, force: true });
     await fs.promises.mkdir(workDir, { recursive: true });
-    const bare = path.join(config.reposDir, job.repo + ".git");
+    // Bare repo: repo org hidup di <reposDir>/orgs/<org>/<repo>.git
+    // (skema item 4, ronde 3); job hanya membawa string "owner/repo"
+    // tanpa org_id, jadi pilih kandidat yang benar-benar ada di disk
+    // (baru dulu, lalu lama). Bila keduanya tidak ada, pakai path lama
+    // supaya error clone-nya tetap menjelaskan lokasi yang dicari.
+    const [jobOwner, jobRepo] = job.repo.split("/");
+    const bareCandidates = [
+      path.join(config.reposDir, "orgs", jobOwner, `${jobRepo}.git`),
+      path.join(config.reposDir, jobOwner, `${jobRepo}.git`),
+    ];
+    const bare = bareCandidates.find((p) => fs.existsSync(p)) || bareCandidates[1];
     await execFileAsync("git", ["clone", "--quiet", bare, workDir]);
     const refName = job.ref.startsWith("refs/") ? job.ref.replace(/^refs\/heads\//, "") : job.ref;
     await execFileAsync("git", ["checkout", "--quiet", job.head_sha || refName], { cwd: workDir }).catch(async () => {

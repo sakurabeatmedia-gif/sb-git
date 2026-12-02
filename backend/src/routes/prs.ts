@@ -211,7 +211,7 @@ export function registerPrRoutes(app: FastifyInstance): void {
     const { repo, user } = await requireRepoInteract(req, p.owner, p.repo);
     const b = (req.body || {}) as { base?: string; head?: string; title?: string; body?: string; draft?: boolean };
     if (!b.base || !b.head || !b.title) throw badRequest("base, head and title are required");
-    const bare = repoBarePath(repo.owner_name, repo.name);
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
     if (!(await refExists(bare, `refs/heads/${b.base}`))) throw badRequest(`base branch not found: ${b.base}`);
     if (!(await refExists(bare, `refs/heads/${b.head}`))) throw badRequest(`head branch not found: ${b.head}`);
     if (b.base === b.head) throw badRequest("base and head must differ");
@@ -248,7 +248,7 @@ export function registerPrRoutes(app: FastifyInstance): void {
     const { rows } = await pool.query("SELECT * FROM prs WHERE repo_id=$1 AND number=$2", [repo.id, Number(p.n)]);
     if (!rows.length) throw notFound("pull request not found");
     const pr = rows[0] as PrRow;
-    const bare = repoBarePath(repo.owner_name, repo.name);
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
     const d = await diff3dot(bare, `refs/heads/${pr.base_branch}`, `refs/heads/${pr.head_branch}`);
     const mergeable = await computeMergeable(bare, pr.base_branch, pr.head_branch);
     if (mergeable !== pr.mergeable) {
@@ -309,7 +309,7 @@ export function registerPrRoutes(app: FastifyInstance): void {
     const pr = rows[0] as PrRow;
     if (pr.state !== "open") throw badRequest(`pull request is ${pr.state}, not open`);
     if (pr.draft) throw badRequest("draft pull requests cannot be merged");
-    const bare = repoBarePath(repo.owner_name, repo.name);
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
     const headSha = await refSha(bare, `refs/heads/${pr.head_branch}`);
     const blockers = await mergeBlockers(repo, pr, headSha);
     if (blockers.length) throw new ApiError(409, `merge blocked: ${blockers.join("; ")}`);
@@ -391,7 +391,7 @@ export function registerPrRoutes(app: FastifyInstance): void {
     if (!rows.length) throw notFound("pull request not found");
     const pr = rows[0] as PrRow;
     if (pr.state !== "open") throw badRequest("pull request is not open");
-    const bare = repoBarePath(repo.owner_name, repo.name);
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
     const newSha = await withTempClone(bare, async (dir) => {
       await gitIn(dir, ["config", "user.name", user.username]);
       await gitIn(dir, ["config", "user.email", user.email]);
@@ -419,7 +419,7 @@ export function registerPrRoutes(app: FastifyInstance): void {
     if (!rows.length) throw notFound("pull request not found");
     const pr = rows[0] as PrRow;
     if (pr.state !== "merged") throw badRequest("only a merged pull request can be reverted");
-    const bare = repoBarePath(repo.owner_name, repo.name);
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
     const revertBranch = `revert-${pr.number}`;
     if (await refExists(bare, `refs/heads/${revertBranch}`)) throw badRequest(`branch ${revertBranch} already exists`);
     const mergeSha = pr.head_sha;
@@ -463,7 +463,7 @@ export function registerPrRoutes(app: FastifyInstance): void {
     const { rows } = await pool.query("SELECT * FROM prs WHERE repo_id=$1 AND number=$2", [repo.id, Number(p.n)]);
     if (!rows.length) throw notFound("pull request not found");
     const pr = rows[0] as PrRow;
-    const bare = repoBarePath(repo.owner_name, repo.name);
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
     const d = await diff3dot(bare, `refs/heads/${pr.base_branch}`, `refs/heads/${pr.head_branch}`);
     const owners = await codeownersForFiles(bare, `refs/heads/${pr.head_branch}`, d.files.map((f) => f.path));
     return { codeowners: owners };

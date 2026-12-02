@@ -6,18 +6,24 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import type { FastifyInstance } from "fastify";
-import { pool, config } from "../collab-shared";
+import { pool } from "../collab-shared";
 import {
   badRequest, notFound, requireRepoRead, requireRepoRole, git, gitOk,
   repoBarePath, logActivity,
 } from "../collab-shared";
 
-function wikiBarePath(ownerName: string, repoName: string): string {
-  return path.join(config.reposDir, ownerName, `${repoName}.wiki.git`);
+/**
+ * Wiki bare repo: berdampingan dengan repo induk — repo org di bawah
+ * orgs/ (skema item 4, ronde 3), dengan fallback ke path lama untuk
+ * wiki org yang sudah ada sebelum pemisahan (repoBarePath resolving).
+ */
+function wikiBarePath(ownerName: string, repoName: string, isOrg = false): string {
+  const base = repoBarePath(ownerName, repoName, isOrg).replace(/\.git$/, "");
+  return `${base}.wiki.git`;
 }
 
-async function ensureWikiRepo(ownerName: string, repoName: string): Promise<string> {
-  const bare = wikiBarePath(ownerName, repoName);
+async function ensureWikiRepo(ownerName: string, repoName: string, isOrg = false): Promise<string> {
+  const bare = wikiBarePath(ownerName, repoName, isOrg);
   if (!fs.existsSync(bare)) {
     await fs.promises.mkdir(path.dirname(bare), { recursive: true });
     await git(["init", "--bare", "--initial-branch=main", bare]);
@@ -34,7 +40,7 @@ export function registerWikiRoutes(app: FastifyInstance): void {
   app.get("/api/v1/repos/:owner/:repo/wiki", async (req) => {
     const p = req.params as { owner: string; repo: string };
     const { repo } = await requireRepoRead(req, p.owner, p.repo);
-    const bare = wikiBarePath(repo.owner_name, repo.name);
+    const bare = wikiBarePath(repo.owner_name, repo.name, !!repo.org_id);
     if (!fs.existsSync(bare)) return { pages: [] };
     const hasHead = await gitOk(["rev-parse", "--verify", "--quiet", "HEAD"], bare);
     if (!hasHead) return { pages: [] };
@@ -45,7 +51,7 @@ export function registerWikiRoutes(app: FastifyInstance): void {
   app.get("/api/v1/repos/:owner/:repo/wiki/:page", async (req) => {
     const p = req.params as { owner: string; repo: string; page: string };
     const { repo } = await requireRepoRead(req, p.owner, p.repo);
-    const bare = wikiBarePath(repo.owner_name, repo.name);
+    const bare = wikiBarePath(repo.owner_name, repo.name, !!repo.org_id);
     if (!fs.existsSync(bare)) throw notFound("wiki page not found");
     try {
       const { stdout } = await git(["show", `HEAD:${pageFile(decodeURIComponent(p.page))}`], bare);
@@ -60,7 +66,7 @@ export function registerWikiRoutes(app: FastifyInstance): void {
     const { repo, user } = await requireRepoRole(req, p.owner, p.repo, "Write");
     const b = (req.body || {}) as { content?: string; message?: string };
     if (typeof b.content !== "string") throw badRequest("content is required");
-    const bare = await ensureWikiRepo(repo.owner_name, repo.name);
+    const bare = await ensureWikiRepo(repo.owner_name, repo.name, !!repo.org_id);
     const page = decodeURIComponent(p.page);
     const file = pageFile(page);
     const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "sbgit-wiki-"));
@@ -82,7 +88,7 @@ export function registerWikiRoutes(app: FastifyInstance): void {
   app.delete("/api/v1/repos/:owner/:repo/wiki/:page", async (req) => {
     const p = req.params as { owner: string; repo: string; page: string };
     const { repo, user } = await requireRepoRole(req, p.owner, p.repo, "Write");
-    const bare = wikiBarePath(repo.owner_name, repo.name);
+    const bare = wikiBarePath(repo.owner_name, repo.name, !!repo.org_id);
     if (!fs.existsSync(bare)) throw notFound("wiki page not found");
     const page = decodeURIComponent(p.page);
     const file = pageFile(page);
