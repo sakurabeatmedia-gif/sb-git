@@ -14,6 +14,7 @@
  * nilai dummy di atas cukup karena tes ini tidak menyentuh JWT/DB).
  */
 import {
+  isTemplateConfigFile,
   parseBlankIssuesAllowed,
   parseMarkdownTemplate,
   parseTemplateFrontMatter,
@@ -111,6 +112,18 @@ check("config: null → blank diizinkan", parseBlankIssuesAllowed(null) === true
 check("config: tanpa kunci → blank diizinkan", parseBlankIssuesAllowed("contact_links:\n  - name: X\n") === true);
 check("config: false → blank dilarang", parseBlankIssuesAllowed("blank_issues_enabled: false\n") === false);
 check("config: true → blank diizinkan", parseBlankIssuesAllowed("blank_issues_enabled: true\n") === true);
+
+// 8. config.yml/config.yaml BUKAN template — tidak boleh bocor ke daftar.
+//    (P2-A fix: config.yml sempat muncul sebagai kartu "config" di pemilih
+//    template New issue karena addFile memperlakukan semua .yml sebagai form.)
+check("config file: .github/ISSUE_TEMPLATE/config.yml", isTemplateConfigFile(".github/ISSUE_TEMPLATE/config.yml") === true);
+check("config file: config.yaml", isTemplateConfigFile(".github/ISSUE_TEMPLATE/config.yaml") === true);
+check("config file: docs/.github juga dikecualikan", isTemplateConfigFile("docs/.github/ISSUE_TEMPLATE/config.yml") === true);
+check("config file: huruf besar tetap dikecualikan", isTemplateConfigFile(".github/ISSUE_TEMPLATE/CONFIG.YML") === true);
+check("config file: bug.md bukan config", isTemplateConfigFile(".github/ISSUE_TEMPLATE/bug.md") === false);
+check("config file: feature.yml bukan config", isTemplateConfigFile(".github/ISSUE_TEMPLATE/feature.yml") === false);
+check("config file: config-template.yml bukan config", isTemplateConfigFile(".github/ISSUE_TEMPLATE/config-template.yml") === false);
+check("config file: myconfig.yml bukan config", isTemplateConfigFile(".github/ISSUE_TEMPLATE/myconfig.yml") === false);
 
 if (failures) {
   console.log(`\n${failures} FAIL`);

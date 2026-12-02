@@ -5,7 +5,8 @@
  *   Issue:  .github/ISSUE_TEMPLATE/*.md, .github/ISSUE_TEMPLATE.md,
  *           docs/.github/ISSUE_TEMPLATE/*.md — plus issue form YAML
  *           (.yml/.yaml, dir yang sama) dan .github/ISSUE_TEMPLATE/config.yml
- *           (blank_issues_enabled).
+ *           (blank_issues_enabled — file konfigurasi, BUKAN template,
+ *           jadi tidak pernah dikembalikan sebagai entri template).
  *   PR:     .github/PULL_REQUEST_TEMPLATE.md, .github/pull_request_template.md,
  *           docs/.github/PULL_REQUEST_TEMPLATE.md,
  *           docs/.github/pull_request_template.md, PULL_REQUEST_TEMPLATE.md,
@@ -156,6 +157,20 @@ export function parseBlankIssuesAllowed(configContent: string | null): boolean {
   return m ? m[1] === "true" : true;
 }
 
+/**
+ * File konfigurasi pemilih template ala GitHub — BUKAN template.
+ * GitHub hanya mengenal dua nama ini di direktori ISSUE_TEMPLATE
+ * (`.github/` maupun `docs/.github/`): isinya `blank_issues_enabled`
+ * dan `contact_links`, tidak pernah dipakai sebagai template.
+ * Tanpa pengecualian ini, config.yml bocor ke daftar template sebagai
+ * entri "config" (is_form, body kosong) dan muncul sebagai kartu di
+ * pemilih template New issue.
+ */
+export function isTemplateConfigFile(filePath: string): boolean {
+  const base = (filePath.split("/").pop() || filePath).toLowerCase();
+  return base === "config.yml" || base === "config.yaml";
+}
+
 const ISSUE_TEMPLATE_DIRS = [".github/ISSUE_TEMPLATE", "docs/.github/ISSUE_TEMPLATE"];
 const ISSUE_SINGLE = ".github/ISSUE_TEMPLATE.md";
 const PR_TEMPLATE_DIRS = [".github/PULL_REQUEST_TEMPLATE"];
@@ -179,6 +194,8 @@ export async function listTemplates(
   const addFile = async (filePath: string) => {
     if (seen.has(filePath)) return;
     seen.add(filePath);
+    // config.yml/config.yaml = konfigurasi pemilih template, bukan template.
+    if (isTemplateConfigFile(filePath)) return;
     const raw = await showFile(bare, ref, filePath);
     if (raw === null) return;
     if (/\.ya?ml$/i.test(filePath)) {
