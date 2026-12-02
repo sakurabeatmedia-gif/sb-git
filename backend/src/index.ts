@@ -23,6 +23,7 @@ import { registerSettingsRoutes } from "./routes/settings";
 import { registerDomainRoutes } from "./routes/domains";
 import { servePagesRepo } from "./routes/repos";
 import { startDomainSync } from "./domains/domain-sync";
+import { startActionsScheduler } from "./actions-scheduler";
 import { handlePagesByHostname, rawHost, siteNotFoundHtml } from "./domains/host";
 import { registerOrgRoutes } from "./routes/orgs";
 import { registerDiscussionRoutes } from "./routes/discussions";
@@ -231,6 +232,14 @@ async function main(): Promise<void> {
     console.log("[sbgit] PAGES_SERVICE=1 — Pages-only mode: domain-sync tidak dijalankan (dimiliki service aplikasi)");
   } else {
     startDomainSync(); // cron tiap 5 menit + backoff; no-op bila env provider kosong
+    // Actions `on: schedule` (cron) — interval tiap menit, dedupe per
+    // slot UTC; no-op bila ACTIONS_SCHEDULE_ENABLED=0. Service
+    // Pages-only tidak menjalankannya (seperti domain-sync di atas):
+    // service aplikasi adalah satu-satunya pemilik worker itu.
+    try { startActionsScheduler(); } catch (err) {
+      // eslint-disable-next-line no-console
+      console.warn(`[sbgit] WARNING: Actions scheduler failed to start (${(err as Error).message}) — continuing without scheduled workflows`);
+    }
   }
   // eslint-disable-next-line no-console
   console.log(`[sbgit] HTTP listening on http://${config.host}:${config.port}`);

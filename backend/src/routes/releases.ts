@@ -10,8 +10,9 @@ import { pool } from "../collab-shared";
 import { config } from "../env";
 import {
   badRequest, notFound, requireRepoRead, requireRepoRole, git, gitOk,
-  repoBarePath, logActivity, dispatchWebhooks,
+  refSha, repoBarePath, logActivity, dispatchWebhooks,
 } from "../collab-shared";
+import { triggerReleaseRuns, triggerCreateRuns, type TriggerRepo } from "../actions-trigger";
 
 const MAX_ASSETS = 1000;
 const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024;
@@ -84,8 +85,10 @@ export function registerReleaseRoutes(app: FastifyInstance): void {
       throw badRequest(`target not found: ${target}`);
     }
     const tagRef = `refs/tags/${b.tag_name}`;
+    let tagCreated = false;
     if (!(await gitOk(["rev-parse", "--verify", "--quiet", tagRef], bare))) {
       await git(["tag", b.tag_name, targetRef], bare);
+      tagCreated = true;
     }
     try {
       const { rows } = await pool.query(
@@ -95,6 +98,16 @@ export function registerReleaseRoutes(app: FastifyInstance): void {
       );
       await logActivity(repo.id, user.id, "release_created", `Release ${b.tag_name} created`, { tag: b.tag_name });
       await dispatchWebhooks(repo.id, "release", { action: "published", release: rows[0], repository: `${repo.owner_name}/${repo.name}` });
+      // Actions (Tim SB Git Parity, A-5): `release` event (draft =
+      // `created`, otherwise `published`) + `create` event when the
+      // tag itself is new. Best-effort: a trigger failure must not
+      // fail the release that already landed.
+      try {
+        const triggerRepo: TriggerRepo = { id: repo.id, owner: repo.owner_name, name: repo.name, isOrg: !!repo.org_id, defaultBranch: repo.default_branch };
+        const headSha = (await refSha(bare, targetRef)) || "";
+        await triggerReleaseRuns({ repo: triggerRepo, tagName: b.tag_name, headSha, type: b.draft ? "created" : "published", actorId: user.id });
+        if (tagCreated) await triggerCreateRuns({ repo: triggerRepo, ref: tagRef, refType: "tag", headSha, actorId: user.id });
+      } catch { /* best-effort */ }
       return { release: rows[0] };
     } catch (err) {
       if ((err as { code?: string }).code === "23505") throw badRequest(`release already exists for tag ${b.tag_name}`);

@@ -1,16 +1,26 @@
 /**
- * SB Git — Actions runner (collab agent).
+ * SB Git — Actions runner (collab agent; diperluas Tim SB Git Parity).
  * Usage: RUNNER_TOKEN=<token> npm run runner
  * Polls GET /api/v1/actions/jobs/next, checks out the run's ref into a
  * work dir, runs steps, streams logs, completes the job.
  * Supported steps: `run:` (shell via bash) and `uses:` for the built-in
- * actions below. Any other `uses:` fails the step with a clear message
- * — the GitHub Actions catalogue is NOT claimed.
- * Built-ins (ronde 6):
+ * actions below, plus local composite actions and reusable workflows
+ * (`jobs.<id>.uses:` — workflow_call). Any other `uses:` fails the step
+ * with a clear message — the GitHub Actions catalogue is NOT claimed,
+ * and third-party actions are never downloaded or executed (see
+ * docs/actions-advanced.md).
+ * Built-ins (ronde 6 + parity):
  *  - actions/checkout — repository already checked out by the runner.
  *  - actions/setup-node — system node, version logged honestly.
  *  - actions/setup-python — system python3 (or pythonX.Y when that
  *    binary exists); requested version logged honestly.
+ *  - actions/setup-java — locally installed JDK only (JAVA_HOME or
+ *    `java` on PATH); fails clearly when no JDK exists — SB Git never
+ *    downloads a toolchain.
+ *  - actions/setup-go — locally installed Go only; same honest rule.
+ *  - actions/github-script — JS in a node:vm sandbox with
+ *    github.context + core only; github.rest/graphQL are NOT
+ *    supported (the runner has no user token).
  *  - actions/cache — real local cache: tarballs keyed by `key` under
  *    ACTIONS_CACHE_DIR, restored on exact key or `restore-keys`
  *    prefix, saved at job end when there was no exact hit.
@@ -20,6 +30,10 @@
  *  - actions/download-artifact — same-run artifacts only (a different
  *    run-id fails with a clear message); single artifact lands
  *    directly in `path`, all artifacts land in `path/<name>/`.
+ *  - ./.github/actions/<name> — local composite actions
+ *    (runs.using: composite only; node/docker actions are rejected).
+ *  - ./.github/workflows/<name>.yml (job-level uses) — reusable
+ *    workflows, local or from another repo on this same server.
  */
 import * as fs from "fs";
 import * as path from "path";
@@ -27,8 +41,10 @@ import * as crypto from "crypto";
 import { execFile, spawn } from "child_process";
 import { promisify } from "util";
 import { loadEnv, config, decryptSecret } from "./collab-shared";
-import { parseWorkflow } from "./workflow-parse";
-import { resolveArtifactPaths, hashFilesInDir } from "./actions-runner-util";
+import { parseWorkflow, type Workflow, type WorkflowJob, type WorkflowStep } from "./workflow-parse";
+import { resolveArtifactPaths, hashFilesInDir, detectJava, detectGo } from "./actions-runner-util";
+import { loadLocalAction, localActionName, COMPOSITE_MAX_DEPTH } from "./actions-composite";
+import { runGithubScript } from "./actions-script";
 
 loadEnv();
 
@@ -118,6 +134,519 @@ function humanBytes(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
+const BUILTIN_ACTIONS = [
+  "actions/checkout", "actions/setup-node", "actions/setup-python",
+  "actions/setup-java", "actions/setup-go", "actions/cache",
+  "actions/upload-artifact", "actions/download-artifact",
+  "actions/github-script",
+];
+
+/**
+ * What an unknown `uses:` gets instead of a silent failure or a
+ * crash: the honest list of what this runner can do, and why the
+ * requested action is not among them. Third-party actions are never
+ * downloaded or executed — SB Git never runs code fetched from the
+ * internet without review (see docs/actions-advanced.md).
+ */
+function unsupportedActionMessage(): string {
+  return (
+    `SB Git runs these built-ins: ${BUILTIN_ACTIONS.join(", ")}; plus local composite actions (./.github/actions/<name>). ` +
+    `Third-party actions from github.com are NOT downloaded or executed — use a local composite action or a run: step instead (see docs/actions-advanced.md).`
+  );
+}
+
+/** Reusable-workflow (`workflow_call`) nesting limit. */
+const WORKFLOW_CALL_MAX_DEPTH = 5;
+
+// ------------------------------------------------------------------ //
+// Step execution context. One job = one top-level ctx; reusable      //
+// workflows and composite actions get a child ctx with their own     //
+// inputs/secrets (secrets: only what the caller passed and the       //
+// callee declared; composite actions get NO secrets at all, GitHub   //
+// parity). The log function and the cache-save list are shared.      //
+// ------------------------------------------------------------------ //
+
+interface StepCtx {
+  inputs: Record<string, unknown>;
+  vars: Record<string, string>;
+  secrets: Record<string, string>;
+  secretValues: string[];
+  workDir: string;
+  repo: string;
+  ref: string;
+  event: string;
+  runId: string;
+  headSha: string;
+  workflowName: string;
+  jobName: string;
+  log: (text: string) => Promise<void>;
+  pendingCacheSaves: Array<{ key: string; paths: string }>;
+  /** Env accumulated by the job itself (e.g. JAVA_HOME from setup-java). */
+  jobEnvExtra: Record<string, string>;
+  /** Call chain for cycle detection: run:<id>, composite:<uses>, local:/remote: paths. */
+  callChain: string[];
+  depth: number;
+}
+
+/** Process env for a step: process + vars + ctx secrets + GITHUB_* +
+ * INPUT_* (from ctx inputs) + job extras + the job's own env. */
+function envForCtx(ctx: StepCtx, extraEnv: Record<string, string> = {}): Record<string, string> {
+  const env: Record<string, string> = {
+    ...process.env as Record<string, string>,
+    ...ctx.vars, ...ctx.secrets,
+    GITHUB_REF: ctx.ref, GITHUB_EVENT_NAME: ctx.event,
+    GITHUB_REPOSITORY: ctx.repo, GITHUB_RUN_ID: ctx.runId,
+    GITHUB_SHA: ctx.headSha,
+    ...ctx.jobEnvExtra,
+  };
+  for (const [k, v] of Object.entries(ctx.inputs)) {
+    if (typeof v === "string") env[`INPUT_${k.toUpperCase()}`] = v;
+  }
+  return { ...env, ...extraEnv };
+}
+
+/** Run steps in order; false on the first failure (job stops). */
+async function runSteps(steps: WorkflowStep[], ctx: StepCtx, extraEnv: Record<string, string>): Promise<boolean> {
+  for (const step of steps) {
+    if (!(await runOneStep(step, ctx, extraEnv))) return false;
+  }
+  return true;
+}
+
+async function runOneStep(step: WorkflowStep, ctx: StepCtx, extraEnv: Record<string, string>): Promise<boolean> {
+  const stepName = step.name || step.run?.split("\n")[0] || step.uses || "step";
+  await ctx.log(`::group::${stepName}`);
+  let ok: boolean;
+  if (step.if && step.if.trim() === "false") {
+    await ctx.log("(skipped: if condition false)");
+    ok = true;
+  } else if (step.uses) {
+    ok = await runUsesStep(step, ctx, extraEnv);
+  } else if (step.run) {
+    ok = await runShellStep(step, ctx, extraEnv);
+  } else {
+    await ctx.log("[runner] step has neither run: nor uses: — skipped");
+    ok = true;
+  }
+  await ctx.log("::endgroup::");
+  return ok;
+}
+
+async function runShellStep(step: WorkflowStep, ctx: StepCtx, extraEnv: Record<string, string>): Promise<boolean> {
+  const runText = interp(step.run!, ctx.inputs, ctx.vars, ctx.secrets, ctx.workDir);
+  const stepEnv: Record<string, string> = {};
+  for (const [k, v] of Object.entries(step.env || {})) stepEnv[k] = interp(v, ctx.inputs, ctx.vars, ctx.secrets, ctx.workDir);
+  const rc = await new Promise<number>((resolve) => {
+    const child = spawn("bash", ["-e", "-c", runText], { cwd: ctx.workDir, env: { ...envForCtx(ctx, extraEnv), ...stepEnv } });
+    child.stdout.on("data", (d) => { void ctx.log(mask(String(d).replace(/\n$/, ""), ctx.secretValues)); });
+    child.stderr.on("data", (d) => { void ctx.log(mask(String(d).replace(/\n$/, ""), ctx.secretValues)); });
+    child.on("close", (code) => resolve(code ?? 1));
+    child.on("error", () => resolve(1));
+  });
+  if (rc !== 0) {
+    await ctx.log(`[runner] step failed with exit code ${rc}`);
+    return false;
+  }
+  return true;
+}
+
+/** One `uses:` step. Returns false when the step fails the job. */
+async function runUsesStep(step: WorkflowStep, ctx: StepCtx, extraEnv: Record<string, string>): Promise<boolean> {
+  const { log, workDir } = ctx;
+  const uses = step.uses!.split("@")[0];
+  const withIn = step.with || {};
+  if (uses === "actions/checkout") {
+    await log("[runner] actions/checkout: repository already checked out by the runner");
+  } else if (uses === "actions/setup-node") {
+    const { stdout } = await execFileAsync("node", ["--version"]).catch(() => ({ stdout: "unknown\n" }));
+    await log(`[runner] actions/setup-node: using system node ${stdout.trim()} (requested: ${withIn["node-version"] || "any"}; only the installed system node is available)`);
+    if (withIn["node-version"]) await log(`[runner] note: requested node-version ${withIn["node-version"]} is not installed; continuing with system node`);
+  } else if (uses === "actions/setup-python") {
+    const want = (withIn["python-version"] || "").trim();
+    let py = "python3";
+    if (want) {
+      const m = want.match(/^(\d+)\.(\d+)/);
+      if (m) {
+        const cand = `python${m[1]}.${m[2]}`;
+        const ok = await execFileAsync(cand, ["--version"]).then(() => true).catch(() => false);
+        if (ok) py = cand;
+        else await log(`[runner] note: requested python-version ${want} (${cand}) is not installed; continuing with system python3`);
+      }
+    }
+    const ver = await execFileAsync(py, ["--version"]).then((r) => r.stdout.trim()).catch(() => "");
+    if (!ver) {
+      await log("[runner] actions/setup-python: no python interpreter found on this runner");
+      return false;
+    }
+    await log(`[runner] actions/setup-python: using ${py} ${ver} (requested: ${want || "any"})`);
+  } else if (uses === "actions/setup-java") {
+    const want = (withIn["java-version"] || "").trim();
+    const dist = (withIn["distribution"] || "").trim();
+    if (dist && !["temurin", "zulu", "adopt", "microsoft", "corretto"].includes(dist.toLowerCase())) {
+      await log(`[runner] note: distribution "${dist}" is not verified on this runner; using the locally installed JDK`);
+    }
+    const found = await detectJava();
+    if (!found) {
+      await log("[runner] actions/setup-java: no JDK installed on this runner — SB Git does not download toolchains; install a JDK on the runner host to use setup-java");
+      return false;
+    }
+    if (want) {
+      const wantMajor = want.match(/^(\d+)/)?.[1];
+      const gotMajor = found.version.match(/^(\d+)/)?.[1];
+      if (wantMajor && gotMajor && wantMajor !== gotMajor) {
+        await log(`[runner] note: requested java-version ${want} but the installed JDK is ${found.version}; continuing with the installed JDK`);
+      }
+    }
+    if (found.home) {
+      ctx.jobEnvExtra.JAVA_HOME = found.home;
+      await log(`[runner] actions/setup-java: using JDK ${found.version} at ${found.bin} (JAVA_HOME=${found.home})`);
+    } else {
+      await log(`[runner] actions/setup-java: using JDK ${found.version} at ${found.bin}`);
+    }
+  } else if (uses === "actions/setup-go") {
+    const want = (withIn["go-version"] || "").trim();
+    const found = await detectGo();
+    if (!found) {
+      await log("[runner] actions/setup-go: no Go toolchain installed on this runner — SB Git does not download toolchains; install Go on the runner host to use setup-go");
+      return false;
+    }
+    if (want) {
+      const wantNorm = want.replace(/^go/i, "");
+      const gotNorm = found.version.replace(/^go/i, "");
+      if (!gotNorm.startsWith(wantNorm)) {
+        await log(`[runner] note: requested go-version ${want} but the installed Go is ${found.version}; continuing with the installed Go`);
+      }
+    }
+    await log(`[runner] actions/setup-go: using Go ${found.version} at ${found.bin}`);
+  } else if (uses === "actions/github-script") {
+    const script = (withIn["script"] || "").trim();
+    if (!script) {
+      await log("[runner] actions/github-script: `with.script` is required");
+      return false;
+    }
+    try {
+      const { logs: scriptLogs } = await runGithubScript(script, {
+        eventName: ctx.event, ref: ctx.ref, sha: ctx.headSha,
+        repository: ctx.repo, runId: ctx.runId,
+        workflow: ctx.workflowName, job: ctx.jobName,
+        actor: null, payload: {},
+      }, { env: envForCtx(ctx, extraEnv) });
+      for (const l of scriptLogs) await log(l);
+      await log("[runner] actions/github-script: script completed");
+    } catch (err) {
+      await log(`[runner] actions/github-script: ${(err as Error).message}`);
+      return false;
+    }
+  } else if (uses === "actions/cache") {
+    const key = interp(withIn["key"] || "", ctx.inputs, ctx.vars, ctx.secrets, workDir).trim();
+    const pathsSpec = interp(withIn["path"] || "", ctx.inputs, ctx.vars, ctx.secrets, workDir);
+    if (!key) {
+      await log("[runner] actions/cache: `key` is required");
+      return false;
+    }
+    if (!pathsSpec.trim()) {
+      await log("[runner] actions/cache: `path` is required");
+      return false;
+    }
+    const entries = readCacheManifest();
+    const exact = entries.find((e) => e.key === key);
+    let restored = false;
+    if (exact && fs.existsSync(exact.file)) {
+      await execFileAsync("tar", ["-xzf", exact.file, "-C", workDir]).then(() => { restored = true; }).catch(() => undefined);
+      if (restored) await log(`[runner] actions/cache: cache hit — restored ${humanBytes(exact.size)} from key "${key}"`);
+    }
+    if (!restored) {
+      const restoreKeys = (withIn["restore-keys"] || "").split("\n").map((s) => interp(s, ctx.inputs, ctx.vars, ctx.secrets, workDir).trim()).filter(Boolean);
+      for (const rk of restoreKeys) {
+        const cand = entries
+          .filter((e) => e.key.startsWith(rk) && fs.existsSync(e.file))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+        if (!cand) continue;
+        const ok = await execFileAsync("tar", ["-xzf", cand.file, "-C", workDir]).then(() => true).catch(() => false);
+        if (ok) {
+          await log(`[runner] actions/cache: restored from restore-key "${rk}" (key "${cand.key}", ${humanBytes(cand.size)})`);
+          restored = true;
+          break;
+        }
+      }
+      if (!restored) await log(`[runner] actions/cache: cache miss for key "${key}" — will save at job end`);
+      ctx.pendingCacheSaves.push({ key, paths: pathsSpec });
+    }
+  } else if (uses === "actions/upload-artifact") {
+    const name = (withIn["name"] || "artifact").trim() || "artifact";
+    const pathSpec = interp(withIn["path"] || "", ctx.inputs, ctx.vars, ctx.secrets, workDir);
+    if (!pathSpec.trim()) {
+      await log("[runner] actions/upload-artifact: `path` is required");
+      return false;
+    }
+    const files = resolveArtifactPaths(workDir, pathSpec);
+    if (!files.length) {
+      const mode = (withIn["if-no-files-found"] || "warn").trim().toLowerCase();
+      if (mode === "error") {
+        await log(`[runner] actions/upload-artifact: no files matched path "${pathSpec}"`);
+        return false;
+      }
+      await log(`[runner] actions/upload-artifact: warning — no files matched path "${pathSpec}", nothing uploaded`);
+    } else {
+      const dest = path.join(config.actionsArtifactsDir, ctx.runId, name);
+      await fs.promises.rm(dest, { recursive: true, force: true });
+      await fs.promises.mkdir(dest, { recursive: true });
+      let bytes = 0;
+      const manifestFiles: Array<{ path: string; size: number }> = [];
+      for (const f of files) {
+        const src = path.join(workDir, f);
+        const dst = path.join(dest, f);
+        await fs.promises.mkdir(path.dirname(dst), { recursive: true });
+        await fs.promises.copyFile(src, dst);
+        const size = (await fs.promises.stat(src)).size;
+        bytes += size;
+        manifestFiles.push({ path: f, size });
+      }
+      await fs.promises.writeFile(
+        path.join(dest, "manifest.json"),
+        JSON.stringify({ name, run_id: ctx.runId, created_at: new Date().toISOString(), files: manifestFiles }, null, 2),
+      );
+      await log(`[runner] actions/upload-artifact: uploaded ${files.length} file(s) (${humanBytes(bytes)}) as artifact "${name}"`);
+    }
+  } else if (uses === "actions/download-artifact") {
+    const name = (withIn["name"] || "").trim();
+    const destRel = (withIn["path"] || ".").trim() || ".";
+    const runId = (withIn["run-id"] || "").trim();
+    if (runId && runId !== ctx.runId) {
+      await log(`[runner] actions/download-artifact: only artifacts from the current run are supported (run-id "${runId}" is not this run)`);
+      return false;
+    }
+    const runDir = path.join(config.actionsArtifactsDir, ctx.runId);
+    const destBase = path.join(workDir, destRel);
+    await fs.promises.mkdir(destBase, { recursive: true });
+    if (name) {
+      const src = path.join(runDir, name);
+      const manifestPath = path.join(src, "manifest.json");
+      if (!fs.existsSync(manifestPath)) {
+        await log(`[runner] actions/download-artifact: artifact "${name}" was not uploaded in this run`);
+        return false;
+      }
+      const manifest = JSON.parse(await fs.promises.readFile(manifestPath, "utf8")) as { files: Array<{ path: string }> };
+      let count = 0;
+      for (const f of manifest.files || []) {
+        const from = path.join(src, f.path);
+        const to = path.join(destBase, f.path);
+        await fs.promises.mkdir(path.dirname(to), { recursive: true });
+        await fs.promises.copyFile(from, to);
+        count++;
+      }
+      await log(`[runner] actions/download-artifact: downloaded artifact "${name}" (${count} file(s)) to "${destRel}"`);
+    } else {
+      let names: string[] = [];
+      try { names = (await fs.promises.readdir(runDir, { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => e.name); } catch { names = []; }
+      if (!names.length) {
+        await log("[runner] actions/download-artifact: no artifacts were uploaded in this run");
+        return false;
+      }
+      let total = 0;
+      for (const n of names) {
+        const manifestPath = path.join(runDir, n, "manifest.json");
+        let files: Array<{ path: string }> = [];
+        try { files = (JSON.parse(await fs.promises.readFile(manifestPath, "utf8")) as { files: Array<{ path: string }> }).files || []; } catch { files = []; }
+        let c = 0;
+        for (const f of files) {
+          const from = path.join(runDir, n, f.path);
+          const to = path.join(destBase, n, f.path);
+          await fs.promises.mkdir(path.dirname(to), { recursive: true });
+          await fs.promises.copyFile(from, to);
+          c++;
+        }
+        total += c;
+        await log(`[runner] actions/download-artifact: downloaded artifact "${n}" (${c} file(s)) to "${destRel}/${n}"`);
+      }
+      await log(`[runner] actions/download-artifact: downloaded ${names.length} artifact(s), ${total} file(s) total`);
+    }
+  } else if (localActionName(uses)) {
+    // Local composite action: ./.github/actions/<name>/action.yml.
+    let action;
+    try {
+      action = loadLocalAction(workDir, uses);
+    } catch (err) {
+      await log(`[runner] local action ${uses}: ${(err as Error).message}`);
+      return false;
+    }
+    if (action.runsUsing !== "composite") {
+      await log(`[runner] local action ${uses}: only composite actions are supported (runs.using is "${action.runsUsing || "(missing)"}" — node/docker actions are not executed by the SB Git runner; see docs/actions-advanced.md)`);
+      return false;
+    }
+    if (ctx.callChain.includes(`composite:${uses}`) || ctx.depth >= COMPOSITE_MAX_DEPTH) {
+      await log(`[runner] local action ${uses}: composite nesting too deep or cyclic (max depth ${COMPOSITE_MAX_DEPTH})`);
+      return false;
+    }
+    const actionInputs: Record<string, unknown> = {};
+    for (const [k, def] of Object.entries(action.inputs)) {
+      const raw = withIn[k];
+      if (raw !== undefined) actionInputs[k] = interp(raw, ctx.inputs, ctx.vars, ctx.secrets, workDir);
+      else if (def.default !== undefined) actionInputs[k] = def.default;
+      else if (def.required) {
+        await log(`[runner] local action ${uses}: required input "${k}" was not provided`);
+        return false;
+      }
+    }
+    for (const k of Object.keys(withIn)) {
+      if (!(k in action.inputs)) await log(`[runner] note: local action ${uses} has no input named "${k}"; ignoring it`);
+    }
+    await log(`[runner] local action ${uses}: running ${action.steps.length} composite step(s)`);
+    // Composite steps run WITHOUT the caller's secrets (GitHub parity:
+    // a composite action cannot read ${{ secrets.* }} — secrets must
+    // be passed in as `with:` inputs by the caller).
+    const childCtx: StepCtx = {
+      ...ctx,
+      inputs: actionInputs,
+      secrets: {},
+      callChain: [...ctx.callChain, `composite:${uses}`],
+      depth: ctx.depth + 1,
+    };
+    if (!(await runSteps(action.steps, childCtx, {}))) return false;
+  } else {
+    await log(`[runner] unsupported action: ${step.uses} — ${unsupportedActionMessage()}`);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * A job-level `uses:` — a reusable workflow (`on: workflow_call`).
+ * Resolves the called workflow (local `./.github/workflows/x.yml`, or
+ * `owner/repo/.github/workflows/x.yml@ref` from another repo on THIS
+ * server), validates it declares `workflow_call`, then runs its jobs'
+ * steps as part of this run, with the caller's `with:` as inputs and
+ * only the secrets the callee declared (or all of them with
+ * `secrets: inherit`). The called workflow's jobs run in the same job
+ * log, in file order; a nested `uses:` job recurses (depth limit +
+ * cycle detection). Cross-server calls (github.com) are refused with
+ * a clear message — SB Git never fetches workflow code from the
+ * internet.
+ */
+async function runCalledWorkflow(jobDef: WorkflowJob, ctx: StepCtx, extraEnv: Record<string, string>): Promise<boolean> {
+  const { log } = ctx;
+  const uses = jobDef.uses!;
+  await log(`[runner] workflow_call: resolving ${uses}`);
+  let calleeYaml: string;
+  let calleeId: string;
+  const local = uses.match(/^\.\/(\.github\/workflows\/[A-Za-z0-9._\/-]+\.ya?ml)$/);
+  const remote = uses.match(/^([^/\s]+)\/([^/\s]+)\/\.github\/workflows\/([A-Za-z0-9._\/-]+\.ya?ml)(?:@(.+))?$/);
+  if (local) {
+    const rel = local[1];
+    calleeId = `local:${rel}`;
+    try {
+      calleeYaml = await fs.promises.readFile(path.join(ctx.workDir, rel), "utf8");
+    } catch {
+      await log(`[runner] workflow_call: called workflow not found in this repo: ${rel}`);
+      return false;
+    }
+  } else if (remote) {
+    const [, owner, repo, file, refRaw] = remote;
+    calleeId = `remote:${owner}/${repo}/${file}@${refRaw || "HEAD"}`;
+    const bareCandidates = [
+      path.join(config.reposDir, "orgs", owner, `${repo}.git`),
+      path.join(config.reposDir, owner, `${repo}.git`),
+    ];
+    const bare = bareCandidates.find((p) => fs.existsSync(p));
+    if (!bare) {
+      await log(`[runner] workflow_call: repo ${owner}/${repo} not found on this server — cross-server workflow calls (e.g. github.com) are not supported`);
+      return false;
+    }
+    let ref = (refRaw || "").trim();
+    if (!ref) {
+      try {
+        const { stdout } = await execFileAsync("git", ["--git-dir", bare, "symbolic-ref", "--short", "HEAD"]);
+        ref = stdout.trim() || "main";
+      } catch { ref = "main"; }
+    }
+    try {
+      // `file` is only the basename — the regex already consumed
+      // `.github/workflows/`; the repo path needs it back.
+      const { stdout } = await execFileAsync("git", ["--git-dir", bare, "show", `${ref}:.github/workflows/${file}`]);
+      calleeYaml = stdout;
+    } catch {
+      await log(`[runner] workflow_call: workflow ${file} not found in ${owner}/${repo} at ref ${ref}`);
+      return false;
+    }
+  } else {
+    await log(`[runner] workflow_call: unsupported uses format "${uses}" — expected ./.github/workflows/<name>.yml or <owner>/<repo>/.github/workflows/<name>.yml@<ref>`);
+    return false;
+  }
+  if (ctx.callChain.includes(calleeId)) {
+    await log(`[runner] workflow_call: cycle detected — ${uses} is already in the call chain`);
+    return false;
+  }
+  if (ctx.depth >= WORKFLOW_CALL_MAX_DEPTH) {
+    await log(`[runner] workflow_call: nesting too deep (max ${WORKFLOW_CALL_MAX_DEPTH})`);
+    return false;
+  }
+  let calleeWf: Workflow;
+  try {
+    calleeWf = parseWorkflow(calleeYaml);
+  } catch (err) {
+    await log(`[runner] workflow_call: failed to parse ${uses}: ${(err as Error).message}`);
+    return false;
+  }
+  if (!calleeWf.on.includes("workflow_call")) {
+    await log(`[runner] workflow_call: called workflow ${uses} does not declare an \`on: workflow_call\` trigger`);
+    return false;
+  }
+  if (!calleeWf.jobs.length) {
+    await log(`[runner] workflow_call: called workflow ${uses} has no jobs`);
+    return false;
+  }
+  const callInputs: Record<string, unknown> = {};
+  for (const [k, def] of Object.entries(calleeWf.inputs)) {
+    const raw = jobDef.with?.[k];
+    if (raw !== undefined) callInputs[k] = interp(raw, ctx.inputs, ctx.vars, ctx.secrets, ctx.workDir);
+    else if (def.default !== undefined) callInputs[k] = def.default;
+    else if (def.required) {
+      await log(`[runner] workflow_call: required input "${k}" was not provided by the caller`);
+      return false;
+    }
+  }
+  for (const k of Object.keys(jobDef.with || {})) {
+    if (!(k in calleeWf.inputs)) await log(`[runner] note: called workflow ${uses} has no input named "${k}"; ignoring it`);
+  }
+  let callSecrets: Record<string, string> = {};
+  if (jobDef.secrets === "inherit") {
+    callSecrets = { ...ctx.secrets };
+  } else if (jobDef.secrets) {
+    for (const [name, expr] of Object.entries(jobDef.secrets)) {
+      if (!(name in calleeWf.secrets)) {
+        await log(`[runner] note: called workflow ${uses} does not declare secret "${name}"; not passing it`);
+        continue;
+      }
+      callSecrets[name] = interp(expr, ctx.inputs, ctx.vars, ctx.secrets, ctx.workDir);
+    }
+  }
+  for (const [name, def] of Object.entries(calleeWf.secrets)) {
+    if (def.required && !callSecrets[name]) {
+      await log(`[runner] workflow_call: required secret "${name}" was not provided by the caller`);
+      return false;
+    }
+  }
+  const childCtx: StepCtx = {
+    ...ctx,
+    inputs: callInputs,
+    secrets: callSecrets,
+    workflowName: calleeWf.name || uses,
+    callChain: [...ctx.callChain, calleeId],
+    depth: ctx.depth + 1,
+  };
+  await log(`[runner] workflow_call: running ${calleeWf.jobs.length} job(s) from ${uses}`);
+  for (const calleeJob of calleeWf.jobs) {
+    await log(`[runner] workflow_call: job "${calleeJob.name || calleeJob.id}"`);
+    const jobCtx: StepCtx = { ...childCtx, jobName: calleeJob.name || calleeJob.id };
+    if (calleeJob.uses) {
+      if (!(await runCalledWorkflow(calleeJob, jobCtx, calleeJob.env || {}))) return false;
+    } else if (!(await runSteps(calleeJob.steps, jobCtx, calleeJob.env || {}))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 async function runJob(job: JobPayload): Promise<void> {
   const secretValues: string[] = [];
   const secretEnv: Record<string, string> = {};
@@ -180,217 +709,36 @@ async function runJob(job: JobPayload): Promise<void> {
     const wf = parseWorkflow(wfRaw);
     const jobDef = wf.jobs.find((j) => (j.name || j.id) === job.name) || wf.jobs[0];
     if (!jobDef) throw new Error(`job ${job.name} not found in workflow file`);
-    const inputs = job.inputs || {};
-    const env: Record<string, string> = {
-      ...process.env as Record<string, string>,
-      ...varEnv, ...secretEnv,
-      GITHUB_REF: job.ref, GITHUB_EVENT_NAME: job.event,
-      GITHUB_REPOSITORY: job.repo, GITHUB_RUN_ID: job.run_id,
-      GITHUB_SHA: job.head_sha || "",
-    };
-    for (const [k, v] of Object.entries(inputs)) {
-      if (typeof v === "string") env[`INPUT_${k.toUpperCase()}`] = v;
-    }
-    const jobEnv = { ...env, ...(jobDef.env || {}) };
 
-    for (const step of jobDef.steps) {
-      const stepName = step.name || step.run?.split("\n")[0] || step.uses || "step";
-      await log(`::group::${stepName}`);
-      if (step.if && step.if.trim() === "false") { await log("(skipped: if condition false)"); await log("::endgroup::"); continue; }
-      if (step.uses) {
-        const uses = step.uses.split("@")[0];
-        const withIn = step.with || {};
-        if (uses === "actions/checkout") {
-          await log("[runner] actions/checkout: repository already checked out by the runner");
-        } else if (uses === "actions/setup-node") {
-          const { stdout } = await execFileAsync("node", ["--version"]).catch(() => ({ stdout: "unknown\n" }));
-          await log(`[runner] actions/setup-node: using system node ${stdout.trim()} (requested: ${withIn["node-version"] || "any"}; only the installed system node is available)`);
-          if (withIn["node-version"]) await log(`[runner] note: requested node-version ${withIn["node-version"]} is not installed; continuing with system node`);
-        } else if (uses === "actions/setup-python") {
-          const want = (withIn["python-version"] || "").trim();
-          let py = "python3";
-          if (want) {
-            const m = want.match(/^(\d+)\.(\d+)/);
-            if (m) {
-              const cand = `python${m[1]}.${m[2]}`;
-              const ok = await execFileAsync(cand, ["--version"]).then(() => true).catch(() => false);
-              if (ok) py = cand;
-              else await log(`[runner] note: requested python-version ${want} (${cand}) is not installed; continuing with system python3`);
-            }
-          }
-          const ver = await execFileAsync(py, ["--version"]).then((r) => r.stdout.trim()).catch(() => "");
-          if (!ver) {
-            await log(`[runner] actions/setup-python: no python interpreter found on this runner`);
-            conclusion = "failure";
-            await log("::endgroup::");
-            break;
-          }
-          await log(`[runner] actions/setup-python: using ${py} ${ver} (requested: ${want || "any"})`);
-        } else if (uses === "actions/cache") {
-          const key = interp(withIn["key"] || "", inputs, varEnv, secretEnv, workDir).trim();
-          const pathsSpec = interp(withIn["path"] || "", inputs, varEnv, secretEnv, workDir);
-          if (!key) {
-            await log("[runner] actions/cache: `key` is required");
-            conclusion = "failure";
-            await log("::endgroup::");
-            break;
-          }
-          if (!pathsSpec.trim()) {
-            await log("[runner] actions/cache: `path` is required");
-            conclusion = "failure";
-            await log("::endgroup::");
-            break;
-          }
-          const entries = readCacheManifest();
-          const exact = entries.find((e) => e.key === key);
-          let restored = false;
-          if (exact && fs.existsSync(exact.file)) {
-            await execFileAsync("tar", ["-xzf", exact.file, "-C", workDir]).then(() => { restored = true; }).catch(() => undefined);
-            if (restored) await log(`[runner] actions/cache: cache hit — restored ${humanBytes(exact.size)} from key "${key}"`);
-          }
-          if (!restored) {
-            const restoreKeys = (withIn["restore-keys"] || "").split("\n").map((s) => interp(s, inputs, varEnv, secretEnv, workDir).trim()).filter(Boolean);
-            for (const rk of restoreKeys) {
-              const cand = entries
-                .filter((e) => e.key.startsWith(rk) && fs.existsSync(e.file))
-                .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
-              if (!cand) continue;
-              const ok = await execFileAsync("tar", ["-xzf", cand.file, "-C", workDir]).then(() => true).catch(() => false);
-              if (ok) {
-                await log(`[runner] actions/cache: restored from restore-key "${rk}" (key "${cand.key}", ${humanBytes(cand.size)})`);
-                restored = true;
-                break;
-              }
-            }
-            if (!restored) await log(`[runner] actions/cache: cache miss for key "${key}" — will save at job end`);
-            pendingCacheSaves.push({ key, paths: pathsSpec });
-          }
-        } else if (uses === "actions/upload-artifact") {
-          const name = (withIn["name"] || "artifact").trim() || "artifact";
-          const pathSpec = interp(withIn["path"] || "", inputs, varEnv, secretEnv, workDir);
-          if (!pathSpec.trim()) {
-            await log("[runner] actions/upload-artifact: `path` is required");
-            conclusion = "failure";
-            await log("::endgroup::");
-            break;
-          }
-          const files = resolveArtifactPaths(workDir, pathSpec);
-          if (!files.length) {
-            const mode = (withIn["if-no-files-found"] || "warn").trim().toLowerCase();
-            if (mode === "error") {
-              await log(`[runner] actions/upload-artifact: no files matched path "${pathSpec}"`);
-              conclusion = "failure";
-              await log("::endgroup::");
-              break;
-            }
-            await log(`[runner] actions/upload-artifact: warning — no files matched path "${pathSpec}", nothing uploaded`);
-          } else {
-            const dest = path.join(config.actionsArtifactsDir, job.run_id, name);
-            await fs.promises.rm(dest, { recursive: true, force: true });
-            await fs.promises.mkdir(dest, { recursive: true });
-            let bytes = 0;
-            const manifestFiles: Array<{ path: string; size: number }> = [];
-            for (const f of files) {
-              const src = path.join(workDir, f);
-              const dst = path.join(dest, f);
-              await fs.promises.mkdir(path.dirname(dst), { recursive: true });
-              await fs.promises.copyFile(src, dst);
-              const size = (await fs.promises.stat(src)).size;
-              bytes += size;
-              manifestFiles.push({ path: f, size });
-            }
-            await fs.promises.writeFile(
-              path.join(dest, "manifest.json"),
-              JSON.stringify({ name, run_id: job.run_id, created_at: new Date().toISOString(), files: manifestFiles }, null, 2),
-            );
-            await log(`[runner] actions/upload-artifact: uploaded ${files.length} file(s) (${humanBytes(bytes)}) as artifact "${name}"`);
-          }
-        } else if (uses === "actions/download-artifact") {
-          const name = (withIn["name"] || "").trim();
-          const destRel = (withIn["path"] || ".").trim() || ".";
-          const runId = (withIn["run-id"] || "").trim();
-          if (runId && runId !== job.run_id) {
-            await log(`[runner] actions/download-artifact: only artifacts from the current run are supported (run-id "${runId}" is not this run)`);
-            conclusion = "failure";
-            await log("::endgroup::");
-            break;
-          }
-          const runDir = path.join(config.actionsArtifactsDir, job.run_id);
-          const destBase = path.join(workDir, destRel);
-          await fs.promises.mkdir(destBase, { recursive: true });
-          if (name) {
-            const src = path.join(runDir, name);
-            const manifestPath = path.join(src, "manifest.json");
-            if (!fs.existsSync(manifestPath)) {
-              await log(`[runner] actions/download-artifact: artifact "${name}" was not uploaded in this run`);
-              conclusion = "failure";
-              await log("::endgroup::");
-              break;
-            }
-            const manifest = JSON.parse(await fs.promises.readFile(manifestPath, "utf8")) as { files: Array<{ path: string }> };
-            let count = 0;
-            for (const f of manifest.files || []) {
-              const from = path.join(src, f.path);
-              const to = path.join(destBase, f.path);
-              await fs.promises.mkdir(path.dirname(to), { recursive: true });
-              await fs.promises.copyFile(from, to);
-              count++;
-            }
-            await log(`[runner] actions/download-artifact: downloaded artifact "${name}" (${count} file(s)) to "${destRel}"`);
-          } else {
-            let names: string[] = [];
-            try { names = (await fs.promises.readdir(runDir, { withFileTypes: true })).filter((e) => e.isDirectory()).map((e) => e.name); } catch { names = []; }
-            if (!names.length) {
-              await log("[runner] actions/download-artifact: no artifacts were uploaded in this run");
-              conclusion = "failure";
-              await log("::endgroup::");
-              break;
-            }
-            let total = 0;
-            for (const n of names) {
-              const manifestPath = path.join(runDir, n, "manifest.json");
-              let files: Array<{ path: string }> = [];
-              try { files = (JSON.parse(await fs.promises.readFile(manifestPath, "utf8")) as { files: Array<{ path: string }> }).files || []; } catch { files = []; }
-              let c = 0;
-              for (const f of files) {
-                const from = path.join(runDir, n, f.path);
-                const to = path.join(destBase, n, f.path);
-                await fs.promises.mkdir(path.dirname(to), { recursive: true });
-                await fs.promises.copyFile(from, to);
-                c++;
-              }
-              total += c;
-              await log(`[runner] actions/download-artifact: downloaded artifact "${n}" (${c} file(s)) to "${destRel}/${n}"`);
-            }
-            await log(`[runner] actions/download-artifact: downloaded ${names.length} artifact(s), ${total} file(s) total`);
-          }
-        } else {
-          await log(`[runner] unsupported action: ${step.uses} — built in: actions/checkout, actions/setup-node, actions/setup-python, actions/cache, actions/upload-artifact, actions/download-artifact`);
-          conclusion = "failure";
-          await log("::endgroup::");
-          break;
-        }
-      } else if (step.run) {
-        const runText = interp(step.run, inputs, varEnv, secretEnv, workDir);
-        const stepEnv: Record<string, string> = {};
-        for (const [k, v] of Object.entries(step.env || {})) stepEnv[k] = interp(v, inputs, varEnv, secretEnv, workDir);
-        const rc = await new Promise<number>((resolve) => {
-          const child = spawn("bash", ["-e", "-c", runText], { cwd: workDir, env: { ...jobEnv, ...stepEnv } });
-          child.stdout.on("data", (d) => { void log(mask(String(d).replace(/\n$/, ""), secretValues)); });
-          child.stderr.on("data", (d) => { void log(mask(String(d).replace(/\n$/, ""), secretValues)); });
-          child.on("close", (code) => resolve(code ?? 1));
-          child.on("error", () => resolve(1));
-        });
-        if (rc !== 0) {
-          await log(`[runner] step failed with exit code ${rc}`);
-          conclusion = "failure";
-          await log("::endgroup::");
-          break;
-        }
-      } else {
-        await log("[runner] step has neither run: nor uses: — skipped");
-      }
+    const ctx: StepCtx = {
+      inputs: job.inputs || {},
+      vars: varEnv,
+      secrets: secretEnv,
+      secretValues,
+      workDir,
+      repo: job.repo,
+      ref: job.ref,
+      event: job.event,
+      runId: job.run_id,
+      headSha: job.head_sha || "",
+      workflowName: wf.name || job.workflow_path,
+      jobName: jobDef.name || jobDef.id,
+      log,
+      pendingCacheSaves,
+      jobEnvExtra: {},
+      callChain: [`run:${job.run_id}`],
+      depth: 0,
+    };
+
+    if (jobDef.uses) {
+      // Reusable workflow call (A-7): the job IS the call.
+      await log(`::group::${jobDef.name || jobDef.id} (workflow_call)`);
+      const ok = await runCalledWorkflow(jobDef, ctx, jobDef.env || {});
       await log("::endgroup::");
+      if (!ok) conclusion = "failure";
+    } else {
+      const ok = await runSteps(jobDef.steps, ctx, jobDef.env || {});
+      if (!ok) conclusion = "failure";
     }
   } catch (err) {
     await log(`[runner] job failed: ${(err as Error).message}`);

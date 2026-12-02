@@ -10,8 +10,13 @@ import {
   nextNumber, notify, notifyMentions, notifyRepoWatchers, subscribe, logActivity,
   dispatchWebhooks, roleFor, type RepoRow, type AuthUser,
 } from "../collab-shared";
+import { triggerIssuesRuns, type TriggerRepo } from "../actions-trigger";
 
 export const FIXES_RE = /(?:fixes|closes|resolves)\s+#(\d+)/gi;
+
+function triggerRepoOf(repo: RepoRow): TriggerRepo {
+  return { id: repo.id, owner: repo.owner_name, name: repo.name, isOrg: !!repo.org_id, defaultBranch: repo.default_branch };
+}
 
 /** Close issues referenced by "Fixes #n / Closes #n / Resolves #n" in a message. */
 export async function closeIssuesFromMessage(
@@ -253,6 +258,10 @@ export function registerIssueRoutes(app: FastifyInstance): void {
     });
     await logActivity(repo.id, user.id, "issue_opened", `Issue #${n}: ${issue.title}`, { number: n });
     await dispatchWebhooks(repo.id, "issues", { action: "opened", issue: await issueJson(repo, issue), repository: `${repo.owner_name}/${repo.name}` });
+    // Actions (Tim SB Git Parity, A-5): `issues` event, activity
+    // `opened`. Best-effort: trigger gagal tidak boleh menggagalkan
+    // issue yang sudah dibuat.
+    await triggerIssuesRuns({ repo: triggerRepoOf(repo), number: n, type: "opened", actorId: user.id }).catch(() => undefined);
     return { issue: await issueJson(repo, issue) };
   });
 
@@ -310,6 +319,17 @@ export function registerIssueRoutes(app: FastifyInstance): void {
       }
     }
     const fresh = upd[0];
+    // Actions (Tim SB Git Parity, A-5): `issues` event. Hanya transisi
+    // nyata yang memicu: open -> closed, closed -> open, label
+    // dipasang, atau edit lain. Best-effort.
+    {
+      let activity: "closed" | "reopened" | "labeled" | "edited" | null = null;
+      if (b.state === "closed" && issue.state !== "closed") activity = "closed";
+      else if (b.state === "open" && issue.state === "closed") activity = "reopened";
+      else if (Array.isArray(b.labels)) activity = "labeled";
+      else if (b.title !== undefined || b.body !== undefined || b.assignee !== undefined || b.milestone_id !== undefined) activity = "edited";
+      if (activity) await triggerIssuesRuns({ repo: triggerRepoOf(repo), number: fresh.number, type: activity, actorId: user.id }).catch(() => undefined);
+    }
     if (assigneeId && assigneeId !== issue.assignee_id) {
       await subscribe(assigneeId, repo.id, "assign");
       await notify({ userId: assigneeId, repoId: repo.id, type: "issue", reason: "assign", title: `Assigned: ${fresh.title} (#${fresh.number})`, url: `/api/v1/repos/${repo.owner_name}/${repo.name}/issues/${fresh.number}`, actorId: user.id, refType: "issue", refNumber: fresh.number });
