@@ -99,6 +99,18 @@ for _port in 3001 1025; do
     echo "FAIL: port 3001 sudah dipakai — hentikan backend lain dulu"; exit 1
   fi
 done
+# Throwaway JWT secret (pola test-e2e.sh/test-e2e-collab.sh, commit 7372f69):
+# env.ts ALLOW_INSECURE_DEFAULTS only fills its own config, never
+# process.env — collab-shared.ts requireSecret() reads process.env
+# directly at module load and throws without a real >=32-char secret,
+# so a fresh clone + clean env crashes the backend at startup.
+# Generate a random per-run throwaway secret when none is supplied
+# (never written to a file); a caller-supplied ADMIN_JWT_SECRET is
+# respected as-is.
+if [ -z "${ADMIN_JWT_SECRET:-}" ]; then
+  ADMIN_JWT_SECRET="$(openssl rand -hex 32)"
+fi
+export ADMIN_JWT_SECRET
 PORT=3001 DATABASE_URL="$E2E_DATABASE_URL" REPOS_DIR="$E2E_REPOS_DIR" RELEASES_DIR="$E2E_RELEASES_DIR" \
   RATE_LIMIT_GLOBAL=10000 SMTP_HOST=127.0.0.1 SMTP_PORT=1025 SMTP_SECURE=false \
   SMTP_USER=tester SMTP_PASS=test-pw SMTP_FROM="SB Git <noreply@p1b.local>" \
