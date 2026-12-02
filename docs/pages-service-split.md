@@ -199,7 +199,13 @@ curl -s https://git.sbmedia.my.id/health
 - Tidak disentuh (milik worker lain): `backend/src/domains/cloudflare.ts`,
   `backend/src/domains/domain-sync.ts`, `backend/src/routes/domains.ts`.
 
-Commit: *(diisi setelah push — lihat laporan worker)*
+Commit: `b3399517944cb71dc13710a39402c91a599cf37d` — "SB Git: Pages-only
+service mode (PAGES_SERVICE=1) + split-service guide" (push 2026-12-02,
+6 file: `backend/src/env.ts`, `backend/src/index.ts`,
+`scripts/railway-start.sh`, `backend/.env.example`,
+`backend/scripts/smoke-pages-service.ts`, `docs/pages-service-split.md`).
+Terverifikasi: remote HEAD = commit ini, `backend/src/env.ts` remote
+mengandung `pagesService`, panduan ini ada di remote.
 
 ## 8. Rollback
 
