@@ -16,6 +16,14 @@
  *       "message": "...", "extensions": [".js", ".py"] } ] }
  * Invalid JSON / invalid regex is ignored and reported in the scan
  * summary (custom_rules_errors) instead of failing the scan.
+ *
+ * False-positive reduction (parity/security): built-in code rules only
+ * match in real code — a match whose start sits inside a line comment
+ * or a string literal is skipped (e.g. the word "eval" in a comment).
+ * This is an approximation (no full parser), so some noise remains.
+ * Secret rules and custom rules are NOT filtered this way: secrets live
+ * inside string literals, and custom rules may intentionally match
+ * comments (e.g. TODO/FIXME).
  */
 import * as crypto from "crypto";
 import { runOk } from "./util";
@@ -173,6 +181,328 @@ export const CODE_SCAN_RULES: CodeRule[] = [
     message: "eval in a shell script executes its argument as code — dangerous when the argument contains variables.",
     cwe: "CWE-95",
   },
+  {
+    id: "sh-curl-pipe-shell", name: "curl piped into a shell", severity: "high",
+    extensions: [".sh"],
+    pattern: "\\bcurl\\b[^|]*\\|\\s*(sudo\\s+)?(sh|bash)\\b",
+    message: "Piping curl output straight into a shell executes whatever the server returns (supply-chain RCE). Download the script, inspect it, then run it — never curl | sh.",
+    cwe: "CWE-829",
+  },
+  {
+    id: "js-settimeout-string", name: "setTimeout/setInterval with a string", severity: "high",
+    extensions: [".js", ".jsx", ".ts", ".tsx"],
+    pattern: "\\b(setTimeout|setInterval)\\s*\\(\\s*[\"'`]",
+    message: "setTimeout/setInterval with a string argument evaluates the string as code (like eval). Pass a function instead: setTimeout(() => ..., ms).",
+    cwe: "CWE-95",
+  },
+  {
+    id: "js-dangerously-set-inner-html", name: "React dangerouslySetInnerHTML", severity: "medium",
+    extensions: [".js", ".jsx", ".ts", ".tsx"],
+    pattern: "dangerouslySetInnerHTML",
+    message: "dangerouslySetInnerHTML inserts raw HTML without escaping (XSS). Only use it with sanitized HTML (e.g. DOMPurify), or render text/elements instead.",
+    cwe: "CWE-79",
+  },
+  {
+    id: "js-prototype-pollution", name: "Assignment to __proto__", severity: "high",
+    extensions: [".js", ".jsx", ".ts", ".tsx"],
+    pattern: "(\\[[\"']__proto__[\"']\\]\\s*=|__proto__\\s*=)",
+    message: "Assigning to __proto__ can pollute Object.prototype for the whole process. Never assign user-controlled keys; use Object.create(null) or a Map, and reject __proto__/constructor/prototype keys.",
+    cwe: "CWE-1321",
+  },
+  {
+    id: "js-unsafe-deserialize", name: "Unsafe deserialization (unserialize/deserialize)", severity: "high",
+    extensions: [".js", ".jsx", ".ts", ".tsx"],
+    pattern: "\\b(unserialize|deserialize)\\s*\\(",
+    message: "Deserializing untrusted data with unserialize/deserialize can execute arbitrary code. Use JSON.parse or another safe format, and never deserialize data you did not create.",
+    cwe: "CWE-502",
+  },
+  {
+    id: "js-ssrf-fetch", name: "fetch/axios with a built URL (SSRF)", severity: "medium",
+    extensions: [".js", ".jsx", ".ts", ".tsx"],
+    pattern: "\\b(fetch|axios\\.(get|post|put|delete|patch|request))\\s*\\(\\s*(`[^`]*\\$\\{|[^)]*\\+)",
+    message: "A URL built from concatenated or interpolated strings and fetched server-side can allow server-side request forgery (SSRF). Validate the URL against an allowlist of hosts and schemes before fetching.",
+    cwe: "CWE-918",
+  },
+  {
+    id: "js-path-traversal", name: "File read/write with a built path", severity: "medium",
+    extensions: [".js", ".jsx", ".ts", ".tsx"],
+    pattern: "\\b(readFileSync|readFile|createReadStream|createWriteStream|sendFile)\\s*\\(\\s*[^)]*\\+",
+    message: "A file path built by concatenation can allow path traversal (../) outside the intended directory. Resolve the path and verify it stays inside the allowed base directory.",
+    cwe: "CWE-22",
+  },
+  {
+    id: "js-open-redirect", name: "Redirect to a built URL", severity: "medium",
+    extensions: [".js", ".jsx", ".ts", ".tsx"],
+    pattern: "\\bredirect\\s*\\(\\s*(`[^`]*\\$\\{|[^)]*\\+)",
+    message: "Redirecting to a URL built from user input allows open-redirect phishing. Redirect only to relative paths or an allowlist of hosts.",
+    cwe: "CWE-601",
+  },
+  {
+    id: "js-shell-true", name: "child_process with shell: true", severity: "medium",
+    extensions: [".js", ".jsx", ".ts", ".tsx"],
+    pattern: "shell\\s*:\\s*true",
+    message: "shell: true runs the command through a shell, so interpolated input becomes command injection. Remove shell: true and pass the program + argument array instead; only keep it for a fixed command string.",
+    cwe: "CWE-78",
+  },
+  {
+    id: "js-redos-nested-quantifier", name: "Regex with a nested quantifier (ReDoS)", severity: "medium",
+    extensions: [".js", ".jsx", ".ts", ".tsx"],
+    pattern: "\\/[^\\/\\n]*\\([^()]*[+*][^()]*\\)[+*]",
+    message: "A regex with a nested quantifier like (a+)+ can take exponential time on crafted input (ReDoS). Rewrite the pattern without nested quantifiers, or cap input length and add a timeout.",
+    cwe: "CWE-1333",
+  },
+  {
+    id: "js-cors-wildcard", name: "Wildcard CORS origin", severity: "low",
+    extensions: [".js", ".jsx", ".ts", ".tsx"],
+    pattern: "[\"']Access-Control-Allow-Origin[\"']?\\s*[:,=]\\s*[\"']\\*[\"']",
+    message: "A wildcard CORS origin lets any site read responses. Restrict Access-Control-Allow-Origin to trusted origins, especially when credentials are involved.",
+    cwe: "CWE-942",
+  },
+  {
+    id: "py-os-system", name: "os.system()", severity: "high",
+    extensions: [".py"],
+    pattern: "\\bos\\.system\\s*\\(",
+    message: "os.system() runs the command through a shell: any interpolated input becomes command injection. Use subprocess.run([...], shell=False) with an argument list.",
+    cwe: "CWE-78",
+  },
+  {
+    id: "py-os-popen", name: "os.popen()", severity: "high",
+    extensions: [".py"],
+    pattern: "\\bos\\.popen\\s*\\(",
+    message: "os.popen() runs the command through a shell (command injection when input is interpolated). Use subprocess.run([...], shell=False) with an argument list.",
+    cwe: "CWE-78",
+  },
+  {
+    id: "py-marshal-loads", name: "marshal.loads() on untrusted data", severity: "high",
+    extensions: [".py"],
+    pattern: "\\bmarshal\\.(loads?|load)\\s*\\(",
+    message: "marshal.loads() on untrusted data is remote code execution — marshal is not safe for untrusted input. Use JSON or another safe format.",
+    cwe: "CWE-502",
+  },
+  {
+    id: "py-shelve-open", name: "shelve.open() (pickle-backed)", severity: "medium",
+    extensions: [".py"],
+    pattern: "\\bshelve\\.open\\s*\\(",
+    message: "shelve stores pickled objects: opening a shelve file you did not create can execute code on read. Only open shelve files you created yourself.",
+    cwe: "CWE-502",
+  },
+  {
+    id: "py-template-injection", name: "Server-side template injection (render_template_string)", severity: "high",
+    extensions: [".py"],
+    pattern: "\\brender_template_string\\s*\\(\\s*(f[\"']|[^)]*\\+)",
+    message: "render_template_string() with an f-string or concatenation lets template syntax from user input execute code (SSTI). Render templates from files with fixed names and pass user data as variables, never as template source.",
+    cwe: "CWE-94",
+  },
+  {
+    id: "py-weak-hash", name: "Weak hash (hashlib MD5/SHA-1)", severity: "medium",
+    extensions: [".py"],
+    pattern: "\\bhashlib\\.(md5|sha1)\\s*\\(",
+    message: "MD5 and SHA-1 are broken for security use (passwords, tokens, signatures). Use hashlib.sha256, or bcrypt/argon2 for passwords.",
+    cwe: "CWE-327",
+  },
+  {
+    id: "py-ssl-unverified-context", name: "Unverified SSL context", severity: "medium",
+    extensions: [".py"],
+    pattern: "\\bssl\\._create_unverified_context\\s*\\(",
+    message: "An unverified SSL context disables certificate checks (man-in-the-middle). Use ssl.create_default_context() instead.",
+    cwe: "CWE-295",
+  },
+  {
+    id: "py-random-token", name: "random module for a security value", severity: "low",
+    extensions: [".py"],
+    pattern: "(token|password|secret|api_?key|otp)\\w*\\s*=\\s*random\\.(random|randint|choice|randrange)\\s*\\(",
+    message: "The random module is not cryptographically secure — do not use it for tokens or passwords. Use secrets.token_hex / secrets.choice instead.",
+    cwe: "CWE-338",
+  },
+  {
+    id: "py-debug-true", name: "Web app run with debug=True", severity: "medium",
+    extensions: [".py"],
+    pattern: "\\.run\\s*\\([^)]*debug\\s*=\\s*True",
+    message: "Running a web app with debug=True in production exposes a debugger console (remote code execution) and stack traces. Never enable debug in production.",
+    cwe: "CWE-489",
+  },
+  {
+    id: "py-redos-nested-quantifier", name: "Regex with a nested quantifier (ReDoS)", severity: "medium",
+    extensions: [".py"],
+    pattern: "\\bre\\.(compile|match|search|fullmatch)\\s*\\(\\s*r?[\"'][^\"']*\\([^)]*[+*][^)]*\\)[+*]",
+    message: "A regex with a nested quantifier like (a+)+ can take exponential time on crafted input (ReDoS). Rewrite the pattern without nested quantifiers, or cap input length.",
+    cwe: "CWE-1333",
+  },
+  {
+    id: "py-ssrf-urlopen", name: "urlopen() with a built URL (SSRF)", severity: "medium",
+    extensions: [".py"],
+    pattern: "\\burlopen\\s*\\(\\s*[^)]*\\+",
+    message: "A URL built by concatenation and fetched server-side can allow server-side request forgery (SSRF). Validate the URL against an allowlist of hosts and schemes.",
+    cwe: "CWE-918",
+  },
+  {
+    id: "py-send-file-concat", name: "send_file() with a built path", severity: "medium",
+    extensions: [".py"],
+    pattern: "\\bsend_file\\s*\\(\\s*[^)]*(\\+|f[\"'])",
+    message: "send_file() with a path built by concatenation or an f-string can allow path traversal. Resolve the path and verify it stays inside the allowed directory, or use send_from_directory().",
+    cwe: "CWE-22",
+  },
+  {
+    id: "py-jwt-none", name: "JWT 'none' algorithm accepted", severity: "high",
+    extensions: [".py"],
+    pattern: "algorithms\\s*=\\s*\\[\\s*[\"']none[\"']",
+    message: "Accepting the 'none' JWT algorithm lets anyone forge a token with no signature. Remove 'none' from the allowed algorithms.",
+    cwe: "CWE-327",
+  },
+  {
+    id: "go-insecure-tls", name: "TLS verification disabled (InsecureSkipVerify)", severity: "high",
+    extensions: [".go"],
+    pattern: "InsecureSkipVerify\\s*:\\s*true",
+    message: "InsecureSkipVerify disables TLS certificate verification (man-in-the-middle). Remove it in production code.",
+    cwe: "CWE-295",
+  },
+  {
+    id: "go-md5-sha1", name: "Weak hash (md5/sha1.New)", severity: "medium",
+    extensions: [".go"],
+    pattern: "\\b(md5|sha1)\\.New\\s*\\(",
+    message: "MD5 and SHA-1 are broken for security use. Use crypto/sha256, or bcrypt/argon2 for passwords.",
+    cwe: "CWE-327",
+  },
+  {
+    id: "go-template-html", name: "template.HTML (unescaped HTML)", severity: "medium",
+    extensions: [".go"],
+    pattern: "\\btemplate\\.HTML\\s*\\(",
+    message: "template.HTML marks a string as trusted HTML and bypasses escaping (XSS). Only use it with sanitized HTML.",
+    cwe: "CWE-79",
+  },
+  {
+    id: "go-rand-seed", name: "math/rand Seed (predictable RNG)", severity: "low",
+    extensions: [".go"],
+    pattern: "\\brand\\.Seed\\s*\\(",
+    message: "math/rand seeded with a predictable value (e.g. the current time) is not secure. Use crypto/rand for security values.",
+    cwe: "CWE-338",
+  },
+  {
+    id: "java-deserialize", name: "Java deserialization (readObject)", severity: "high",
+    extensions: [".java"],
+    pattern: "\\breadObject\\s*\\(\\s*\\)",
+    message: "Java deserialization (readObject) of untrusted data is remote code execution. Do not deserialize untrusted streams; use a safe format (JSON) instead.",
+    cwe: "CWE-502",
+  },
+  {
+    id: "java-exec-concat", name: "Runtime.exec() with a built command", severity: "high",
+    extensions: [".java"],
+    pattern: "Runtime\\.getRuntime\\(\\)\\.exec\\s*\\(\\s*[^)]*\\+",
+    message: "Runtime.exec() with a command built by concatenation can allow command injection. Use ProcessBuilder with an argument list.",
+    cwe: "CWE-78",
+  },
+  {
+    id: "java-weak-digest", name: "Weak digest (MessageDigest MD5/SHA-1)", severity: "medium",
+    extensions: [".java"],
+    pattern: "MessageDigest\\.getInstance\\s*\\(\\s*\"(MD5|SHA-1)\"\\s*\\)",
+    message: "MD5 and SHA-1 are broken for security use. Use SHA-256, or bcrypt/argon2 for passwords.",
+    cwe: "CWE-327",
+  },
+  {
+    id: "java-math-random", name: "Math.random() for a security value", severity: "low",
+    extensions: [".java"],
+    pattern: "\\bMath\\.random\\s*\\(\\s*\\)",
+    message: "Math.random() is not cryptographically secure — do not use it for tokens or passwords. Use java.security.SecureRandom instead.",
+    cwe: "CWE-338",
+  },
+  {
+    id: "rb-eval", name: "Ruby eval()", severity: "high",
+    extensions: [".rb"],
+    pattern: "\\beval\\s*\\(",
+    message: "eval() runs arbitrary Ruby code from a string. If any part comes from user input this is remote code execution.",
+    cwe: "CWE-95",
+  },
+  {
+    id: "rb-system-concat", name: "Ruby system() with a built command", severity: "high",
+    extensions: [".rb"],
+    pattern: "\\bsystem\\s*\\(\\s*[^)]*(\\+|#\\{)",
+    message: "system() with a command built by concatenation or interpolation runs through a shell (command injection). Pass the program + argument array instead.",
+    cwe: "CWE-78",
+  },
+  {
+    id: "rb-yaml-load", name: "YAML.load() (unsafe deserialization)", severity: "high",
+    extensions: [".rb"],
+    pattern: "\\bYAML\\.load\\s*\\(",
+    message: "YAML.load() can construct arbitrary Ruby objects (remote code execution). Use YAML.safe_load() instead.",
+    cwe: "CWE-502",
+  },
+  {
+    id: "rb-open-uri-ssrf", name: "URI.open with a built URL (SSRF)", severity: "medium",
+    extensions: [".rb"],
+    pattern: "\\bURI\\.open\\s*\\(\\s*[^)]*\\+",
+    message: "A URL built by concatenation and opened server-side can allow server-side request forgery (SSRF). Validate the URL against an allowlist of hosts and schemes.",
+    cwe: "CWE-918",
+  },
+  {
+    id: "php-eval", name: "PHP eval()", severity: "high",
+    extensions: [".php"],
+    pattern: "\\beval\\s*\\(\\s*\\$",
+    message: "eval() runs arbitrary PHP code from a string — remote code execution when the input is user-controlled. Never eval user input.",
+    cwe: "CWE-95",
+  },
+  {
+    id: "php-unserialize", name: "PHP unserialize() on user input", severity: "high",
+    extensions: [".php"],
+    pattern: "\\bunserialize\\s*\\(\\s*\\$",
+    message: "unserialize() on user input is remote code execution. Use JSON, or pass allowed_classes to restrict which objects can be created.",
+    cwe: "CWE-502",
+  },
+  {
+    id: "php-shell-exec", name: "PHP shell function with user input", severity: "high",
+    extensions: [".php"],
+    pattern: "\\b(shell_exec|passthru|exec|system)\\s*\\(\\s*\\$",
+    message: "Shell functions with user input allow command injection. Escape arguments with escapeshellarg(), or avoid shelling out entirely.",
+    cwe: "CWE-78",
+  },
+  {
+    id: "php-sql-concat", name: "PHP SQL built by concatenation", severity: "high",
+    extensions: [".php"],
+    pattern: "->query\\s*\\(\\s*[^)]*\\.\\s*\\$",
+    message: "SQL built by concatenation is vulnerable to SQL injection. Use prepared statements with bound parameters.",
+    cwe: "CWE-89",
+  },
+  {
+    id: "php-include-user", name: "PHP include/require of user input", severity: "medium",
+    extensions: [".php"],
+    pattern: "\\b(include|require)(_once)?\\s*\\(\\s*\\$",
+    message: "Including a file path from user input allows local/remote file inclusion. Include only fixed paths from an allowlist.",
+    cwe: "CWE-98",
+  },
+  {
+    id: "rs-command-format", name: "Rust Command::new(format!(...))", severity: "medium",
+    extensions: [".rs"],
+    pattern: "Command::new\\s*\\(\\s*format!",
+    message: "Command::new(format!(...)) builds a command from a formatted string; if user input reaches it, arguments can be injected. Pass the program and each argument separately.",
+    cwe: "CWE-78",
+  },
+  {
+    id: "cs-sql-concat", name: "C# SQL built by concatenation", severity: "high",
+    extensions: [".cs"],
+    pattern: "\\bSqlCommand\\s*\\(\\s*[^)]*\\+",
+    message: "SQL built by concatenation is vulnerable to SQL injection. Use SqlParameter with placeholders.",
+    cwe: "CWE-89",
+  },
+  {
+    id: "cs-process-start", name: "C# Process.Start with a built command", severity: "medium",
+    extensions: [".cs"],
+    pattern: "Process\\.Start\\s*\\(\\s*[^)]*\\+",
+    message: "Process.Start with a command built by concatenation can allow command injection. Pass the program and arguments separately.",
+    cwe: "CWE-78",
+  },
+  {
+    id: "c-unsafe-string-func", name: "Unsafe C string function (strcpy/strcat/sprintf/gets)", severity: "high",
+    extensions: [".c", ".cpp", ".h"],
+    pattern: "\\b(strcpy|strcat|sprintf|gets)\\s*\\(",
+    message: "strcpy/strcat/sprintf/gets do not check buffer sizes (buffer overflow). Use strncpy/strncat/snprintf/fgets with explicit lengths.",
+    cwe: "CWE-120",
+  },
+  {
+    id: "c-system", name: "C system()", severity: "high",
+    extensions: [".c", ".cpp", ".h"],
+    pattern: "\\bsystem\\s*\\(",
+    message: "system() runs its argument through a shell (command injection). Use exec-family calls with an argument array.",
+    cwe: "CWE-78",
+  },
 ];
 
 /** Secret patterns from the push scanner, re-exposed as code-scanning rules (alerts, not blocks). */
@@ -299,20 +629,68 @@ export function scanContent(path: string, content: string, rules: CodeRule[]): C
       } catch {
         continue;
       }
-      if (re.test(line)) {
-        findings.push({
-          ruleId: rule.id,
-          ruleName: rule.name,
-          severity: rule.severity,
-          file: path,
-          line: i + 1,
-          snippet: line.trim().slice(0, 300),
-          message: rule.message,
-        });
-      }
+      const m = re.exec(line);
+      if (!m) continue;
+      // Built-in code rules only match in real code. Secret rules
+      // (id "secret-*") and custom rules ("custom-*") match anywhere:
+      // secrets live inside string literals, and custom rules may
+      // intentionally match comments (e.g. TODO/FIXME).
+      if (!rule.id.startsWith("secret-") && !rule.id.startsWith("custom-")
+        && !matchStartsInCode(line, m.index, ext)) continue;
+      findings.push({
+        ruleId: rule.id,
+        ruleName: rule.name,
+        severity: rule.severity,
+        file: path,
+        line: i + 1,
+        snippet: line.trim().slice(0, 300),
+        message: rule.message,
+      });
     }
   }
   return findings;
+}
+
+const SLASH_COMMENT_EXTS = new Set([
+  ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".java", ".php",
+  ".rs", ".cs", ".cpp", ".c", ".h",
+]);
+const HASH_COMMENT_EXTS = new Set([".py", ".sh", ".rb", ".pl", ".php"]);
+
+/**
+ * Is the character at `idx` real code, i.e. not inside a line/block
+ * comment and not inside a string literal? Approximation: a single-line
+ * scan tracking string state (' " `) with backslash escapes, `//` and
+ * `/* ... *\/` comments for C-like languages, `#` comments for
+ * Python/shell/Ruby/Perl/PHP. A regex literal containing `//` can fool
+ * it (rare); that is a known limitation, not a silent miss — the
+ * finding is merely skipped for that line.
+ */
+export function matchStartsInCode(line: string, idx: number, ext: string): boolean {
+  const slashComment = SLASH_COMMENT_EXTS.has(ext);
+  const hashComment = HASH_COMMENT_EXTS.has(ext);
+  let inStr: string | null = null;
+  let i = 0;
+  while (i < idx) {
+    const ch = line[i];
+    if (inStr) {
+      if (ch === "\\") { i += 2; continue; }
+      if (ch === inStr) inStr = null;
+      i++;
+      continue;
+    }
+    if (slashComment && ch === "/" && line[i + 1] === "/") return false;
+    if (slashComment && ch === "/" && line[i + 1] === "*") {
+      const end = line.indexOf("*/", i + 2);
+      if (end === -1 || end >= idx) return false;
+      i = end + 2;
+      continue;
+    }
+    if (hashComment && ch === "#") return false;
+    if (ch === "'" || ch === '"' || ch === "`") { inStr = ch; i++; continue; }
+    i++;
+  }
+  return inStr === null;
 }
 
 async function gitShow(bare: string, ref: string, file: string): Promise<string | null> {

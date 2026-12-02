@@ -54,6 +54,7 @@ export function registerSecurityScanRoutes(app: FastifyInstance): void {
     await requireRepoRead(req, p.owner, p.repo);
     return {
       engine: "SB Git pattern scanner (SAST-lite) — NOT CodeQL. Pattern matching only; no data-flow/taint analysis.",
+      rules_count: CODE_SCAN_RULES.length,
       rules: [...CODE_SCAN_RULES, ...secretRules()].map((r) => ({
         id: r.id, name: r.name, severity: r.severity, extensions: r.extensions, message: r.message, cwe: r.cwe || null,
       })),

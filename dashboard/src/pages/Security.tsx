@@ -85,6 +85,7 @@ export function SecurityPage({ owner, repo }: { owner: string; repo: string }) {
     [depState, depSeverity],
   );
   const depDb = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/security/dependabot/database`));
+  const csRules = useApi(() => api<{ rules_count?: number; rules?: unknown[] }>(`${csBase}/rules`));
   const csList = listOf<CodeAlert>(csAlerts.data);
   const depList = listOf<DepAlert>(depAlerts.data);
 
@@ -180,7 +181,8 @@ export function SecurityPage({ owner, repo }: { owner: string; repo: string }) {
         <Card className="p-4">
           <h2 className="mb-2 text-sm font-semibold">Code scanning</h2>
           <p className="text-sm text-[#7d8590]">
-            Pattern-based static scanner (SAST-lite): dangerous-code patterns + custom patterns from{' '}
+            Pattern-based static scanner (SAST-lite)
+            {typeof csRules.data?.rules_count === 'number' ? ` — ${csRules.data.rules_count} built-in rules` : ''}: dangerous-code patterns + custom patterns from{' '}
             <code>.sbgit/code-scanning.json</code>. Scanned automatically on push to the default branch.
             This is <strong>not CodeQL</strong> — no data-flow/taint analysis, so findings need human review.
           </p>
@@ -230,7 +232,7 @@ export function SecurityPage({ owner, repo }: { owner: string; repo: string }) {
             Dependencies are matched against a built-in curated advisory database
             ({typeof depDb.data?.entries === 'number' ? `${depDb.data.entries} entries` : '…'}
             {typeof depDb.data?.updated === 'string' ? `, updated ${depDb.data.updated}` : ''}) —{' '}
-            <strong>not the GitHub Advisory Database</strong>. A clean scan means no match in this small list,
+            <strong>not the GitHub Advisory Database</strong>. A clean scan means no match in this curated list,
             not that the dependencies are vulnerability-free. Matched against versions declared in manifests; lockfiles are not resolved.
           </p>
           <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -284,7 +286,7 @@ export function SecurityPage({ owner, repo }: { owner: string; repo: string }) {
           {graph.data && (
             <>
               <pre className="max-h-64 overflow-auto whitespace-pre-wrap text-xs">{JSON.stringify(graph.data, null, 2)}</pre>
-              <p className="mt-2 text-xs text-[#7d8590]">Parsed from manifests (package.json, requirements.txt, go.mod, Cargo.toml) in the default branch.</p>
+              <p className="mt-2 text-xs text-[#7d8590]">Parsed from manifests (package.json, requirements.txt, go.mod, Cargo.toml, composer.json, Gemfile) in the default branch.</p>
             </>
           )}
           <Button className="mt-3" onClick={sbom}>Download SBOM (SPDX JSON)</Button>

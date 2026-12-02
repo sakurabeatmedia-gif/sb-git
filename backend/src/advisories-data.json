@@ -1,1 +1,1047 @@
-{"advisories":[{"ecosystem":"npm","fixed_version":"4.17.21","id":"GHSA-29r9-5g4x-4r8x","package":"lodash","severity":"high","summary":"Prototype pollution in lodash (CVE-2020-8203)","url":"https://github.com/advisories/GHSA-29r9-5g4x-4r8x","vulnerable":"<4.17.21"},{"ecosystem":"npm","fixed_version":"4.17.20","id":"GHSA-35jh-r3h4-6jhm","package":"lodash","severity":"high","summary":"Prototype pollution via the merge function (CVE-2020-7608)","url":"https://github.com/advisories/GHSA-35jh-r3h4-6jhm","vulnerable":"<4.17.20"},{"ecosystem":"npm","fixed_version":"1.2.6","id":"GHSA-7p7h-4mm5-852v","package":"minimist","severity":"critical","summary":"Prototype pollution in minimist (CVE-2021-44906)","url":"https://github.com/advisories/GHSA-7p7h-4mm5-852v","vulnerable":"<1.2.6"},{"ecosystem":"npm","fixed_version":"0.21.1","id":"GHSA-4r6h-8v6p-xvw6","package":"axios","severity":"medium","summary":"Server-Side Request Forgery in axios (CVE-2020-28168)","url":"https://github.com/advisories/GHSA-4r6h-8v6p-xvw6","vulnerable":"<0.21.1"},{"ecosystem":"npm","fixed_version":"1.6.0","id":"GHSA-wf5p-g6vw-rhxx","package":"axios","severity":"medium","summary":"Cross-Site Request Forgery in axios (CVE-2023-45857)","url":"https://github.com/advisories/GHSA-wf5p-g6vw-rhxx","vulnerable":">=0.8.0 <1.6.0"},{"ecosystem":"npm","fixed_version":"9.0.0","id":"GHSA-8cf7-32cx-333g","package":"jsonwebtoken","severity":"high","summary":"Insecure default algorithm in jsonwebtoken (CVE-2022-23529)","url":"https://github.com/advisories/GHSA-8cf7-32cx-333g","vulnerable":"<9.0.0"},{"ecosystem":"npm","fixed_version":"7.5.2","id":"GHSA-c2qf-rxjj-qqgw","package":"semver","severity":"high","summary":"Regular Expression Denial of Service in semver (CVE-2022-25883)","url":"https://github.com/advisories/GHSA-c2qf-rxjj-qqgw","vulnerable":"<7.5.2"},{"ecosystem":"npm","fixed_version":"6.11.0","id":"GHSA-hrpp-h998-j3pp","package":"qs","severity":"high","summary":"Prototype pollution in qs (CVE-2022-24999)","url":"https://github.com/advisories/GHSA-hrpp-h998-j3pp","vulnerable":"<6.11.0"},{"ecosystem":"npm","fixed_version":"2.6.7","id":"GHSA-3xgq-45jj-v275","package":"node-fetch","severity":"high","summary":"node-fetch forwards Authorization headers to third-party hosts (CVE-2022-0235)","url":"https://github.com/advisories/GHSA-3xgq-45jj-v275","vulnerable":"<2.6.7"},{"ecosystem":"npm","fixed_version":"4.19.2","id":"GHSA-9wv6-86v2-598j","package":"express","severity":"medium","summary":"Path traversal in express serve-static (CVE-2024-43796)","url":"https://github.com/advisories/GHSA-9wv6-86v2-598j","vulnerable":">=4.0.0 <4.19.2"},{"ecosystem":"npm","fixed_version":"2.6.9","id":"GHSA-4p7r-cf85-9vqx","package":"debug","severity":"low","summary":"Regular Expression Denial of Service in debug (CVE-2017-16995)","url":"https://github.com/advisories/GHSA-4p7r-cf85-9vqx","vulnerable":"<2.6.9"},{"ecosystem":"npm","fixed_version":"4.7.7","id":"GHSA-f8q6-9vfh-5r8q","package":"handlebars","severity":"high","summary":"Remote code execution via prototype pollution in handlebars (CVE-2021-23369)","url":"https://github.com/advisories/GHSA-f8q6-9vfh-5r8q","vulnerable":"<4.7.7"},{"ecosystem":"npm","fixed_version":"6.1.11","id":"GHSA-6r4q-4qpg-pjc3","package":"tar","severity":"high","summary":"Arbitrary file creation / overwrite via tar extraction (CVE-2021-37713)","url":"https://github.com/advisories/GHSA-6r4q-4qpg-pjc3","vulnerable":"<6.1.11"},{"ecosystem":"npm","fixed_version":"8.4.31","id":"GHSA-c3h9-896r-86jm","package":"postcss","severity":"medium","summary":"Line return parsing error in postcss (CVE-2023-44270)","url":"https://github.com/advisories/GHSA-c3h9-896r-86jm","vulnerable":"<8.4.31"},{"ecosystem":"npm","fixed_version":"5.76.0","id":"GHSA-4v9v-hfq4-rm2v","package":"webpack","severity":"medium","summary":"Cross-realm object access in webpack (CVE-2023-28154)","url":"https://github.com/advisories/GHSA-4v9v-hfq4-rm2v","vulnerable":"<5.76.0"},{"ecosystem":"pip","fixed_version":"3.2.13","id":"GHSA-2c2m-59x9-fr3g","package":"django","severity":"medium","summary":"SQL injection via QuerySet.annotate / aggregate / extra (CVE-2022-23833)","url":"https://github.com/advisories/GHSA-2c2m-59x9-fr3g","vulnerable":">=2.2 <2.2.27 || >=3.0 <3.2.13 || >=4.0 <4.0.1"},{"ecosystem":"pip","fixed_version":"1.26.5","id":"GHSA-4rr6-2v6v-3w6r","package":"urllib3","severity":"medium","summary":"ReDoS in urllib3 when validating certificates (CVE-2021-33503)","url":"https://github.com/advisories/GHSA-4rr6-2v6v-3w6r","vulnerable":"<1.26.5"},{"ecosystem":"pip","fixed_version":"2.2.3","id":"GHSA-3m5j-7v6p-3w6v","package":"flask","severity":"high","summary":"Possible disclosure of permanent session cookie in Flask (CVE-2023-30861)","url":"https://github.com/advisories/GHSA-3m5j-7v6p-3w6v","vulnerable":"<2.2.3"},{"ecosystem":"pip","fixed_version":"5.4","id":"GHSA-cf4w-6wpx-rfc7","package":"pyyaml","severity":"high","summary":"Arbitrary code execution via yaml.full_load (CVE-2020-14343)","url":"https://github.com/advisories/GHSA-cf4w-6wpx-rfc7","vulnerable":"<5.4"},{"ecosystem":"pip","fixed_version":"10.0.1","id":"GHSA-3f63-cvjh-3q5q","package":"pillow","severity":"medium","summary":"Arbitrary code execution via the environment parameter in PIL.ImageMath.eval (CVE-2023-50447)","url":"https://github.com/advisories/GHSA-3f63-cvjh-3q5q","vulnerable":"<10.0.1"},{"ecosystem":"pip","fixed_version":"41.0.4","id":"GHSA-8v4j-7jgf-5rg9","package":"cryptography","severity":"medium","summary":"NULL pointer dereference in cryptography when loading PKCS#12 certificates (CVE-2023-49083)","url":"https://github.com/advisories/GHSA-8v4j-7jgf-5rg9","vulnerable":"<41.0.4"},{"ecosystem":"go","fixed_version":"3.2.0","id":"GHSA-6jch-2j6f-7r5r","package":"github.com/dgrijalva/jwt-go","severity":"high","summary":"jwt-go allows attackers to bypass intended access restrictions (CVE-2020-26160)","url":"https://github.com/advisories/GHSA-6jch-2j6f-7r5r","vulnerable":"<3.2.0"},{"ecosystem":"cargo","fixed_version":"1.5.5","id":"GHSA-9x9r-2r6m-9q9m","package":"regex","severity":"high","summary":"Regular Expression Denial of Service in the regex crate (CVE-2022-24713)","url":"https://github.com/advisories/GHSA-9x9r-2r6m-9q9m","vulnerable":"<1.5.5"},{"ecosystem":"cargo","fixed_version":"1.6.1","id":"GHSA-2v5p-7r6v-6v3q","package":"smallvec","severity":"high","summary":"Buffer overflow in smallvec (CVE-2021-25900)","url":"https://github.com/advisories/GHSA-2v5p-7r6v-6v3q","vulnerable":"<1.6.1"}],"note":"Curated built-in advisory database for SB Git Dependabot. This is a small, hand-maintained list of well-known public vulnerabilities (CVE/GHSA) — it is NOT the GitHub Advisory Database (100k+ entries) and does not claim full coverage. To update it, edit this file and restart the backend; the API reports the entry count and update date honestly.","updated":"2026-12-03","version":1}
+{
+  "version": 2,
+  "updated": "2026-12-03",
+  "note": "Curated built-in advisory database for SB Git Dependabot (npm, pip, go, cargo, composer, rubygems). This is a hand-maintained list of well-known public vulnerabilities (CVE/GHSA/RUSTSEC) — it is NOT the GitHub Advisory Database (100k+ entries) and does not claim full coverage. To update it, edit this file and restart the backend; the API reports the entry count and update date honestly.",
+  "advisories": [
+    {
+      "ecosystem": "npm",
+      "fixed_version": "4.17.21",
+      "id": "GHSA-29r9-5g4x-4r8x",
+      "package": "lodash",
+      "severity": "high",
+      "summary": "Prototype pollution in lodash (CVE-2020-8203)",
+      "url": "https://github.com/advisories/GHSA-29r9-5g4x-4r8x",
+      "vulnerable": "<4.17.21"
+    },
+    {
+      "ecosystem": "npm",
+      "fixed_version": "4.17.20",
+      "id": "GHSA-35jh-r3h4-6jhm",
+      "package": "lodash",
+      "severity": "high",
+      "summary": "Prototype pollution via the merge function (CVE-2020-7608)",
+      "url": "https://github.com/advisories/GHSA-35jh-r3h4-6jhm",
+      "vulnerable": "<4.17.20"
+    },
+    {
+      "ecosystem": "npm",
+      "fixed_version": "1.2.6",
+      "id": "GHSA-7p7h-4mm5-852v",
+      "package": "minimist",
+      "severity": "critical",
+      "summary": "Prototype pollution in minimist (CVE-2021-44906)",
+      "url": "https://github.com/advisories/GHSA-7p7h-4mm5-852v",
+      "vulnerable": "<1.2.6"
+    },
+    {
+      "ecosystem": "npm",
+      "fixed_version": "0.21.1",
+      "id": "GHSA-4r6h-8v6p-xvw6",
+      "package": "axios",
+      "severity": "medium",
+      "summary": "Server-Side Request Forgery in axios (CVE-2020-28168)",
+      "url": "https://github.com/advisories/GHSA-4r6h-8v6p-xvw6",
+      "vulnerable": "<0.21.1"
+    },
+    {
+      "ecosystem": "npm",
+      "fixed_version": "1.6.0",
+      "id": "GHSA-wf5p-g6vw-rhxx",
+      "package": "axios",
+      "severity": "medium",
+      "summary": "Cross-Site Request Forgery in axios (CVE-2023-45857)",
+      "url": "https://github.com/advisories/GHSA-wf5p-g6vw-rhxx",
+      "vulnerable": ">=0.8.0 <1.6.0"
+    },
+    {
+      "ecosystem": "npm",
+      "fixed_version": "9.0.0",
+      "id": "GHSA-8cf7-32cx-333g",
+      "package": "jsonwebtoken",
+      "severity": "high",
+      "summary": "Insecure default algorithm in jsonwebtoken (CVE-2022-23529)",
+      "url": "https://github.com/advisories/GHSA-8cf7-32cx-333g",
+      "vulnerable": "<9.0.0"
+    },
+    {
+      "ecosystem": "npm",
+      "fixed_version": "7.5.2",
+      "id": "GHSA-c2qf-rxjj-qqgw",
+      "package": "semver",
+      "severity": "high",
+      "summary": "Regular Expression Denial of Service in semver (CVE-2022-25883)",
+      "url": "https://github.com/advisories/GHSA-c2qf-rxjj-qqgw",
+      "vulnerable": "<7.5.2"
+    },
+    {
+      "ecosystem": "npm",
+      "fixed_version": "6.11.0",
+      "id": "GHSA-hrpp-h998-j3pp",
+      "package": "qs",
+      "severity": "high",
+      "summary": "Prototype pollution in qs (CVE-2022-24999)",
+      "url": "https://github.com/advisories/GHSA-hrpp-h998-j3pp",
+      "vulnerable": "<6.11.0"
+    },
+    {
+      "ecosystem": "npm",
+      "fixed_version": "2.6.7",
+      "id": "GHSA-3xgq-45jj-v275",
+      "package": "node-fetch",
+      "severity": "high",
+      "summary": "node-fetch forwards Authorization headers to third-party hosts (CVE-2022-0235)",
+      "url": "https://github.com/advisories/GHSA-3xgq-45jj-v275",
+      "vulnerable": "<2.6.7"
+    },
+    {
+      "ecosystem": "npm",
+      "fixed_version": "4.19.2",
+      "id": "GHSA-9wv6-86v2-598j",
+      "package": "express",
+      "severity": "medium",
+      "summary": "Path traversal in express serve-static (CVE-2024-43796)",
+      "url": "https://github.com/advisories/GHSA-9wv6-86v2-598j",
+      "vulnerable": ">=4.0.0 <4.19.2"
+    },
+    {
+      "ecosystem": "npm",
+      "fixed_version": "2.6.9",
+      "id": "GHSA-4p7r-cf85-9vqx",
+      "package": "debug",
+      "severity": "low",
+      "summary": "Regular Expression Denial of Service in debug (CVE-2017-16995)",
+      "url": "https://github.com/advisories/GHSA-4p7r-cf85-9vqx",
+      "vulnerable": "<2.6.9"
+    },
+    {
+      "ecosystem": "npm",
+      "fixed_version": "4.7.7",
+      "id": "GHSA-f8q6-9vfh-5r8q",
+      "package": "handlebars",
+      "severity": "high",
+      "summary": "Remote code execution via prototype pollution in handlebars (CVE-2021-23369)",
+      "url": "https://github.com/advisories/GHSA-f8q6-9vfh-5r8q",
+      "vulnerable": "<4.7.7"
+    },
+    {
+      "ecosystem": "npm",
+      "fixed_version": "6.1.11",
+      "id": "GHSA-6r4q-4qpg-pjc3",
+      "package": "tar",
+      "severity": "high",
+      "summary": "Arbitrary file creation / overwrite via tar extraction (CVE-2021-37713)",
+      "url": "https://github.com/advisories/GHSA-6r4q-4qpg-pjc3",
+      "vulnerable": "<6.1.11"
+    },
+    {
+      "ecosystem": "npm",
+      "fixed_version": "8.4.31",
+      "id": "GHSA-c3h9-896r-86jm",
+      "package": "postcss",
+      "severity": "medium",
+      "summary": "Line return parsing error in postcss (CVE-2023-44270)",
+      "url": "https://github.com/advisories/GHSA-c3h9-896r-86jm",
+      "vulnerable": "<8.4.31"
+    },
+    {
+      "ecosystem": "npm",
+      "fixed_version": "5.76.0",
+      "id": "GHSA-4v9v-hfq4-rm2v",
+      "package": "webpack",
+      "severity": "medium",
+      "summary": "Cross-realm object access in webpack (CVE-2023-28154)",
+      "url": "https://github.com/advisories/GHSA-4v9v-hfq4-rm2v",
+      "vulnerable": "<5.76.0"
+    },
+    {
+      "ecosystem": "pip",
+      "fixed_version": "3.2.13",
+      "id": "GHSA-2c2m-59x9-fr3g",
+      "package": "django",
+      "severity": "medium",
+      "summary": "SQL injection via QuerySet.annotate / aggregate / extra (CVE-2022-23833)",
+      "url": "https://github.com/advisories/GHSA-2c2m-59x9-fr3g",
+      "vulnerable": ">=2.2 <2.2.27 || >=3.0 <3.2.13 || >=4.0 <4.0.1"
+    },
+    {
+      "ecosystem": "pip",
+      "fixed_version": "1.26.5",
+      "id": "GHSA-4rr6-2v6v-3w6r",
+      "package": "urllib3",
+      "severity": "medium",
+      "summary": "ReDoS in urllib3 when validating certificates (CVE-2021-33503)",
+      "url": "https://github.com/advisories/GHSA-4rr6-2v6v-3w6r",
+      "vulnerable": "<1.26.5"
+    },
+    {
+      "ecosystem": "pip",
+      "fixed_version": "2.2.3",
+      "id": "GHSA-3m5j-7v6p-3w6v",
+      "package": "flask",
+      "severity": "high",
+      "summary": "Possible disclosure of permanent session cookie in Flask (CVE-2023-30861)",
+      "url": "https://github.com/advisories/GHSA-3m5j-7v6p-3w6v",
+      "vulnerable": "<2.2.3"
+    },
+    {
+      "ecosystem": "pip",
+      "fixed_version": "5.4",
+      "id": "GHSA-cf4w-6wpx-rfc7",
+      "package": "pyyaml",
+      "severity": "high",
+      "summary": "Arbitrary code execution via yaml.full_load (CVE-2020-14343)",
+      "url": "https://github.com/advisories/GHSA-cf4w-6wpx-rfc7",
+      "vulnerable": "<5.4"
+    },
+    {
+      "ecosystem": "pip",
+      "fixed_version": "10.0.1",
+      "id": "GHSA-3f63-cvjh-3q5q",
+      "package": "pillow",
+      "severity": "medium",
+      "summary": "Arbitrary code execution via the environment parameter in PIL.ImageMath.eval (CVE-2023-50447)",
+      "url": "https://github.com/advisories/GHSA-3f63-cvjh-3q5q",
+      "vulnerable": "<10.0.1"
+    },
+    {
+      "ecosystem": "pip",
+      "fixed_version": "41.0.4",
+      "id": "GHSA-8v4j-7jgf-5rg9",
+      "package": "cryptography",
+      "severity": "medium",
+      "summary": "NULL pointer dereference in cryptography when loading PKCS#12 certificates (CVE-2023-49083)",
+      "url": "https://github.com/advisories/GHSA-8v4j-7jgf-5rg9",
+      "vulnerable": "<41.0.4"
+    },
+    {
+      "ecosystem": "go",
+      "fixed_version": "3.2.0",
+      "id": "GHSA-6jch-2j6f-7r5r",
+      "package": "github.com/dgrijalva/jwt-go",
+      "severity": "high",
+      "summary": "jwt-go allows attackers to bypass intended access restrictions (CVE-2020-26160)",
+      "url": "https://github.com/advisories/GHSA-6jch-2j6f-7r5r",
+      "vulnerable": "<3.2.0"
+    },
+    {
+      "ecosystem": "cargo",
+      "fixed_version": "1.5.5",
+      "id": "GHSA-9x9r-2r6m-9q9m",
+      "package": "regex",
+      "severity": "high",
+      "summary": "Regular Expression Denial of Service in the regex crate (CVE-2022-24713)",
+      "url": "https://github.com/advisories/GHSA-9x9r-2r6m-9q9m",
+      "vulnerable": "<1.5.5"
+    },
+    {
+      "ecosystem": "cargo",
+      "fixed_version": "1.6.1",
+      "id": "GHSA-2v5p-7r6v-6v3q",
+      "package": "smallvec",
+      "severity": "high",
+      "summary": "Buffer overflow in smallvec (CVE-2021-25900)",
+      "url": "https://github.com/advisories/GHSA-2v5p-7r6v-6v3q",
+      "vulnerable": "<1.6.1"
+    },
+    {
+      "id": "CVE-2019-10744",
+      "ecosystem": "npm",
+      "package": "lodash",
+      "vulnerable": "<4.17.12",
+      "fixed_version": "4.17.12",
+      "severity": "high",
+      "summary": "Prototype pollution in lodash (CVE-2019-10744)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2019-10744"
+    },
+    {
+      "id": "CVE-2018-3721",
+      "ecosystem": "npm",
+      "package": "lodash",
+      "vulnerable": "<4.17.5",
+      "fixed_version": "4.17.5",
+      "severity": "high",
+      "summary": "Prototype pollution in lodash (CVE-2018-3721)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2018-3721"
+    },
+    {
+      "id": "CVE-2021-3807",
+      "ecosystem": "npm",
+      "package": "ansi-regex",
+      "vulnerable": "<5.0.1",
+      "fixed_version": "5.0.1",
+      "severity": "high",
+      "summary": "Regular Expression Denial of Service in ansi-regex (CVE-2021-3807)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2021-3807"
+    },
+    {
+      "id": "CVE-2020-15366",
+      "ecosystem": "npm",
+      "package": "ajv",
+      "vulnerable": "<6.12.3",
+      "fixed_version": "6.12.3",
+      "severity": "medium",
+      "summary": "Prototype pollution in ajv (CVE-2020-15366)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2020-15366"
+    },
+    {
+      "id": "CVE-2022-24785",
+      "ecosystem": "npm",
+      "package": "moment",
+      "vulnerable": "<2.29.2",
+      "fixed_version": "2.29.2",
+      "severity": "high",
+      "summary": "Path traversal in moment (CVE-2022-24785)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2022-24785"
+    },
+    {
+      "id": "CVE-2023-26136",
+      "ecosystem": "npm",
+      "package": "tough-cookie",
+      "vulnerable": "<4.1.3",
+      "fixed_version": "4.1.3",
+      "severity": "high",
+      "summary": "Prototype pollution in tough-cookie (CVE-2023-26136)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2023-26136"
+    },
+    {
+      "id": "CVE-2023-42282",
+      "ecosystem": "npm",
+      "package": "ip",
+      "vulnerable": "<2.0.1",
+      "fixed_version": "2.0.1",
+      "severity": "high",
+      "summary": "Server-Side Request Forgery in the ip package (CVE-2023-42282)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2023-42282"
+    },
+    {
+      "id": "CVE-2023-26159",
+      "ecosystem": "npm",
+      "package": "follow-redirects",
+      "vulnerable": "<1.15.4",
+      "fixed_version": "1.15.4",
+      "severity": "medium",
+      "summary": "Credentials may leak to a third party on redirect in follow-redirects (CVE-2023-26159)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2023-26159"
+    },
+    {
+      "id": "CVE-2022-0155",
+      "ecosystem": "npm",
+      "package": "follow-redirects",
+      "vulnerable": "<1.14.8",
+      "fixed_version": "1.14.8",
+      "severity": "medium",
+      "summary": "Authorization header leak on redirect in follow-redirects (CVE-2022-0155)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2022-0155"
+    },
+    {
+      "id": "CVE-2022-0536",
+      "ecosystem": "npm",
+      "package": "follow-redirects",
+      "vulnerable": "<1.14.7",
+      "fixed_version": "1.14.7",
+      "severity": "medium",
+      "summary": "Improper header handling in follow-redirects (CVE-2022-0536)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2022-0536"
+    },
+    {
+      "id": "CVE-2024-4067",
+      "ecosystem": "npm",
+      "package": "micromatch",
+      "vulnerable": "<4.0.8",
+      "fixed_version": "4.0.8",
+      "severity": "medium",
+      "summary": "Regular Expression Denial of Service in micromatch (CVE-2024-4067)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-4067"
+    },
+    {
+      "id": "CVE-2023-45133",
+      "ecosystem": "npm",
+      "package": "babel-traverse",
+      "vulnerable": "<7.23.2",
+      "fixed_version": "7.23.2",
+      "severity": "high",
+      "summary": "Prototype pollution / arbitrary code execution in @babel/traverse (CVE-2023-45133)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2023-45133"
+    },
+    {
+      "id": "CVE-2022-38900",
+      "ecosystem": "npm",
+      "package": "decode-uri-component",
+      "vulnerable": "<0.2.2",
+      "fixed_version": "0.2.2",
+      "severity": "medium",
+      "summary": "Regular Expression Denial of Service in decode-uri-component (CVE-2022-38900)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2022-38900"
+    },
+    {
+      "id": "CVE-2022-46175",
+      "ecosystem": "npm",
+      "package": "json5",
+      "vulnerable": "<2.2.2",
+      "fixed_version": "2.2.2",
+      "severity": "high",
+      "summary": "Prototype pollution in json5 (CVE-2022-46175)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2022-46175"
+    },
+    {
+      "id": "CVE-2020-28469",
+      "ecosystem": "npm",
+      "package": "glob-parent",
+      "vulnerable": "<5.1.2",
+      "fixed_version": "5.1.2",
+      "severity": "high",
+      "summary": "Regular Expression Denial of Service in glob-parent (CVE-2020-28469)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2020-28469"
+    },
+    {
+      "id": "CVE-2022-25881",
+      "ecosystem": "npm",
+      "package": "http-cache-semantics",
+      "vulnerable": "<4.1.1",
+      "fixed_version": "4.1.1",
+      "severity": "medium",
+      "summary": "Regular Expression Denial of Service in http-cache-semantics (CVE-2022-25881)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2022-25881"
+    },
+    {
+      "id": "CVE-2022-25878",
+      "ecosystem": "npm",
+      "package": "protobufjs",
+      "vulnerable": "<6.11.3",
+      "fixed_version": "6.11.3",
+      "severity": "high",
+      "summary": "Prototype pollution in protobufjs (CVE-2022-25878)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2022-25878"
+    },
+    {
+      "id": "CVE-2021-21315",
+      "ecosystem": "npm",
+      "package": "systeminformation",
+      "vulnerable": "<4.31.1",
+      "fixed_version": "4.31.1",
+      "severity": "high",
+      "summary": "Command injection in systeminformation (CVE-2021-21315)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2021-21315"
+    },
+    {
+      "id": "CVE-2021-3765",
+      "ecosystem": "npm",
+      "package": "validator",
+      "vulnerable": "<13.7.0",
+      "fixed_version": "13.7.0",
+      "severity": "medium",
+      "summary": "Cross-site scripting in validator.js (CVE-2021-3765)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2021-3765"
+    },
+    {
+      "id": "CVE-2024-29180",
+      "ecosystem": "npm",
+      "package": "jsonpath-plus",
+      "vulnerable": "<10.1.0",
+      "fixed_version": "10.1.0",
+      "severity": "high",
+      "summary": "Remote code execution in jsonpath-plus (CVE-2024-29180)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-29180"
+    },
+    {
+      "id": "CVE-2022-3517",
+      "ecosystem": "npm",
+      "package": "minimatch",
+      "vulnerable": "<3.0.5",
+      "fixed_version": "3.0.5",
+      "severity": "high",
+      "summary": "Regular Expression Denial of Service in minimatch (CVE-2022-3517)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2022-3517"
+    },
+    {
+      "id": "CVE-2022-29066",
+      "ecosystem": "npm",
+      "package": "ejs",
+      "vulnerable": "<3.1.7",
+      "fixed_version": "3.1.7",
+      "severity": "high",
+      "summary": "Template injection in ejs (CVE-2022-29066)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2022-29066"
+    },
+    {
+      "id": "CVE-2024-36361",
+      "ecosystem": "npm",
+      "package": "pug",
+      "vulnerable": "<3.0.3",
+      "fixed_version": "3.0.3",
+      "severity": "medium",
+      "summary": "Regular Expression Denial of Service in pug (CVE-2024-36361)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-36361"
+    },
+    {
+      "id": "CVE-2021-23358",
+      "ecosystem": "npm",
+      "package": "underscore",
+      "vulnerable": "<1.13.1",
+      "fixed_version": "1.13.1",
+      "severity": "high",
+      "summary": "Arbitrary code execution via _.template in underscore (CVE-2021-23358)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2021-23358"
+    },
+    {
+      "id": "CVE-2024-37890",
+      "ecosystem": "npm",
+      "package": "ws",
+      "vulnerable": "<8.17.1",
+      "fixed_version": "8.17.1",
+      "severity": "medium",
+      "summary": "Denial of service in ws when handling a request with many HTTP headers (CVE-2024-37890)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-37890"
+    },
+    {
+      "id": "CVE-2020-11022",
+      "ecosystem": "npm",
+      "package": "jquery",
+      "vulnerable": "<3.5.0",
+      "fixed_version": "3.5.0",
+      "severity": "medium",
+      "summary": "Cross-site scripting in jQuery via HTML injection (CVE-2020-11022)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2020-11022"
+    },
+    {
+      "id": "CVE-2020-11023",
+      "ecosystem": "npm",
+      "package": "jquery",
+      "vulnerable": "<3.5.0",
+      "fixed_version": "3.5.0",
+      "severity": "medium",
+      "summary": "Cross-site scripting in jQuery via HTML injection (CVE-2020-11023)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2020-11023"
+    },
+    {
+      "id": "CVE-2019-11358",
+      "ecosystem": "npm",
+      "package": "jquery",
+      "vulnerable": "<3.4.0",
+      "fixed_version": "3.4.0",
+      "severity": "medium",
+      "summary": "Prototype pollution in jQuery (CVE-2019-11358)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2019-11358"
+    },
+    {
+      "id": "CVE-2024-6780",
+      "ecosystem": "npm",
+      "package": "braces",
+      "vulnerable": "<3.0.3",
+      "fixed_version": "3.0.3",
+      "severity": "medium",
+      "summary": "Denial of service in braces (CVE-2024-6780)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-6780"
+    },
+    {
+      "id": "CVE-2024-47764",
+      "ecosystem": "npm",
+      "package": "cookie",
+      "vulnerable": "<0.7.0",
+      "fixed_version": "0.7.0",
+      "severity": "medium",
+      "summary": "Regular Expression Denial of Service in cookie (CVE-2024-47764)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-47764"
+    },
+    {
+      "id": "CVE-2024-43800",
+      "ecosystem": "npm",
+      "package": "serve-static",
+      "vulnerable": "<1.16.0",
+      "fixed_version": "1.16.0",
+      "severity": "medium",
+      "summary": "Cross-site scripting in serve-static (CVE-2024-43800)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-43800"
+    },
+    {
+      "id": "CVE-2024-43799",
+      "ecosystem": "npm",
+      "package": "send",
+      "vulnerable": "<0.19.0",
+      "fixed_version": "0.19.0",
+      "severity": "medium",
+      "summary": "Template injection in send (CVE-2024-43799)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-43799"
+    },
+    {
+      "id": "CVE-2024-45296",
+      "ecosystem": "npm",
+      "package": "path-to-regexp",
+      "vulnerable": "<0.1.12",
+      "fixed_version": "0.1.12",
+      "severity": "medium",
+      "summary": "Regular Expression Denial of Service in path-to-regexp (CVE-2024-45296)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-45296"
+    },
+    {
+      "id": "CVE-2023-32681",
+      "ecosystem": "pip",
+      "package": "requests",
+      "vulnerable": "<2.31.0",
+      "fixed_version": "2.31.0",
+      "severity": "medium",
+      "summary": "Proxy-Authorization header leak in requests (CVE-2023-32681)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2023-32681"
+    },
+    {
+      "id": "CVE-2018-18074",
+      "ecosystem": "pip",
+      "package": "requests",
+      "vulnerable": "<2.20.0",
+      "fixed_version": "2.20.0",
+      "severity": "medium",
+      "summary": "Credential leak on redirect in requests (CVE-2018-18074)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2018-18074"
+    },
+    {
+      "id": "CVE-2024-47081",
+      "ecosystem": "pip",
+      "package": "requests",
+      "vulnerable": "<2.32.4",
+      "fixed_version": "2.32.4",
+      "severity": "medium",
+      "summary": ".netrc credentials leak on redirect in requests (CVE-2024-47081)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-47081"
+    },
+    {
+      "id": "CVE-2023-41164",
+      "ecosystem": "pip",
+      "package": "django",
+      "vulnerable": ">=4.2 <4.2.4",
+      "fixed_version": "4.2.4",
+      "severity": "medium",
+      "summary": "Denial of service via django.utils.encoding.uri_to_iri (CVE-2023-41164)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2023-41164"
+    },
+    {
+      "id": "CVE-2024-27351",
+      "ecosystem": "pip",
+      "package": "django",
+      "vulnerable": ">=3.2 <3.2.25 || >=4.2 <4.2.11 || >=5.0 <5.0.4",
+      "fixed_version": "4.2.11",
+      "severity": "medium",
+      "summary": "Regular Expression Denial of Service in Django (CVE-2024-27351)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-27351"
+    },
+    {
+      "id": "CVE-2023-24580",
+      "ecosystem": "pip",
+      "package": "django",
+      "vulnerable": ">=2.2 <2.2.28 || >=3.2 <3.2.18 || >=4.0 <4.0.10 || >=4.1 <4.1.7",
+      "fixed_version": "4.1.7",
+      "severity": "medium",
+      "summary": "Regular Expression Denial of Service in Django (CVE-2023-24580)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2023-24580"
+    },
+    {
+      "id": "CVE-2024-22195",
+      "ecosystem": "pip",
+      "package": "jinja2",
+      "vulnerable": "<3.1.3",
+      "fixed_version": "3.1.3",
+      "severity": "medium",
+      "summary": "Cross-site scripting via the |attr filter in Jinja2 (CVE-2024-22195)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-22195"
+    },
+    {
+      "id": "CVE-2024-56201",
+      "ecosystem": "pip",
+      "package": "jinja2",
+      "vulnerable": "<3.1.5",
+      "fixed_version": "3.1.5",
+      "severity": "high",
+      "summary": "Sandbox breakout in Jinja2 (CVE-2024-56201)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-56201"
+    },
+    {
+      "id": "CVE-2024-56326",
+      "ecosystem": "pip",
+      "package": "jinja2",
+      "vulnerable": "<3.1.5",
+      "fixed_version": "3.1.5",
+      "severity": "high",
+      "summary": "Sandbox breakout via the |attr filter in Jinja2 (CVE-2024-56326)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-56326"
+    },
+    {
+      "id": "CVE-2023-43804",
+      "ecosystem": "pip",
+      "package": "urllib3",
+      "vulnerable": "<2.0.7",
+      "fixed_version": "2.0.7",
+      "severity": "medium",
+      "summary": "Request body not stripped after a 303 redirect in urllib3 (CVE-2023-43804)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2023-43804"
+    },
+    {
+      "id": "CVE-2023-45803",
+      "ecosystem": "pip",
+      "package": "urllib3",
+      "vulnerable": "<2.0.7",
+      "fixed_version": "2.0.7",
+      "severity": "medium",
+      "summary": "Request body leak on redirect in urllib3 (CVE-2023-45803)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2023-45803"
+    },
+    {
+      "id": "CVE-2022-45198",
+      "ecosystem": "pip",
+      "package": "pillow",
+      "vulnerable": "<9.3.0",
+      "fixed_version": "9.3.0",
+      "severity": "high",
+      "summary": "Arbitrary code execution via font handling in Pillow (CVE-2022-45198)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2022-45198"
+    },
+    {
+      "id": "CVE-2020-1747",
+      "ecosystem": "pip",
+      "package": "pyyaml",
+      "vulnerable": "<5.3.1",
+      "fixed_version": "5.3.1",
+      "severity": "high",
+      "summary": "Arbitrary code execution via yaml.full_load in PyYAML (CVE-2020-1747)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2020-1747"
+    },
+    {
+      "id": "CVE-2024-12797",
+      "ecosystem": "pip",
+      "package": "cryptography",
+      "vulnerable": "<44.0.2",
+      "fixed_version": "44.0.2",
+      "severity": "medium",
+      "summary": "Out-of-bounds write in cryptography when parsing RFC 7250 certificates (CVE-2024-12797)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-12797"
+    },
+    {
+      "id": "CVE-2024-6345",
+      "ecosystem": "pip",
+      "package": "setuptools",
+      "vulnerable": "<70.0.0",
+      "fixed_version": "70.0.0",
+      "severity": "high",
+      "summary": "Remote code execution via package_index in setuptools (CVE-2024-6345)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-6345"
+    },
+    {
+      "id": "CVE-2025-47273",
+      "ecosystem": "pip",
+      "package": "setuptools",
+      "vulnerable": "<78.1.1",
+      "fixed_version": "78.1.1",
+      "severity": "high",
+      "summary": "Path traversal in setuptools package extraction (CVE-2025-47273)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2025-47273"
+    },
+    {
+      "id": "CVE-2024-23334",
+      "ecosystem": "pip",
+      "package": "aiohttp",
+      "vulnerable": "<3.9.2",
+      "fixed_version": "3.9.2",
+      "severity": "high",
+      "summary": "Path traversal in aiohttp static routes (CVE-2024-23334)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-23334"
+    },
+    {
+      "id": "CVE-2024-30251",
+      "ecosystem": "pip",
+      "package": "aiohttp",
+      "vulnerable": "<3.9.4",
+      "fixed_version": "3.9.4",
+      "severity": "medium",
+      "summary": "Directory traversal in aiohttp (CVE-2024-30251)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-30251"
+    },
+    {
+      "id": "CVE-2023-24029",
+      "ecosystem": "pip",
+      "package": "tornado",
+      "vulnerable": "<6.3.3",
+      "fixed_version": "6.3.3",
+      "severity": "medium",
+      "summary": "CRLF injection via the CurlAsyncHTTPClient in Tornado (CVE-2023-24029)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2023-24029"
+    },
+    {
+      "id": "CVE-2023-5752",
+      "ecosystem": "pip",
+      "package": "pip",
+      "vulnerable": "<23.3",
+      "fixed_version": "23.3",
+      "severity": "medium",
+      "summary": "Path traversal in pip archive extraction (CVE-2023-5752)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2023-5752"
+    },
+    {
+      "id": "CVE-2024-24762",
+      "ecosystem": "pip",
+      "package": "python-multipart",
+      "vulnerable": "<0.0.7",
+      "fixed_version": "0.0.7",
+      "severity": "medium",
+      "summary": "Regular Expression Denial of Service in python-multipart (CVE-2024-24762)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-24762"
+    },
+    {
+      "id": "CVE-2024-3651",
+      "ecosystem": "pip",
+      "package": "idna",
+      "vulnerable": "<3.7",
+      "fixed_version": "3.7",
+      "severity": "medium",
+      "summary": "Denial of service in idna (CVE-2024-3651)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-3651"
+    },
+    {
+      "id": "CVE-2024-5569",
+      "ecosystem": "pip",
+      "package": "zipp",
+      "vulnerable": "<3.19.1",
+      "fixed_version": "3.19.1",
+      "severity": "medium",
+      "summary": "Path traversal in zipp (CVE-2024-5569)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-5569"
+    },
+    {
+      "id": "CVE-2024-6827",
+      "ecosystem": "pip",
+      "package": "gunicorn",
+      "vulnerable": "<22.0.0",
+      "fixed_version": "22.0.0",
+      "severity": "medium",
+      "summary": "HTTP request smuggling in Gunicorn (CVE-2024-6827)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-6827"
+    },
+    {
+      "id": "CVE-2024-47874",
+      "ecosystem": "pip",
+      "package": "starlette",
+      "vulnerable": "<0.41.3",
+      "fixed_version": "0.41.3",
+      "severity": "medium",
+      "summary": "Denial of service in Starlette (CVE-2024-47874)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-47874"
+    },
+    {
+      "id": "CVE-2021-33430",
+      "ecosystem": "pip",
+      "package": "numpy",
+      "vulnerable": "<1.22.0",
+      "fixed_version": "1.22.0",
+      "severity": "medium",
+      "summary": "Buffer overflow in NumPy (CVE-2021-33430)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2021-33430"
+    },
+    {
+      "id": "CVE-2024-34064",
+      "ecosystem": "pip",
+      "package": "werkzeug",
+      "vulnerable": "<3.0.2",
+      "fixed_version": "3.0.2",
+      "severity": "medium",
+      "summary": "CRLF injection in Werkzeug (CVE-2024-34064)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-34064"
+    },
+    {
+      "id": "CVE-2023-26125",
+      "ecosystem": "go",
+      "package": "github.com/gin-gonic/gin",
+      "vulnerable": "<1.9.1",
+      "fixed_version": "1.9.1",
+      "severity": "medium",
+      "summary": "Header injection in Gin (CVE-2023-26125)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2023-26125"
+    },
+    {
+      "id": "CVE-2023-48795",
+      "ecosystem": "go",
+      "package": "golang.org/x/crypto",
+      "vulnerable": "<0.17.0",
+      "fixed_version": "0.17.0",
+      "severity": "high",
+      "summary": "Terrapin attack: prefix truncation in SSH (CVE-2023-48795)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2023-48795"
+    },
+    {
+      "id": "CVE-2023-44487",
+      "ecosystem": "go",
+      "package": "golang.org/x/net",
+      "vulnerable": "<0.17.0",
+      "fixed_version": "0.17.0",
+      "severity": "high",
+      "summary": "HTTP/2 rapid reset denial of service (CVE-2023-44487)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2023-44487"
+    },
+    {
+      "id": "CVE-2024-24786",
+      "ecosystem": "go",
+      "package": "golang.org/x/net",
+      "vulnerable": "<0.23.0",
+      "fixed_version": "0.23.0",
+      "severity": "medium",
+      "summary": "HTML injection in golang.org/x/net/html (CVE-2024-24786)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-24786"
+    },
+    {
+      "id": "CVE-2021-3121",
+      "ecosystem": "go",
+      "package": "github.com/gogo/protobuf",
+      "vulnerable": "<1.3.2",
+      "fixed_version": "1.3.2",
+      "severity": "high",
+      "summary": "Integer overflow in gogo/protobuf (CVE-2021-3121)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2021-3121"
+    },
+    {
+      "id": "CVE-2021-22570",
+      "ecosystem": "go",
+      "package": "github.com/golang/protobuf",
+      "vulnerable": "<1.5.2",
+      "fixed_version": "1.5.2",
+      "severity": "medium",
+      "summary": "Out-of-bounds write in golang/protobuf (CVE-2021-22570)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2021-22570"
+    },
+    {
+      "id": "CVE-2024-21626",
+      "ecosystem": "go",
+      "package": "github.com/docker/docker",
+      "vulnerable": "<25.0.2",
+      "fixed_version": "25.0.2",
+      "severity": "high",
+      "summary": "Container breakout via runc in Docker (CVE-2024-21626)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-21626"
+    },
+    {
+      "id": "CVE-2024-45337",
+      "ecosystem": "go",
+      "package": "golang.org/x/crypto",
+      "vulnerable": "<0.31.0",
+      "fixed_version": "0.31.0",
+      "severity": "medium",
+      "summary": "Misuse of ServerConfig in golang.org/x/crypto (CVE-2024-45337)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-45337"
+    },
+    {
+      "id": "CVE-2020-26160",
+      "ecosystem": "go",
+      "package": "github.com/golang-jwt/jwt/v4",
+      "vulnerable": "<4.4.2",
+      "fixed_version": "4.4.2",
+      "severity": "high",
+      "summary": "jwt-go allows attackers to bypass intended access restrictions (CVE-2020-26160)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2020-26160"
+    },
+    {
+      "id": "CVE-2021-25907",
+      "ecosystem": "cargo",
+      "package": "smallvec",
+      "vulnerable": "<1.6.1",
+      "fixed_version": "1.6.1",
+      "severity": "high",
+      "summary": "Buffer overflow in smallvec (CVE-2021-25907)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2021-25907"
+    },
+    {
+      "id": "RUSTSEC-2020-0071",
+      "ecosystem": "cargo",
+      "package": "time",
+      "vulnerable": "<0.1.43",
+      "fixed_version": "0.1.43",
+      "severity": "medium",
+      "summary": "Out-of-bounds access / segfault in the time crate (CVE-2020-26235, RUSTSEC-2020-0071)",
+      "url": "https://rustsec.org/advisories/RUSTSEC-2020-0071.html"
+    },
+    {
+      "id": "CVE-2022-31042",
+      "ecosystem": "composer",
+      "package": "guzzlehttp/guzzle",
+      "vulnerable": ">=7.0 <7.4.3 || >=6.0 <6.5.8",
+      "fixed_version": "7.4.3",
+      "severity": "medium",
+      "summary": "Guzzle does not strip the Cookie header on cross-domain redirect (CVE-2022-31042)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2022-31042"
+    },
+    {
+      "id": "CVE-2022-31043",
+      "ecosystem": "composer",
+      "package": "guzzlehttp/guzzle",
+      "vulnerable": ">=7.0 <7.4.3 || >=6.0 <6.5.8",
+      "fixed_version": "7.4.3",
+      "severity": "medium",
+      "summary": "Guzzle leaks the Authorization header to a cross-origin host on redirect (CVE-2022-31043)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2022-31043"
+    },
+    {
+      "id": "CVE-2023-29197",
+      "ecosystem": "composer",
+      "package": "guzzlehttp/psr7",
+      "vulnerable": "<2.4.5",
+      "fixed_version": "2.4.5",
+      "severity": "medium",
+      "summary": "Header injection in guzzlehttp/psr7 (CVE-2023-29197)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2023-29197"
+    },
+    {
+      "id": "CVE-2024-45411",
+      "ecosystem": "composer",
+      "package": "twig/twig",
+      "vulnerable": "<3.14.1",
+      "fixed_version": "3.14.1",
+      "severity": "high",
+      "summary": "Sandbox escape in Twig (CVE-2024-45411)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-45411"
+    },
+    {
+      "id": "CVE-2023-38037",
+      "ecosystem": "rubygems",
+      "package": "rails",
+      "vulnerable": ">=6.1 <6.1.7.5 || >=7.0 <7.0.7.2",
+      "fixed_version": "7.0.7.2",
+      "severity": "high",
+      "summary": "Cross-site scripting in Rails (CVE-2023-38037)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2023-38037"
+    },
+    {
+      "id": "CVE-2023-29469",
+      "ecosystem": "rubygems",
+      "package": "nokogiri",
+      "vulnerable": "<1.15.5",
+      "fixed_version": "1.15.5",
+      "severity": "high",
+      "summary": "Integer overflow in Nokogiri via libxml2 (CVE-2023-29469)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2023-29469"
+    },
+    {
+      "id": "CVE-2022-30122",
+      "ecosystem": "rubygems",
+      "package": "rack",
+      "vulnerable": ">=2.0 <2.2.4",
+      "fixed_version": "2.2.4",
+      "severity": "medium",
+      "summary": "Regular Expression Denial of Service in Rack (CVE-2022-30122)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2022-30122"
+    },
+    {
+      "id": "CVE-2024-21647",
+      "ecosystem": "rubygems",
+      "package": "puma",
+      "vulnerable": "<6.4.2",
+      "fixed_version": "6.4.2",
+      "severity": "medium",
+      "summary": "HTTP request smuggling in Puma (CVE-2024-21647)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-21647"
+    },
+    {
+      "id": "CVE-2024-45614",
+      "ecosystem": "rubygems",
+      "package": "puma",
+      "vulnerable": "<6.4.3",
+      "fixed_version": "6.4.3",
+      "severity": "medium",
+      "summary": "HTTP request smuggling in Puma (CVE-2024-45614)",
+      "url": "https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2024-45614"
+    }
+  ]
+}

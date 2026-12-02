@@ -248,12 +248,30 @@ export function bumpManifestVersion(
   fixedVersion: string,
 ): string | null {
   const esc = packageName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  if (ecosystem === "npm") {
+  if (ecosystem === "npm" || ecosystem === "composer") {
     // "name": "^1.2.3" — keep the ^ / ~ prefix, replace the number part.
+    // composer.json has the same shape as package.json.
     const re = new RegExp(`("${esc}"\\s*:\\s*")([\\^~]?)([^"]+)(")`);
     const m = content.match(re);
     if (!m) return null;
     return content.replace(re, `$1$2${fixedVersion}$4`);
+  }
+  if (ecosystem === "rubygems") {
+    // gem "name", "~> 1.2.3" — keep the operator (~>/>=/=/...), replace
+    // the version. A bare `gem "name"` (no version) cannot be bumped
+    // safely, so it returns null (manual fix).
+    const lines = content.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(new RegExp(`^([ \\t]*gem[ \\t]+["']${esc}["'][ \\t]*,[ \\t]*["'])([^"']+)(["'])`));
+      if (!m) continue;
+      const op = (m[2].match(/^(~>|>=|<=|>|<|=|==)?/) || [""])[0];
+      lines[i] = lines[i].replace(
+        new RegExp(`^([ \\t]*gem[ \\t]+["']${esc}["'][ \\t]*,[ \\t]*["'])([^"']+)(["'])`),
+        `$1${op ? `${op} ` : ""}${fixedVersion}$3`,
+      );
+      return lines.join("\n");
+    }
+    return null;
   }
   if (ecosystem === "pip") {
     // name==1.2.3 / name>=1.2.3 / name~=1.2.3 (+ optional trailing comment)
