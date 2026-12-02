@@ -1,0 +1,169 @@
+/**
+ * Smoke test PURE (tanpa DB, tanpa jaringan, tanpa kredensial) untuk
+ * backend domain custom SB Git.
+ *
+ * Dijalankan dari backend/:  npx tsx scripts/smoke-pure.ts
+ * Env disetel DI SINI sebelum require, karena src/env.ts membaca env
+ * saat modul pertama kali diimpor (dan menolak start tanpa
+ * ADMIN_JWT_SECRET kecuali ALLOW_INSECURE_DEFAULTS=true).
+ *
+ * Menguji: normalizeHostname, isApex, parsePagesSubdomain, toUiStatus,
+ * buildVerification, effectiveHostname (termasuk gerbang secret),
+ * isAppHost, siteNotFoundHtml (escaping).
+ * resolvePagesRepo TIDAK diuji di sini (butuh DB) — lihat smoke-http.ts.
+ */
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const path = require("path");
+process.env.ALLOW_INSECURE_DEFAULTS = "true";
+process.env.SBGIT_EDGE_SECRET = "test-edge-secret-0123456789abcdef";
+process.env.DATABASE_URL =
+  process.env.DATABASE_URL || "postgres://sbgit@localhost:5432/sbgit";
+
+const host = require(path.join(__dirname, "..", "src", "domains", "host"));
+const routes = require(path.join(__dirname, "..", "src", "routes", "domains"));
+
+let pass = 0;
+let fail = 0;
+function check(name: string, actual: unknown, expected: unknown): void {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a === e) {
+    pass++;
+    console.log(`  ok   ${name}`);
+  } else {
+    fail++;
+    console.log(`  FAIL ${name}\n       expected: ${e}\n       actual:   ${a}`);
+  }
+}
+
+function mockReq(headers: Record<string, string | string[]>): unknown {
+  return { headers };
+}
+
+console.log("== normalizeHostname ==");
+check("www.toko-x.com valid", routes.normalizeHostname("www.toko-x.com"), "www.toko-x.com");
+check("uppercase dilowercase", routes.normalizeHostname("WWW.Toko-X.COM"), "www.toko-x.com");
+check("apex sbmedia.my.id valid", routes.normalizeHostname("sbmedia.my.id"), "sbmedia.my.id");
+check("http:// ditolak", routes.normalizeHostname("https://toko-x.com"), null);
+check("wildcard ditolak", routes.normalizeHostname("*.toko-x.com"), null);
+check("pages suffix dicadangkan", routes.normalizeHostname("a.pages.sbmedia.my.id"), null);
+check("app host dicadangkan", routes.normalizeHostname("git.sbmedia.my.id"), null);
+check("IP ditolak", routes.normalizeHostname("127.0.0.1"), null);
+check("tanpa titik ditolak", routes.normalizeHostname("localhost"), null);
+check("path ditolak", routes.normalizeHostname("toko-x.com/path"), null);
+check("kosong ditolak", routes.normalizeHostname(""), null);
+
+console.log("== isApex ==");
+check("sbmedia.my.id apex", routes.isApex("sbmedia.my.id"), true);
+check("www.sbmedia.my.id bukan apex", routes.isApex("www.sbmedia.my.id"), false);
+check("toko-x.com apex", routes.isApex("toko-x.com"), true);
+check("www.toko-x.com bukan apex", routes.isApex("www.toko-x.com"), false);
+check("a.b.co.id bukan apex", routes.isApex("a.b.co.id"), false);
+check("b.co.id apex", routes.isApex("b.co.id"), true);
+
+console.log("== parsePagesSubdomain (helper murni; routing memakai SQL, lihat D4) ==");
+check(
+  "slug sederhana",
+  host.parsePagesSubdomain("fikri-sbmediawebsite.pages.sbmedia.my.id"),
+  { owner: "fikri", repo: "sbmediawebsite" },
+);
+check(
+  "slug ber-strip: lastIndexOf (AMBIGU — routing SQL yang menentukan)",
+  host.parsePagesSubdomain("fikri-sbmedia-sbmedia-website.pages.sbmedia.my.id"),
+  { owner: "fikri-sbmedia-sbmedia", repo: "website" },
+);
+check("bukan suffix pages", host.parsePagesSubdomain("toko-x.com"), null);
+check("slug dua level ditolak", host.parsePagesSubdomain("a.b.pages.sbmedia.my.id"), null);
+check("apex pages saja ditolak", host.parsePagesSubdomain("pages.sbmedia.my.id"), null);
+
+console.log("== toUiStatus (DB Indonesia -> kosakata dashboard) ==");
+check("aktif -> active", routes.toUiStatus("aktif"), "active");
+check("menunggu_sertifikat -> waiting_certificate", routes.toUiStatus("menunggu_sertifikat"), "waiting_certificate");
+check("belum_terverifikasi -> unverified", routes.toUiStatus("belum_terverifikasi"), "unverified");
+check("gagal -> failed", routes.toUiStatus("gagal"), "failed");
+check("pending_hapus -> pending", routes.toUiStatus("pending_hapus"), "pending");
+check("tak dikenal -> unverified", routes.toUiStatus("aneh"), "unverified");
+
+console.log("== buildVerification ==");
+const v = routes.buildVerification("cloudflare", [
+  { type: "CNAME", name: "www.toko-x.com", value: "customers.sbmedia.my.id", purpose: "Arahkan domain" },
+  { type: "TXT", name: "_cf-custom-hostname.www.toko-x.com", value: "abc123", purpose: "Validasi sertifikat" },
+]);
+check("target = CNAME value", v.target, "customers.sbmedia.my.id");
+check("instructions terisi", v.instructions.length, 2);
+
+console.log("== effectiveHostname (gerbang secret — D1) ==");
+const SECRET = "test-edge-secret-0123456789abcdef";
+check(
+  "tanpa header terusan -> Host mentah",
+  host.effectiveHostname(mockReq({ host: "pages-origin.sbmedia.my.id" })),
+  "pages-origin.sbmedia.my.id",
+);
+check(
+  "X-SbGit-Original-Host TANPA secret diabaikan (anti-impersonation)",
+  host.effectiveHostname(mockReq({ host: "pages-origin.sbmedia.my.id", "x-sbgit-original-host": "toko-x.com" })),
+  "pages-origin.sbmedia.my.id",
+);
+check(
+  "X-SbGit-Original-Host + secret SALAH diabaikan",
+  host.effectiveHostname(
+    mockReq({ host: "pages-origin.sbmedia.my.id", "x-sbgit-original-host": "toko-x.com", "x-sbgit-edge-secret": "salah" }),
+  ),
+  "pages-origin.sbmedia.my.id",
+);
+check(
+  "X-SbGit-Original-Host + secret BENAR dipakai",
+  host.effectiveHostname(
+    mockReq({ host: "pages-origin.sbmedia.my.id", "x-sbgit-original-host": "toko-x.com", "x-sbgit-edge-secret": SECRET }),
+  ),
+  "toko-x.com",
+);
+check(
+  "forwarded multi-nilai: ambil pertama, lowercase, buang port",
+  host.effectiveHostname(
+    mockReq({
+      host: "pages-origin.sbmedia.my.id",
+      "x-sbgit-original-host": "WWW.Toko-X.COM:443, lain.example",
+      "x-sbgit-edge-secret": SECRET,
+    }),
+  ),
+  "www.toko-x.com",
+);
+check(
+  "forwarded bentuk array: ambil elemen pertama",
+  host.effectiveHostname(
+    mockReq({
+      host: "pages-origin.sbmedia.my.id",
+      "x-sbgit-original-host": ["a.example", "b.example"],
+      "x-sbgit-edge-secret": SECRET,
+    }),
+  ),
+  "a.example",
+);
+check(
+  "X-Forwarded-Host SELALU diabaikan meski secret benar (Railway menimpanya)",
+  host.effectiveHostname(
+    mockReq({ host: "pages-origin.sbmedia.my.id", "x-forwarded-host": "toko-x.com", "x-sbgit-edge-secret": SECRET }),
+  ),
+  "pages-origin.sbmedia.my.id",
+);
+check(
+  "Host ber-port dibuang portnya",
+  host.effectiveHostname(mockReq({ host: "example.com:3001" })),
+  "example.com",
+);
+
+console.log("== isAppHost ==");
+check("git.sbmedia.my.id app", host.isAppHost("git.sbmedia.my.id"), true);
+check("localhost app", host.isAppHost("localhost"), true);
+check("pages-origin app", host.isAppHost("pages-origin.sbmedia.my.id"), true);
+check("toko-x.com bukan app", host.isAppHost("toko-x.com"), false);
+check("wildcard pages bukan app", host.isAppHost("a-b.pages.sbmedia.my.id"), false);
+
+console.log("== siteNotFoundHtml ==");
+const html = host.siteNotFoundHtml('"><script>alert(1)</script>');
+check("hostname di-escape (tidak ada <script> mentah)", html.includes("<script>alert(1)"), false);
+check("mengandung judul", html.includes("Site not found"), true);
+
+console.log(`\nSMOKE-PURE: ${pass} ok, ${fail} gagal`);
+if (fail > 0) process.exit(1);

@@ -1,0 +1,569 @@
+/**
+ * SB Git — routes/domains.ts
+ *
+ * Route Fastify untuk domain custom per repo (UI: repo -> Settings ->
+ * Domains). Mengikuti pola route yang sudah ada di backend:
+ * - Auth: requireAuth + canWriteRepo dari ../util (pemilik repo / admin /
+ *   collaborator role Write+). Baca (GET) cukup canReadRepoAsync.
+ * - Error: reply.code(4xx).send({ error }) — sama seperti routes/repos.ts.
+ * - Audit: audit() dari ../util untuk tambah/hapus domain.
+ * - DB: pool dari ../db, parameter $1..$n (tidak ada string SQL mentah
+ *   dari input user).
+ *
+ * Diadaptasi dari draf ~/workspace/sb-git-domains-draft/domains-routes.ts
+ * dengan TIGA perbaikan integrasi yang ditemukan saat verifikasi statis
+ * terhadap HEAD 5541988 (lihat staging README, "Penyimpangan dari draf"):
+ *
+ * D3a — Dashboard yang sudah live (RepoSettings.tsx, commit 5541988)
+ *       memanggil `/api/v1/repos/:owner/:repo/settings/domains` (bukan
+ *       `/domains`), mengirim body `{domain}` (bukan `{hostname}`),
+ *       menghapus via `DELETE .../domains/:hostname` (bukan UUID), dan
+ *       membaca respons `{domain: string, status, verification}`.
+ *       Route ini didaftarkan di KEDUA base (settings + draft) dan
+ *       menerima kedua bentuk body/parameter.
+ * D3b — Status DB berbahasa Indonesia (`aktif`, `menunggu_sertifikat`,
+ *       `belum_terverifikasi`, `gagal`) TIDAK dikenal
+ *       `normalizeDomainStatus` dashboard — semuanya akan jatuh ke
+ *       label default "Belum terverifikasi" (domain aktif pun akan
+ *       terlihat belum aktif, alasan gagal tidak pernah tampil).
+ *       `domainJson` di sini menerjemahkan ke kosakata dashboard
+ *       (`active` / `waiting_certificate` / `unverified` / `failed` /
+ *       `pending`) dan menyertakan `status_db` mentah + `reason`.
+ * D3c — `GET /settings/pages` (fallback daftar domain dashboard)
+ *       BELUM ADA di backend HEAD 5541988 (settings.ts tidak punya
+ *       route `/pages`); itu urusan worker settings, bukan file ini.
+ *       Endpoint daftar khusus di sini adalah sumber utama dashboard.
+ *
+ * PEMILIHAN PROVIDER OTOMATIS (riset §7.3–§7.4):
+ * - Apex (mis. sbmedia.my.id, toko-x.com) -> jalur C (API Railway).
+ *   Alasan: apex TIDAK didukung penuh Cloudflare for SaaS di paket
+ *   non-Enterprise (Apex Proxying = Enterprise); apex butuh CNAME
+ *   flattening/ALIAS di DNS user.
+ * - Non-apex (www.toko-x.com, blog.toko-x.com, ...) -> jalur B
+ *   (Cloudflare for SaaS). Alasan: satu-satunya jalur tanpa batas 20.
+ * - Jalur C DINONAKTIFKAN OTOMATIS bila slot Railway tersisa <= 5
+ *   (riset §7.5): semua domain baru (termasuk apex) ditolak dengan
+ *   pesan jelas + arahan pakai www + redirect apex->www. Pengecualian
+ *   HANYA domain platform sendiri (sbmedia.my.id / www.sbmedia.my.id)
+ *   yang tetap boleh memakai slot terakhir — itu keputusan operator,
+ *   bukan user biasa.
+ */
+import { domainToASCII } from "url";
+import type { FastifyInstance } from "fastify";
+import { pool } from "../db";
+import {
+  audit,
+  canReadRepoAsync,
+  canWriteRepo,
+  errMessage,
+  getRepo,
+  requireAuth,
+  type DbRepo,
+} from "../util";
+import * as railway from "../domains/railway";
+import * as cloudflare from "../domains/cloudflare";
+import { resolvePagesRepo } from "../domains/host";
+
+/* ------------------------------------------------------------------ */
+/* Konfigurasi (env server-side; nilai default = instalasi SB Git)     */
+/* ------------------------------------------------------------------ */
+
+const PAGES_SUFFIX = (process.env.SB_GIT_PAGES_SUFFIX || "pages.sbmedia.my.id").toLowerCase();
+const APP_HOST = (process.env.SB_GIT_APP_HOST || "git.sbmedia.my.id").toLowerCase();
+/** Batas domain custom per service Railway: Pro 20, Hobby 2 (riset §2). */
+const RAILWAY_DOMAIN_LIMIT = Number(process.env.RAILWAY_DOMAIN_LIMIT || 20);
+/** Alarm riset §7.5: slot tersisa <= ini -> jalur C dinonaktifkan. */
+const RAILWAY_SLOT_ALARM = 5;
+/** Domain platform yang pengecualiannya didokumentasikan (riset §7.4). */
+const PLATFORM_DOMAINS = new Set(
+  (process.env.SB_GIT_PLATFORM_DOMAINS || "sbmedia.my.id,www.sbmedia.my.id")
+    .split(",")
+    .map((d) => d.trim().toLowerCase())
+    .filter(Boolean),
+);
+
+/** Dua base path: yang dipakai dashboard live + alias draf. */
+const BASES = [
+  "/api/v1/repos/:owner/:repo/settings/domains",
+  "/api/v1/repos/:owner/:repo/domains",
+];
+
+/* ------------------------------------------------------------------ */
+/* Normalisasi + validasi hostname                                     */
+/* ------------------------------------------------------------------ */
+
+/** Public suffix dua label yang umum (supaya apex terdeteksi benar).
+ *  Daftar ini TIDAK lengkap (bukan PSL penuh) — cukup untuk kasus yang
+ *  ditemui: .co.id / .my.id / .co.uk / .com.au dst. Bila ragu, hostname
+ *  diperlakukan sebagai non-apex (jalur B) dan Railway tidak dipakai. */
+const TWO_LABEL_SUFFIXES = new Set([
+  "co.id", "my.id", "web.id", "or.id", "go.id", "ac.id", "sch.id",
+  "co.uk", "org.uk", "ac.uk", "gov.uk",
+  "com.au", "net.au", "org.au",
+  "co.nz", "co.jp", "co.kr", "com.br", "com.mx", "co.za",
+]);
+
+/**
+ * Normalisasi hostname input user: trim, lowercase, punycode (IDN ->
+ * xn--...). Mengembalikan null bila tidak valid.
+ * Ditolak: kosong, >253 karakter, label >63 karakter, diawali/diakhiri
+ * strip atau titik, karakter di luar [a-z0-9-.] setelah punycode,
+ * alamat IP, hostname platform (pages/app), dan wildcard "*".
+ */
+export function normalizeHostname(input: string): string | null {
+  let h = (input || "").trim().toLowerCase();
+  if (!h || h.length > 253) return null;
+  if (h.startsWith("*.") || h.includes("*")) return null; // wildcard bukan domain user
+  if (h.startsWith(".") || h.endsWith(".") || h.startsWith("-")) return null;
+  // Karakter URL (path/query/fragment/port/userinfo) ditolak SEBELUM
+  // domainToASCII: parser WHATWG diam-diam memotong "toko-x.com/path"
+  // menjadi "toko-x.com" — input seperti itu harus ditolak, bukan dipotong.
+  if (/[/:?#@\s]/.test(h)) return null;
+  try {
+    h = domainToASCII(h);
+  } catch {
+    return null;
+  }
+  if (!h || h.length > 253) return null;
+  const labels = h.split(".");
+  if (labels.length < 2) return null; // butuh minimal satu titik (domain.tld)
+  for (const label of labels) {
+    if (!label || label.length > 63) return null;
+    if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(label)) return null;
+  }
+  // Alamat IP bukan hostname.
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(":")) return null;
+  // Hostname platform dicadangkan (jalur A / aplikasi utama).
+  if (h === PAGES_SUFFIX || h.endsWith(`.${PAGES_SUFFIX}`)) return null;
+  if (h === APP_HOST) return null;
+  if (h === "localhost") return null;
+  return h;
+}
+
+/** true bila hostname adalah apex (tanpa subdomain) dari domain terdaftarnya. */
+export function isApex(hostname: string): boolean {
+  const labels = hostname.split(".");
+  const lastTwo = labels.slice(-2).join(".");
+  if (TWO_LABEL_SUFFIXES.has(lastTwo)) {
+    // Mis. sbmedia.my.id -> suffix "my.id", sisa ["sbmedia"] = apex.
+    return labels.length === 3;
+  }
+  // TLD satu label: apex = tepat 2 label (toko-x.com).
+  return labels.length === 2;
+}
+
+/* ------------------------------------------------------------------ */
+/* Bentuk respons (kompatibel dashboard live)                          */
+/* ------------------------------------------------------------------ */
+
+/** Status DB (Indonesia) -> kosakata status dashboard (RepoSettings.tsx). */
+export function toUiStatus(dbStatus: string): string {
+  switch (dbStatus) {
+    case "aktif": return "active";
+    case "menunggu_sertifikat": return "waiting_certificate";
+    case "belum_terverifikasi": return "unverified";
+    case "gagal": return "failed";
+    case "pending_hapus": return "pending";
+    default: return "unverified";
+  }
+}
+
+type DnsRecord = { type: string; name: string; value: string; purpose?: string };
+
+type DomainRow = {
+  id: string;
+  repo_id: string;
+  owner_id: string;
+  hostname: string;
+  kind: string;
+  provider: string;
+  provider_id: string | null;
+  status: string;
+  status_detail: unknown;
+  dns_records: unknown;
+  verification_token: string | null;
+  error_message: string | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  last_checked_at: string | null;
+  next_check_at: string | null;
+  check_failures: number;
+};
+
+function domainJson(row: DomainRow) {
+  return {
+    id: row.id,
+    /** `domain` = bentuk dashboard; `hostname` = bentuk draf/API. */
+    domain: row.hostname,
+    hostname: row.hostname,
+    kind: row.kind,
+    provider: row.provider,
+    provider_id: row.provider_id,
+    /** Status dalam kosakata dashboard; `status_db` = nilai mentah DB. */
+    status: toUiStatus(row.status),
+    status_db: row.status,
+    dns_records: row.dns_records,
+    verification_token: row.verification_token,
+    /** `reason` = bentuk dashboard; `error_message` = bentuk draf. */
+    reason: row.error_message,
+    error_message: row.error_message,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    last_checked_at: row.last_checked_at,
+  };
+}
+
+function dnsRecordList(v: unknown): DnsRecord[] {
+  if (!Array.isArray(v)) return [];
+  return (v as Array<Record<string, unknown>>)
+    .filter((r) => r && typeof r.type === "string" && typeof r.value === "string")
+    .map((r) => ({
+      type: r.type as string,
+      name: typeof r.name === "string" ? r.name : "",
+      value: r.value as string,
+      purpose: typeof r.purpose === "string" ? r.purpose : undefined,
+    }));
+}
+
+/**
+ * Instruksi verifikasi DNS untuk dashboard (AddDomainResponse.verification):
+ * target CNAME + daftar langkah. Dashboard menampilkannya apa adanya.
+ */
+export function buildVerification(
+  provider: string,
+  dnsRecords: DnsRecord[],
+): { method: string; target?: string; instructions: string[] } {
+  const cname = dnsRecords.find((r) => r.type === "CNAME");
+  const instructions = dnsRecords.map((r) => {
+    const where = r.name ? `${r.type} ${r.name} → ${r.value}` : `${r.type} → ${r.value}`;
+    return r.purpose ? `${where} (${r.purpose})` : where;
+  });
+  return {
+    method: provider === "railway" ? "dns-railway" : "dns-cloudflare",
+    target: cname?.value,
+    instructions,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Helper DB                                                           */
+/* ------------------------------------------------------------------ */
+
+/** Jumlah slot Railway yang masih dipakai (semua status kecuali gagal). */
+async function railwaySlotsUsed(): Promise<number> {
+  const r = await pool.query<{ n: number }>(
+    `SELECT COUNT(*)::int AS n FROM custom_domains
+      WHERE provider='railway' AND status <> 'gagal'`,
+  );
+  return r.rows[0]?.n || 0;
+}
+
+async function railwaySlotsRemaining(): Promise<number> {
+  return RAILWAY_DOMAIN_LIMIT - (await railwaySlotsUsed());
+}
+
+/** Tentukan provider untuk hostname baru. Melempar Error berbahasa user bila tidak bisa. */
+async function pickProvider(hostname: string): Promise<"railway" | "cloudflare"> {
+  if (isApex(hostname)) {
+    // Apex -> jalur C (riset §4.4). Tapi hormati alarm slot.
+    const remaining = await railwaySlotsRemaining();
+    const isPlatform = PLATFORM_DOMAINS.has(hostname);
+    if (remaining <= RAILWAY_SLOT_ALARM && !isPlatform) {
+      throw new Error(
+        `Slot domain Railway hampir habis (tersisa ${remaining} dari ${RAILWAY_DOMAIN_LIMIT}). ` +
+          `Domain apex seperti ${hostname} tidak bisa didaftarkan sekarang. ` +
+          `Gunakan www.${hostname} (domain custom via Cloudflare) dan arahkan apex ke www lewat redirect di registrar Anda.`,
+      );
+    }
+    if (remaining <= 0) {
+      throw new Error(
+        `Kuota domain Railway habis (${RAILWAY_DOMAIN_LIMIT}/${RAILWAY_DOMAIN_LIMIT}). ` +
+          `Domain apex tidak bisa didaftarkan sampai ada slot kosong.`,
+      );
+    }
+    return "railway";
+  }
+  // Non-apex -> jalur B (Cloudflare for SaaS). Tidak ada batas 20.
+  return "cloudflare";
+}
+
+/**
+ * Cari satu baris domain milik repo ini, berdasarkan UUID id ATAU
+ * hostname (dashboard menghapus via hostname). Perbandingan `id=$1`
+ * hanya dilakukan bila param berbentuk UUID — bila tidak, Postgres
+ * menolak string non-UUID untuk kolom uuid.
+ */
+async function findDomain(repoId: string, idOrHostname: string): Promise<DomainRow | null> {
+  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(idOrHostname);
+  const { rows } = isUuid
+    ? await pool.query<DomainRow>(
+      "SELECT * FROM custom_domains WHERE (id=$1 OR hostname=$1) AND repo_id=$2",
+      [idOrHostname, repoId],
+    )
+    : await pool.query<DomainRow>(
+      "SELECT * FROM custom_domains WHERE hostname=$1 AND repo_id=$2",
+      [idOrHostname, repoId],
+    );
+  return rows[0] || null;
+}
+
+/* ------------------------------------------------------------------ */
+/* Routes (didaftarkan di kedua base)                                  */
+/* ------------------------------------------------------------------ */
+
+export function registerDomainRoutes(app: FastifyInstance): void {
+  for (const base of BASES) {
+    registerOnBase(app, base);
+  }
+}
+
+function registerOnBase(app: FastifyInstance, base: string): void {
+  // ---- Daftar domain repo ini (butuh akses baca repo) ----
+  app.get(base, async (req, reply) => {
+    const p = req.params as { owner: string; repo: string };
+    const repo = await getRepo(p.owner, p.repo);
+    if (!repo) return reply.code(404).send({ error: "Repository not found" });
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    if (!(await canReadRepoAsync(user, repo))) {
+      return reply.code(404).send({ error: "Repository not found" });
+    }
+    const { rows } = await pool.query<DomainRow>(
+      "SELECT * FROM custom_domains WHERE repo_id=$1 ORDER BY created_at",
+      [repo.id],
+    );
+    const railwayRemaining = await railwaySlotsRemaining().catch(() => null);
+    return {
+      domains: rows.map(domainJson),
+      // Info kuota untuk UI (tampilkan peringatan bila slot menipis).
+      railway_slots_remaining: railwayRemaining,
+      railway_domain_limit: RAILWAY_DOMAIN_LIMIT,
+    };
+  });
+
+  // ---- Tambah domain ----
+  app.post(base, async (req, reply) => {
+    const p = req.params as { owner: string; repo: string };
+    const repo = await getRepo(p.owner, p.repo);
+    if (!repo) return reply.code(404).send({ error: "Repository not found" });
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    if (!(await canWriteRepo(user, repo))) {
+      return reply.code(403).send({ error: "Only the repo owner or a collaborator with Write access can add domains" });
+    }
+    // Dashboard mengirim { domain }, draf/API mengirim { hostname }.
+    const b = (req.body || {}) as { hostname?: string; domain?: string };
+    const hostname = normalizeHostname(b.hostname || b.domain || "");
+    if (!hostname) {
+      return reply.code(400).send({
+        error:
+          "hostname tidak valid. Gunakan domain penuh seperti www.toko-x.com atau toko-x.com (huruf, angka, strip, dan titik saja; tanpa http://, tanpa path, tanpa wildcard *).",
+      });
+    }
+
+    // Tolak bila hostname sudah dipakai repo lain (UNIQUE hostname di DB
+    // adalah pengaman terakhir; cek ini memberi pesan yang jelas).
+    const clash = await pool.query<{ repo_id: string }>(
+      "SELECT repo_id FROM custom_domains WHERE hostname=$1",
+      [hostname],
+    );
+    if (clash.rows.length) {
+      if (clash.rows[0].repo_id === repo.id) {
+        return reply.code(409).send({ error: `Domain ${hostname} sudah terdaftar untuk repo ini` });
+      }
+      return reply.code(409).send({
+        error: `Domain ${hostname} sudah dipakai oleh repo lain di SB Git. Bila ini domain Anda, hapus dulu pendaftarannya dari repo tersebut.`,
+      });
+    }
+
+    // Pilih provider (apex -> Railway, non-apex -> Cloudflare).
+    let provider: "railway" | "cloudflare";
+    try {
+      provider = await pickProvider(hostname);
+    } catch (e) {
+      return reply.code(409).send({ error: errMessage(e) });
+    }
+
+    // Daftarkan ke provider DULU (sebelum simpan baris DB), supaya
+    // provider_id + instruksi DNS yang disimpan selalu nyata.
+    // Bila provider gagal, tidak ada baris sampah di DB.
+    let providerId: string | null = null;
+    let dnsRecords: DnsRecord[] = [];
+    let verificationToken: string | null = null;
+    let statusDetail: Record<string, unknown> = {};
+    try {
+      if (provider === "railway") {
+        const created = await railway.create(hostname);
+        providerId = created.status.id;
+        verificationToken = created.verificationToken;
+        statusDetail = created.status as unknown as Record<string, unknown>;
+        dnsRecords = created.status.dnsRecords.map((r) => ({
+          type: r.type,
+          name: r.name,
+          value: r.value,
+          purpose:
+            r.type === "TXT"
+              ? "Verifikasi kepemilikan domain (wajib)"
+              : "Arahkan domain ke Railway Pages",
+        }));
+        // Tambahkan TXT verifikasi sebagai record terpisah bila ada.
+        if (verificationToken) {
+          dnsRecords.push({
+            type: "TXT",
+            name: "_railway-verify",
+            value: verificationToken,
+            purpose: "Verifikasi kepemilikan domain (wajib)",
+          });
+        }
+      } else {
+        const created = await cloudflare.create(hostname);
+        providerId = created.id;
+        statusDetail = created as unknown as Record<string, unknown>;
+        dnsRecords = [
+          {
+            type: "CNAME",
+            name: hostname,
+            value: process.env.CLOUDFLARE_SAAS_CNAME_TARGET || "customers.sbmedia.my.id",
+            purpose: "Arahkan domain ke SB Git Pages (satu-satunya langkah manual)",
+          },
+        ];
+        if (created.ssl.txt_name && created.ssl.txt_value) {
+          dnsRecords.push({
+            type: "TXT",
+            name: created.ssl.txt_name,
+            value: created.ssl.txt_value,
+            purpose: "Validasi sertifikat (pre-validasi: sertifikat bisa terbit sebelum CNAME dipindah)",
+          });
+          verificationToken = created.ssl.txt_value;
+        }
+        if (created.ssl.cname) {
+          dnsRecords.push({
+            type: "CNAME",
+            name: `_acme-challenge.${hostname}`,
+            value: created.ssl.cname,
+            purpose: "Delegated DCV — supaya renewal sertifikat otomatis tanpa repot",
+          });
+        }
+      }
+    } catch (e) {
+      // Pesan error provider ditampilkan apa adanya (riset §7.2).
+      return reply.code(502).send({
+        error: `Gagal mendaftarkan domain ke ${provider === "railway" ? "Railway" : "Cloudflare"}: ${errMessage(e)}`,
+      });
+    }
+
+    const { rows } = await pool.query<DomainRow>(
+      `INSERT INTO custom_domains
+         (repo_id, owner_id, hostname, kind, provider, provider_id, status,
+          status_detail, dns_records, verification_token, created_by, next_check_at)
+       VALUES ($1,$2,$3,'custom',$4,$5,'belum_terverifikasi',$6,$7,$8,$9, NOW() + INTERVAL '1 minute')
+       RETURNING *`,
+      [
+        repo.id,
+        repo.owner_id,
+        hostname,
+        provider,
+        providerId,
+        JSON.stringify(statusDetail),
+        JSON.stringify(dnsRecords),
+        verificationToken,
+        user.id,
+      ],
+    );
+    await audit(user.id, "domain.add", repo.id, {
+      hostname,
+      provider,
+      provider_id: providerId,
+    });
+    // Bentuk respons: field datar untuk dashboard live (domain/status/
+    // verification) + `record` lengkap bentuk draf.
+    return reply.code(201).send({
+      domain: hostname,
+      status: "unverified",
+      verification: buildVerification(provider, dnsRecords),
+      record: domainJson(rows[0]),
+    });
+  });
+
+  // ---- Status satu domain ----
+  app.get(`${base}/:id`, async (req, reply) => {
+    const p = req.params as { owner: string; repo: string; id: string };
+    const repo = await getRepo(p.owner, p.repo);
+    if (!repo) return reply.code(404).send({ error: "Repository not found" });
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    if (!(await canReadRepoAsync(user, repo))) {
+      return reply.code(404).send({ error: "Repository not found" });
+    }
+    const row = await findDomain(repo.id, p.id);
+    if (!row) return reply.code(404).send({ error: "Domain not found" });
+    return { domain: domainJson(row) };
+  });
+
+  // ---- Hapus domain ----
+  app.delete(`${base}/:id`, async (req, reply) => {
+    const p = req.params as { owner: string; repo: string; id: string };
+    const repo = await getRepo(p.owner, p.repo);
+    if (!repo) return reply.code(404).send({ error: "Repository not found" });
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    if (!(await canWriteRepo(user, repo))) {
+      return reply.code(403).send({ error: "Only the repo owner or a collaborator with Write access can remove domains" });
+    }
+    const row = await findDomain(repo.id, p.id);
+    if (!row) return reply.code(404).send({ error: "Domain not found" });
+
+    // Hapus di provider dulu; bila provider gagal, tandai pending_hapus
+    // dan biarkan worker domain-sync menyelesaikan penghapusannya.
+    let providerDeleteOk = true;
+    try {
+      if (row.provider === "railway" && row.provider_id) {
+        providerDeleteOk = await railway.remove(row.provider_id);
+      } else if (row.provider === "cloudflare" && row.provider_id) {
+        await cloudflare.remove(row.provider_id);
+      }
+    } catch (e) {
+      providerDeleteOk = false;
+      await pool.query(
+        `UPDATE custom_domains SET status='pending_hapus', error_message=$2,
+           updated_at=NOW(), next_check_at=NOW() + INTERVAL '1 minute'
+         WHERE id=$1`,
+        [row.id, errMessage(e)],
+      );
+      await audit(user.id, "domain.remove_failed", repo.id, {
+        hostname: row.hostname,
+        provider: row.provider,
+        error: errMessage(e),
+      });
+      return reply.send({
+        ok: true,
+        warning:
+          `Domain ${row.hostname} ditandai untuk dihapus, tetapi penghapusan di ` +
+          `${row.provider} gagal (${errMessage(e)}). Worker akan mencoba lagi otomatis.`,
+      });
+    }
+
+    await pool.query("DELETE FROM custom_domains WHERE id=$1", [row.id]);
+    await audit(user.id, "domain.remove", repo.id, {
+      hostname: row.hostname,
+      provider: row.provider,
+      provider_delete_ok: providerDeleteOk,
+    });
+    return { ok: true, hostname: row.hostname };
+  });
+}
+
+/**
+ * Resolve hostname custom -> repo yang dilayaninya. Hanya hostname
+ * dengan status 'aktif' yang dilayani; yang lain diperlakukan seolah
+ * tidak ada (404 halaman SB Git). Didelegasikan ke domains/host
+ * (satu-satunya penentu routing) supaya tidak ada dua query yang bisa
+ * berbeda hasilnya.
+ */
+export async function resolveCustomDomain(
+  hostname: string,
+): Promise<{ repo: DbRepo } | null> {
+  const repo = await resolvePagesRepo(hostname);
+  return repo ? { repo } : null;
+}

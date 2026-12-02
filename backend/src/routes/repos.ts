@@ -1036,51 +1036,66 @@ export function registerRepoRoutes(app: FastifyInstance): void {
 
   app.get("/pages/:owner/:repo/*", async (req, reply) => {
     const { owner, repo: repoName } = req.params as { owner: string; repo: string; "*": string };
-    const sub = ((req.params as { "*": string })["*"] || "").replace(/^\/+/, "");
     const repo = await getRepo(owner, repoName);
     if (!repo) return reply.code(404).type("text/plain").send("Repository not found");
     const user = await authenticate(req);
     if (!(await canReadRepoAsync(user, repo))) {
       return reply.code(404).type("text/plain").send("Page not found");
     }
-    const barePath = repoDiskPath(repo.owner_username!, repo.name);
-    if (!fs.existsSync(barePath)) {
-      return reply.code(404).type("text/plain").send("This repository has no Pages site yet (publish a gh-pages branch or a /docs folder on the default branch)");
-    }
-    // Prefer the gh-pages branch; fall back to /docs on the default branch.
-    let baseRef: string | null = null;
-    let prefix = "";
-    const ghPages = await runOk("git", ["--git-dir", barePath, "rev-parse", "--verify", "refs/heads/gh-pages^{commit}"]);
-    if (ghPages.code === 0) {
-      baseRef = ghPages.stdout.trim();
-    } else {
-      try {
-        baseRef = await resolveRef(barePath, repo.default_branch, repo.default_branch);
-        prefix = "docs/";
-      } catch {
-        return reply.code(404).type("text/plain").send("This repository has no Pages site yet (publish a gh-pages branch or a /docs folder on the default branch)");
-      }
-      // /docs must actually exist.
-      const docsCheck = await runOk("git", ["--git-dir", barePath, "cat-file", "-e", `${baseRef}:docs`]);
-      if (docsCheck.code !== 0) {
-        return reply.code(404).type("text/plain").send("This repository has no Pages site yet (publish a gh-pages branch or a /docs folder on the default branch)");
-      }
-    }
-    let filePath = prefix + (sub || "index.html");
-    try {
-      const blob = await readBlob(barePath, baseRef!, filePath);
-      return reply.type(contentTypeFor(filePath)).send(blob.content);
-    } catch {
-      // Directory request without trailing file: try index.html inside it.
-      if (!sub.endsWith(".html")) {
-        try {
-          const blob = await readBlob(barePath, baseRef!, `${filePath.replace(/\/$/, "")}/index.html`);
-          return reply.type("text/html; charset=utf-8").send(blob.content);
-        } catch { /* fall through to 404 */ }
-      }
-      return reply.code(404).type("text/plain").send("Page not found");
-    }
+    return servePagesRepo(req, reply, repo);
   });
 }
 
 /* Pages route is registered above inside registerRepoRoutes. */
+
+/**
+ * Layani konten Pages untuk satu repo (gh-pages -> fallback /docs).
+ * Dipakai route /pages/:owner/:repo/* (dengan auth, termasuk repo privat
+ * bagi yang login) DAN routing Pages-by-hostname (tanpa auth, hanya repo
+ * publik — resolvePagesRepo sudah menyaringnya). Isi = badan handler lama
+ * verbatim, tanpa perubahan logika.
+ */
+export async function servePagesRepo(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  repo: DbRepo,
+): Promise<void> {
+  const sub = ((req.params as { "*": string })["*"] || "").replace(/^\/+/, "");
+  const barePath = repoDiskPath(repo.owner_username!, repo.name);
+  if (!fs.existsSync(barePath)) {
+    return reply.code(404).type("text/plain").send("This repository has no Pages site yet (publish a gh-pages branch or a /docs folder on the default branch)");
+  }
+  // Prefer the gh-pages branch; fall back to /docs on the default branch.
+  let baseRef: string | null = null;
+  let prefix = "";
+  const ghPages = await runOk("git", ["--git-dir", barePath, "rev-parse", "--verify", "refs/heads/gh-pages^{commit}"]);
+  if (ghPages.code === 0) {
+    baseRef = ghPages.stdout.trim();
+  } else {
+    try {
+      baseRef = await resolveRef(barePath, repo.default_branch, repo.default_branch);
+      prefix = "docs/";
+    } catch {
+      return reply.code(404).type("text/plain").send("This repository has no Pages site yet (publish a gh-pages branch or a /docs folder on the default branch)");
+    }
+    // /docs must actually exist.
+    const docsCheck = await runOk("git", ["--git-dir", barePath, "cat-file", "-e", `${baseRef}:docs`]);
+    if (docsCheck.code !== 0) {
+      return reply.code(404).type("text/plain").send("This repository has no Pages site yet (publish a gh-pages branch or a /docs folder on the default branch)");
+    }
+  }
+  let filePath = prefix + (sub || "index.html");
+  try {
+    const blob = await readBlob(barePath, baseRef!, filePath);
+    return reply.type(contentTypeFor(filePath)).send(blob.content);
+  } catch {
+    // Directory request without trailing file: try index.html inside it.
+    if (!sub.endsWith(".html")) {
+      try {
+        const blob = await readBlob(barePath, baseRef!, `${filePath.replace(/\/$/, "")}/index.html`);
+        return reply.type("text/html; charset=utf-8").send(blob.content);
+      } catch { /* fall through to 404 */ }
+    }
+    return reply.code(404).type("text/plain").send("Page not found");
+  }
+}

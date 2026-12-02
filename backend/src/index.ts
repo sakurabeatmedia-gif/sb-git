@@ -19,6 +19,10 @@ import { registerReleaseRoutes } from "./routes/releases";
 import { registerProjectRoutes } from "./routes/projects";
 import { registerInsightsRoutes } from "./routes/insights";
 import { registerSettingsRoutes } from "./routes/settings";
+import { registerDomainRoutes } from "./routes/domains";
+import { servePagesRepo } from "./routes/repos";
+import { startDomainSync } from "./domains/domain-sync";
+import { handlePagesByHostname } from "./domains/host";
 import { registerOrgRoutes } from "./routes/orgs";
 import { registerDiscussionRoutes } from "./routes/discussions";
 import { registerGistRoutes } from "./routes/gists";
@@ -74,6 +78,7 @@ export function buildApp(): FastifyInstance {
   registerProjectRoutes(app);
   registerInsightsRoutes(app);
   registerSettingsRoutes(app);
+  registerDomainRoutes(app);
   registerOrgRoutes(app);
   registerDiscussionRoutes(app);
   registerGistRoutes(app);
@@ -85,6 +90,13 @@ export function buildApp(): FastifyInstance {
   const indexHtml = path.join(distDir, "index.html");
   app.get("/*", async (req, reply) => {
     const urlPath = (req.raw.url || "/").split("?")[0];
+    // Pages by hostname (domain custom + wildcard subdomain): hostname
+    // non-aplikasi dilayani sebagai Pages di sini — SEBELUM guard /api/
+    // di bawah, karena situs statis boleh punya file di path /api/... .
+    // Hostname aplikasi (git.sbmedia.my.id / localhost / origin) jatuh
+    // ke false dan lanjut ke alur dashboard biasa. Hostname Pages yang
+    // tidak resolve dijawab 404 HTML bermerek SB Git, bukan repo acak.
+    if (await handlePagesByHostname(req, reply, servePagesRepo)) return;
     if (urlPath.startsWith("/api/") || urlPath.startsWith("/pages/") || urlPath === "/health") {
       return reply.code(404).send({ error: "Not found" });
     }
@@ -124,6 +136,7 @@ async function main(): Promise<void> {
   await runMigrations();
   const app = buildApp();
   await app.listen({ port: config.port, host: config.host });
+  startDomainSync(); // cron tiap 5 menit + backoff; no-op bila env provider kosong
   // eslint-disable-next-line no-console
   console.log(`[sbgit] HTTP listening on http://${config.host}:${config.port}`);
 
@@ -174,10 +187,18 @@ function registerHttpsRoutes(app: FastifyInstance): void {
   registerProjectRoutes(app);
   registerInsightsRoutes(app);
   registerSettingsRoutes(app);
+  registerDomainRoutes(app);
   registerOrgRoutes(app);
   registerDiscussionRoutes(app);
   registerGistRoutes(app);
   registerSecurityRoutes(app);
+
+  // Pages by hostname di HTTPS lokal. Instance ini tidak punya dashboard,
+  // jadi hostname aplikasi dijawab 404 biasa (callNotFound aman di sini).
+  app.get("/*", async (req, reply) => {
+    if (await handlePagesByHostname(req, reply, servePagesRepo)) return;
+    return reply.callNotFound();
+  });
 }
 
 if (require.main === module) {

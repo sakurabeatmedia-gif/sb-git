@@ -26,6 +26,21 @@ export function loadEnv(): void {
 // Load .env on import, before `config` is evaluated below.
 loadEnv();
 
+/**
+ * Host aplikasi (tanpa skema/port) dari PUBLIC_URL, untuk routing
+ * Pages-by-hostname: request ke host ini adalah dashboard/aplikasi,
+ * bukan Pages. Default = host live SB Git.
+ */
+function publicUrlHost(): string {
+  const raw = process.env.PUBLIC_URL || "";
+  try {
+    if (raw) return new URL(raw).hostname.toLowerCase();
+  } catch {
+    /* PUBLIC_URL tidak valid — pakai default di bawah */
+  }
+  return "git.sbmedia.my.id";
+}
+
 export const config = {
   port: Number(process.env.PORT || 3001),
   host: process.env.HOST || "0.0.0.0",
@@ -47,6 +62,12 @@ export const config = {
     process.env.RELEASES_DIR || "../data/releases",
   ),
   publicUrl: process.env.PUBLIC_URL || "",
+  publicUrlHost: publicUrlHost(),
+  // Domain custom Pages (riset §7). Semua opsional: tanpa env ini,
+  // routing custom domain nonaktif dan Pages berperilaku seperti sekarang.
+  pagesSuffix: process.env.SB_GIT_PAGES_SUFFIX || "pages.sbmedia.my.id",
+  pagesOriginHost: process.env.SB_GIT_PAGES_ORIGIN_HOST || "pages-origin.sbmedia.my.id",
+  edgeSecret: process.env.SBGIT_EDGE_SECRET || "",
   rateLimitAuth: Number(process.env.RATE_LIMIT_AUTH || 100),
   rateLimitGlobal: Number(process.env.RATE_LIMIT_GLOBAL || 300),
   // TLS for the local HTTPS listener (3443). Real deployments terminate
