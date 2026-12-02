@@ -35,7 +35,7 @@ function languageRows(r: Repo): { name: string; percent: number }[] {
   return [];
 }
 
-export default function RepoCode({ owner, repo }: { owner: string; repo: string }) {
+export default function RepoCode({ owner, repo, canAdminProbe }: { owner: string; repo: string; canAdminProbe?: boolean }) {
   const me = getStoredUser();
   const [ref, setRef] = useState('');
   const [path, setPath] = useState('');
@@ -65,7 +65,11 @@ export default function RepoCode({ owner, repo }: { owner: string; repo: string 
   const r = unwrapRepo(detail.data);
   const role = repoViewerRole(detail.data, owner, me);
   const canWrite = canWriteRole(role);
-  const canAdmin = canAdminRole(role);
+  // canAdminProbe: hasil probe Admin-only dari RepoPage (App.tsx) —
+  // viewer_role "member"/"collaborator" bisa menyembunyikan Admin
+  // eksplisit; tanpa prop ini link "Edit About" ke Settings hilang
+  // untuk mereka walau tab Settings tampil.
+  const canAdmin = canAdminRole(role) || canAdminProbe === true;
   const tree = useApi(
     () => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/git/tree?ref=${encodeURIComponent(ref || r?.default_branch || 'main')}&path=${encodeURIComponent(path)}`),
     [ref, path, r?.default_branch],

@@ -31,6 +31,14 @@ export default function UploadFiles({ owner, repo, ref, path, highlightFolder }:
   const [error, setError] = useState('');
   const [dragOver, setDragOver] = useState(false);
   const [progress, setProgress] = useState<{ loaded: number; total: number } | null>(null);
+  // Pick yang menimpa path yang sudah ada di daftar: ditahan dulu untuk
+  // konfirmasi (daftar bentrok + Timpa / Batal) — dulu langsung menimpa
+  // diam-diam (last wins). Batal = seluruh pilihan ini dibuang, daftar
+  // lama tidak berubah.
+  const [pendingOverwrite, setPendingOverwrite] = useState<{
+    picked: Array<{ file: File; relPath: string }>;
+    conflicts: string[];
+  } | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
 
@@ -40,6 +48,24 @@ export default function UploadFiles({ owner, repo, ref, path, highlightFolder }:
 
   function addPicked(picked: Array<{ file: File; relPath: string }>) {
     if (!picked.length) return;
+    // Pick ulang path yang sama menimpa diam-diam (last wins) — tahan
+    // dulu dan minta konfirmasi. Sementara konfirmasi terbuka, pilihan
+    // baru diabaikan supaya tidak ada pick yang hilang diam-diam.
+    if (pendingOverwrite) {
+      setError('Selesaikan dulu konfirmasi timpa file di atas sebelum memilih file lain.');
+      return;
+    }
+    const conflicts = [...new Set(
+      picked.map((p) => p.relPath).filter((relPath) => entries.some((e) => e.relPath === relPath)),
+    )];
+    if (conflicts.length > 0) {
+      setPendingOverwrite({ picked, conflicts });
+      return;
+    }
+    applyPicked(picked);
+  }
+
+  function applyPicked(picked: Array<{ file: File; relPath: string }>) {
     setEntries((prev) => {
       const merged = [...prev];
       // Deduplikasi memakai PATH LENGKAP (dulu basename saja — dua file
@@ -171,6 +197,12 @@ export default function UploadFiles({ owner, repo, ref, path, highlightFolder }:
               Upload folder keeps the structure inside the folder (the folder&rsquo;s own name is not added) ·
               max {MAX_FILES} files, 50 MB total per upload · files land in {dir ? <code>{dir}/</code> : 'the repository root'}
             </p>
+            <p className="mt-1 text-xs">
+              SB Git caps the whole upload at 50 MB total — stricter than GitHub web upload (100 files, 25 MB
+              per file, no total cap): a folder whose files add up to more than 50 MB must be split into
+              several uploads, or pushed via git CLI. Raising the cap is a server-capacity decision, not
+              taken here.
+            </p>
             <p className="mt-1 text-xs">On a phone, drag-and-drop is not available — use the buttons below.</p>
             <div className="mt-4 flex flex-wrap justify-center gap-2">
               <Button type="button" onClick={() => inputRef.current?.click()}>Choose files</Button>
@@ -203,6 +235,32 @@ export default function UploadFiles({ owner, repo, ref, path, highlightFolder }:
               }}
             />
           </div>
+
+          {pendingOverwrite && (
+            <div className="mt-4 rounded-md border border-[#d29922] bg-[#d29922]/10 p-3 text-sm" role="alert">
+              <p className="font-semibold text-[#e3b341]">
+                {pendingOverwrite.conflicts.length} file{pendingOverwrite.conflicts.length === 1 ? '' : 's'} already in the upload list — picking again will replace the old file:
+              </p>
+              <ul className="mt-2 max-h-40 list-disc overflow-y-auto pl-5 text-[#e6edf3]">
+                {pendingOverwrite.conflicts.map((relPath) => (
+                  <li key={relPath} className="truncate" title={relPath}>{relPath}</li>
+                ))}
+              </ul>
+              <p className="mt-2 text-xs text-[#7d8590]">
+                The old file is replaced by the new one; other files in this pick are still added. Cancel discards this whole pick — the existing list is unchanged.
+              </p>
+              <div className="mt-3 flex gap-2">
+                <Button
+                  type="button"
+                  variant="primary"
+                  onClick={() => { const p = pendingOverwrite.picked; setPendingOverwrite(null); applyPicked(p); }}
+                >
+                  Replace {pendingOverwrite.conflicts.length} file{pendingOverwrite.conflicts.length === 1 ? '' : 's'}
+                </Button>
+                <Button type="button" onClick={() => setPendingOverwrite(null)}>Cancel</Button>
+              </div>
+            </div>
+          )}
 
           {entries.length > 0 && (
             <ul className="mt-4 divide-y divide-[#21262d]">

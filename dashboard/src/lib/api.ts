@@ -179,7 +179,9 @@ export interface Repo {
   position?: number;
   /** Peran viewer di repo ini, bila backend mengirimkannya (ronde 4).
    * Nilai yang dikenal: Admin / Maintain / Write / Triage / Read
-   * (backend juga bisa mengirim 'owner' / 'member' gaya org). */
+   * (backend juga bisa mengirim 'owner' / 'member' / 'collaborator' /
+   * 'reader' gaya kasar — 'member'/'collaborator' bisa menyembunyikan
+   * Admin efektif, lihat needsAdminProbe di bawah). */
   viewer_role?: string | null;
   starred?: boolean;
   watched?: boolean;
@@ -623,6 +625,51 @@ export function repoViewerRole(detailData: unknown, owner: string, me: User | nu
   // bila backend berhenti mengirim viewer_role).
   if (me && me.username.toLowerCase() === owner.toLowerCase()) return 'Admin';
   return null;
+}
+
+/** `viewer_role` mentah dari respons detail repo (top-level atau di `{repo}`). */
+export function rawViewerRole(detailData: unknown): string | null {
+  const d = (detailData ?? {}) as { viewer_role?: unknown; repo?: { viewer_role?: unknown } };
+  const raw = d.viewer_role ?? d.repo?.viewer_role;
+  return typeof raw === 'string' && raw ? raw.toLowerCase() : null;
+}
+
+/**
+ * Apakah peran Admin viewer perlu dicek lewat probe Admin-only?
+ * `viewer_role` backend adalah kategori KASAR: "member" (anggota org)
+ * dan "collaborator" (kolaborator eksplisit / anggota tim di luar org)
+ * tidak membedakan peran efektif di dalam repo — anggota org yang
+ * memegang collaborator Admin eksplisit (jalur migrasi 3b, backend
+ * `roleFor()` di collab-shared.ts sudah max(org, collaborator)) atau
+ * Admin lewat tim tetap terbaca "member", dan kolaborator Admin repo
+ * personal tetap terbaca "collaborator". Tanpa probe, keduanya
+ * kehilangan tombol Settings walau API mengizinkan. "owner" sudah
+ * Admin, "reader"/null tidak punya grant apa pun — tidak perlu probe.
+ */
+export function needsAdminProbe(detailData: unknown, me: User | null): boolean {
+  if (!me) return false;
+  const raw = rawViewerRole(detailData);
+  return raw === 'member' || raw === 'collaborator';
+}
+
+/**
+ * Probe Admin-only: GET settings/features menjawab 200 HANYA untuk
+ * Admin efektif repo (`requireRepoRoleOr404` "Admin" — anon dan siapa
+ * pun di bawah Admin mendapat 404 BY DESIGN, lihat
+ * backend/src/routes/settings.ts; JANGAN "perbaiki" 404 itu).
+ * true = viewer BENAR-BENAR Admin di repo ini (peran efektif =
+ * max(peran org, peran collaborator)); false = bukan — termasuk bila
+ * endpoint 404 atau jaringan gagal (fail-closed: tombol Settings
+ * tetap tersembunyi). Tidak mengubah endpoint apa pun; endpoint yang
+ * sama sudah dipakai halaman Settings sendiri (RepoSettings.tsx).
+ */
+export async function probeRepoAdmin(owner: string, repo: string): Promise<boolean> {
+  try {
+    await api<Record<string, unknown>>(`/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/settings/features`);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Peran viewer di sebuah org, dari data apa pun yang tersedia. */

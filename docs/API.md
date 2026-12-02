@@ -90,6 +90,7 @@ invalidates the token.
 | `GET /api/v1/repos/:owner/:repo/git/tags` | | read |
 | `POST /api/v1/repos/:owner/:repo/git/tags` | `{name, ref?, message?}` — `message` makes an annotated tag (Write+) | Bearer |
 | `POST /api/v1/repos/:owner/:repo/git/files` | `{path, content?, message?, branch?, mode: create\|update\|delete}` — real commit via git plumbing in a temp index, author = the signed-in user | Bearer (Write+) |
+| `POST /api/v1/repos/:owner/:repo/git/files/upload` | Web multi-file upload: `multipart/form-data`, `files` parts carry the relative path as filename, `message?`, `branch?`, `dir?` — one commit for all files (all-or-nothing). **Limits (enforced identically client + server, `MAX_UPLOAD_FILES`/`MAX_UPLOAD_BYTES` in `repos.ts`): max 100 files AND max 50 MB total per upload.** Stricter than GitHub web upload (100 files, 25 MB *per file*, no total cap — GitHub docs, "Adding a file to a repository"): a folder totalling over 50 MB must be split into several uploads or pushed via git CLI, even when every file is under GitHub's per-file limit. Raising the 50 MB total is a server-capacity decision (multipart body is parsed as one raw Buffer) and is intentionally not raised here. | Bearer (Write+) |
 | `GET /api/v1/repos/:owner/:repo/archive/:ref.zip` | `git archive` ZIP download | read |
 | `GET /api/v1/repos/:owner/:repo/archive/:ref.tar.gz` | `git archive` tarball download | read |
 | `GET /api/v1/repos/:owner/:repo/raw/:ref/*path` | Raw file content at a ref | read |
