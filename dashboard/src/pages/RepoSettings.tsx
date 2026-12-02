@@ -52,6 +52,8 @@ function GeneralSection({ owner, repo, repoData, reload }: { owner: string; repo
   const [topics, setTopics] = useState((repoData.topics ?? []).join(', '));
   const [visibility, setVisibility] = useState<string>(repoData.visibility ?? (repoData.private ? 'private' : 'public'));
   const [defaultBranch, setDefaultBranch] = useState(repoData.default_branch ?? 'main');
+  // R-7 (parity/repo): tandai repo sebagai template.
+  const [isTemplate, setIsTemplate] = useState(repoData.is_template ?? false);
   const [msg, setMsg] = useState('');
   async function save(e: React.FormEvent) {
     e.preventDefault();
@@ -62,6 +64,7 @@ function GeneralSection({ owner, repo, repoData, reload }: { owner: string; repo
           description, website,
           topics: topics.split(',').map((t) => t.trim()).filter(Boolean),
           visibility, default_branch: defaultBranch,
+          is_template: isTemplate,
         },
       });
       setMsg('Settings saved.');
@@ -80,6 +83,12 @@ function GeneralSection({ owner, repo, repoData, reload }: { owner: string; repo
           </Select>
         </label>
         <label className="block text-sm"><span className="mb-1 block">Default branch</span><Input value={defaultBranch} onChange={(e) => setDefaultBranch(e.target.value)} /></label>
+        <label className="flex items-start gap-2 text-sm">
+          <input type="checkbox" checked={isTemplate} onChange={(e) => setIsTemplate(e.target.checked)} className="mt-0.5" />
+          <span>Template repository
+            <span className="block text-xs text-[#7d8590]">Other users can create a new repository from this one (“Use this template”). The new repository starts with the template&apos;s files in a single first commit, without its history.</span>
+          </span>
+        </label>
         {msg && <p className="text-sm text-[#7d8590]">{msg}</p>}
         <Button type="submit" variant="success">Save changes</Button>
       </form>
@@ -666,6 +675,11 @@ function DangerSection({ owner, repo, repoData }: { owner: string; repo: string;
   const [newName, setNewName] = useState('');
   const [transferTo, setTransferTo] = useState('');
   const [msg, setMsg] = useState('');
+  // R-8 (parity/repo): state arsip lokal supaya label tombol langsung
+  // mencerminkan keadaan setelah toggle (endpoint PATCH {archived}
+  // sudah ada di DangerSection sejak lama, tapi backend mengabaikannya
+  // sebelum celah ini diperbaiki).
+  const [archived, setArchived] = useState((repoData as unknown as { archived?: boolean })?.archived ?? false);
   async function rename(e: React.FormEvent) {
     e.preventDefault();
     try {
@@ -682,8 +696,11 @@ function DangerSection({ owner, repo, repoData }: { owner: string; repo: string;
   }
   async function archiveToggle() {
     try {
-      await api(`/api/v1/repos/${owner}/${repo}`, { method: 'PATCH', body: { archived: !(repoData as unknown as { archived?: boolean })?.archived } });
-      setMsg('Archive state toggled.');
+      await api(`/api/v1/repos/${owner}/${repo}`, { method: 'PATCH', body: { archived: !archived } });
+      setArchived(!archived);
+      setMsg(!archived
+        ? 'Repository archived. It is now read-only — pushes, web commits, uploads and new pull requests/issues are blocked until you unarchive it.'
+        : 'Repository unarchived. Writing is allowed again.');
     } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
   }
   async function del() {
@@ -706,7 +723,9 @@ function DangerSection({ owner, repo, repoData }: { owner: string; repo: string;
           <Button type="submit">Transfer</Button>
         </form>
         <div className="mt-3">
-          <Button onClick={archiveToggle}>Archive / unarchive repository</Button>
+          <p className="mb-2 text-sm font-semibold">{archived ? 'Unarchive this repository' : 'Archive this repository'}</p>
+          <p className="mb-2 text-xs text-[#7d8590]">{archived ? 'This repository is archived and read-only. Unarchiving restores pushes, web commits, uploads and new pull requests/issues.' : 'Archiving makes the repository read-only. You can still view and clone it, but no one can push or make changes until it is unarchived.'}</p>
+          <Button onClick={archiveToggle}>{archived ? 'Unarchive repository' : 'Archive repository'}</Button>
         </div>
         <div className="mt-4 border-t border-[#30363d] pt-4">
           <p className="text-sm font-semibold">Delete this repository</p>

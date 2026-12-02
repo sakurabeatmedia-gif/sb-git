@@ -26,6 +26,12 @@ export default function NewRepo() {
     .filter((o) => o.role === 'owner');
   const ownerIsOrg = owner !== '';
   const isImport = new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('import') === '1';
+  // R-7 (parity/repo): buat repo dari template — `?template=owner/repo`
+  // di URL (dari tombol "Use this template" di halaman repo template)
+  // atau diisi manual di form. Isi template disalin sebagai satu
+  // commit awal, tanpa riwayat template (GitHub-style generate).
+  const templateParam = new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('template') ?? '';
+  const [templateRepo, setTemplateRepo] = useState(templateParam);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -43,11 +49,31 @@ export default function NewRepo() {
         });
         navigate(`#/${encodeURIComponent(user?.username ?? '')}/${encodeURIComponent(r.repo?.name ?? name)}`);
       } else if (ownerIsOrg) {
+        // R-7: generate dari template ke org — owner = slug org.
+        if (templateRepo.trim()) {
+          const [tOwner, tRepo] = templateRepo.trim().split('/');
+          if (!tOwner || !tRepo) throw new Error('Template must be "owner/repo".');
+          const r = await api<{ repo: { name: string } }>(`/api/v1/repos/${encodeURIComponent(tOwner)}/${encodeURIComponent(tRepo)}/generate`, {
+            body: { name, description, visibility, owner },
+          });
+          navigate(`#/${encodeURIComponent(owner)}/${encodeURIComponent(r.repo?.name ?? name)}`);
+          return;
+        }
         const r = await api<{ repo: { name: string } }>(`/api/v1/orgs/${encodeURIComponent(owner)}/repos`, {
           body: { name, description, visibility, init_readme: initReadme, gitignore, license },
         });
         navigate(`#/${encodeURIComponent(owner)}/${encodeURIComponent(r.repo?.name ?? name)}`);
       } else {
+        // R-7: generate dari template ke akun pribadi.
+        if (templateRepo.trim()) {
+          const [tOwner, tRepo] = templateRepo.trim().split('/');
+          if (!tOwner || !tRepo) throw new Error('Template must be "owner/repo".');
+          const r = await api<{ repo: { name: string } }>(`/api/v1/repos/${encodeURIComponent(tOwner)}/${encodeURIComponent(tRepo)}/generate`, {
+            body: { name, description, visibility },
+          });
+          navigate(`#/${encodeURIComponent(user?.username ?? '')}/${encodeURIComponent(r.repo?.name ?? name)}`);
+          return;
+        }
         const r = await api<{ repo: { name: string } }>('/api/v1/repos', {
           body: { name, description, visibility, init_readme: initReadme, gitignore, license },
         });
@@ -98,6 +124,16 @@ export default function NewRepo() {
                 <span className="mb-1 block">Description</span>
                 <Textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={2} />
               </label>
+              <label className="block text-sm">
+                <span className="mb-1 block">Repository template (optional)</span>
+                <Input value={templateRepo} onChange={(e) => setTemplateRepo(e.target.value)} placeholder="owner/repo" />
+                <span className="mt-1 block text-xs text-[#7d8590]">Create from a template repository — its files become the first commit, without the template&apos;s history. Leave empty for a blank repository.</span>
+              </label>
+              {templateRepo.trim() && (
+                <p className="rounded-md border border-[#30363d] bg-[#0d1117] p-2 text-xs text-[#7d8590]">
+                  Creating from template <span className="font-mono text-[#e6edf3]">{templateRepo.trim()}</span> — the README, .gitignore and license below are ignored; the template&apos;s files are used instead.
+                </p>
+              )}
               <fieldset className="text-sm">
                 <legend className="mb-1">Visibility</legend>
                 <label className="mr-4"><input type="radio" checked={visibility === 'public'} onChange={() => setVisibility('public')} /> Public</label>

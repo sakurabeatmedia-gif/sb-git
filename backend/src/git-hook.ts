@@ -132,6 +132,31 @@ async function main(): Promise<number> {
     repoId = null;
   }
 
+  // --- R-8 (parity/repo): repo yang diarsipkan read-only — tolak SEMUA
+  // push (termasuk hapus branch/tag) sebelum pemeriksaan lain. Pesan
+  // sama persis dengan rejectIfArchived di routes/repos.ts.
+  if (repoId) {
+    try {
+      const ar = await pool.query<{ archived: boolean }>(
+        "SELECT archived FROM repos WHERE id=$1",
+        [repoId],
+      );
+      if (ar.rows[0]?.archived === true) {
+        process.stderr.write(
+          "remote: error: This repository has been archived. You can still view it, but you cannot push or make changes. Unarchive it in Settings to resume work.\n",
+        );
+        process.stderr.write(
+          "remote: error: SB Git blocked this push. Fix the problem above and push again.\n",
+        );
+        return 1;
+      }
+    } catch {
+      // Query gagal (mis. kolom belum ada sebelum migrasi 011 —
+      // archived sendiri ada sejak 001, jadi ini hampir mustahil):
+      // jangan blokir push karena kegagalan baca.
+    }
+  }
+
   const errors: string[] = [];
 
   // --- B-4: identitas pusher + data allowlist restrict_pushers -------

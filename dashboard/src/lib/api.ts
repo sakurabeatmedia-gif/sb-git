@@ -185,6 +185,10 @@ export interface Repo {
   viewer_role?: string | null;
   starred?: boolean;
   watched?: boolean;
+  /** R-8 (parity/repo): repo diarsipkan — read-only. */
+  archived?: boolean;
+  /** R-7 (parity/repo): repo template — bisa dipakai POST .../generate. */
+  is_template?: boolean;
 }
 
 export interface TreeEntry {
