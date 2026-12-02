@@ -246,6 +246,9 @@ export type DbRepo = {
   is_fork: boolean;
   forked_from: string | null;
   archived: boolean;
+  // R-7 (parity/repo): repo template — bisa dipakai sebagai sumber
+  // POST .../generate. Kolom ditambah migrasi 011.
+  is_template: boolean;
   has_issues: boolean;
   has_projects: boolean;
   has_wiki: boolean;

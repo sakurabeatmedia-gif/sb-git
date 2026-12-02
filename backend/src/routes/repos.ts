@@ -66,6 +66,9 @@ function repoJson(repo: DbRepo, counts: { stars: number; forks: number; watchers
     is_fork: repo.is_fork,
     forked_from: repo.forked_from,
     archived: repo.archived,
+    // R-7 (parity/repo): repo template — bisa dipakai sebagai sumber
+    // POST .../generate. Kolom ditambah migrasi 011.
+    is_template: repo.is_template,
     has_issues: repo.has_issues,
     has_projects: repo.has_projects,
     has_wiki: repo.has_wiki,
@@ -294,6 +297,112 @@ export function redactUrl(rawUrl: string): string {
   }
 }
 
+/**
+ * R-8 (parity/repo): repo yang diarsipkan read-only. Dipakai semua
+ * endpoint tulis di file ini (branch/tag, commit web, upload) — push
+ * git ditolak di tempat lain (pre-receive hook, git-hook.ts). Pesan
+ * sama persis dengan yang dipakai hook, supaya UI/API/CLI konsisten.
+ * Mengembalikan true bila sudah membalas (panggil dengan `if (...) return;`).
+ */
+function rejectIfArchived(repo: DbRepo, reply: FastifyReply): boolean {
+  if (!repo.archived) return false;
+  reply.code(403).send({
+    error:
+      "This repository has been archived. You can still view it, but you cannot push or make changes. Unarchive it in Settings to resume work.",
+  });
+  return true;
+}
+
+/**
+ * Bar Admin yang sama untuk PATCH/DELETE/archive/unarchive (diduplikasi
+ * di PATCH dan DELETE sebelum refactor ini): site admin TIDAK dihitung
+ * (ronde 4, TINGGI-2), owner personal dihitung, repo org butuh peran
+ * Admin org atau baris collaborator Admin eksplisit (integrasi 3b).
+ */
+async function isRepoAdminFor(user: { id: string }, repo: DbRepo): Promise<boolean> {
+  if (repo.org_id) {
+    return (
+      (await orgRoleFor(repo, user.id)) === "Admin" ||
+      (await collaboratorRole(repo.id, user.id)) === "Admin"
+    );
+  }
+  return user.id === repo.owner_id;
+}
+
+/**
+ * R-7 (parity/repo): salin ISI default branch template ke bare repo baru
+ * sebagai SATU commit awal ("Initial commit") — tanpa riwayat template,
+ * seperti GitHub generate. Bit executable dan symlink dipertahankan
+ * (mode 100755 / 120000); file lain 100644. Implementasi plumbing
+ * (temp index + hash-object + commit-tree) mengikuti pola
+ * commitFilesPlumbing di git.ts — repo baru di sini TIDAK boleh
+ * disentuh git.ts (di luar cakupan tim ini), jadi polanya diduplikasi
+ * di sini dengan sengaja. Template kosong (tanpa commit) tidak
+ * memanggil fungsi ini — repo baru dibiarkan kosong.
+ */
+async function copyTemplateContent(
+  srcBarePath: string,
+  branch: string,
+  dstBarePath: string,
+  authorName: string,
+  authorEmail: string,
+): Promise<string> {
+  const tmp = fs.mkdtempSync(path.join(require("os").tmpdir(), "sbgit-generate-"));
+  const tmpIndex = path.join(
+    require("os").tmpdir(),
+    `sbgit-index-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+  );
+  const env = { ...process.env, GIT_INDEX_FILE: tmpIndex, GIT_DIR: dstBarePath };
+  try {
+    const clone = await runOk("git", ["clone", "--quiet", srcBarePath, tmp]);
+    if (clone.code !== 0) throw new Error(`Template checkout failed: ${clone.stderr.split("\n")[0]}`);
+    fs.rmSync(path.join(tmp, ".git"), { recursive: true, force: true });
+    // Kumpulkan semua file worktree (rekursif), relatif terhadap tmp.
+    const files: string[] = [];
+    const walk = (dir: string): void => {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, e.name);
+        if (e.isDirectory()) walk(full);
+        else files.push(full);
+      }
+    };
+    walk(tmp);
+    if (!files.length) return "";
+    await run("git", ["read-tree", "--empty"], { env });
+    for (const full of files) {
+      const rel = path.relative(tmp, full).split(path.sep).join("/");
+      const st = fs.lstatSync(full);
+      let mode = "100644";
+      let content: Buffer | string;
+      if (st.isSymbolicLink()) {
+        mode = "120000";
+        content = fs.readlinkSync(full);
+      } else {
+        if (st.mode & 0o111) mode = "100755";
+        content = fs.readFileSync(full);
+      }
+      const hash = (await run("git", ["hash-object", "-w", "--stdin"], { env, input: content })).trim();
+      await run("git", ["update-index", "--add", "--cacheinfo", mode, hash, rel], { env });
+    }
+    const tree = (await run("git", ["write-tree"], { env })).trim();
+    const commitSha = (await run("git", ["commit-tree", tree, "-m", "Initial commit"], {
+      env: {
+        ...env,
+        GIT_AUTHOR_NAME: authorName,
+        GIT_AUTHOR_EMAIL: authorEmail,
+        GIT_COMMITTER_NAME: authorName,
+        GIT_COMMITTER_EMAIL: authorEmail,
+      },
+    })).trim();
+    await run("git", ["update-ref", `refs/heads/${branch}`, commitSha], { env });
+    await run("git", ["--git-dir", dstBarePath, "symbolic-ref", "HEAD", `refs/heads/${branch}`]);
+    return commitSha;
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    try { fs.unlinkSync(tmpIndex); } catch { /* ignore */ }
+  }
+}
+
 export function registerRepoRoutes(app: FastifyInstance): void {
   // File uploads arrive as raw multipart buffers (parsed manually in
   // parseMultipartMulti below). Same guarded registration as releases.ts
@@ -312,12 +421,15 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const body = (req.body || {}) as {
       name?: string; description?: string; website?: string;
       visibility?: string; init_readme?: boolean; gitignore?: string; license?: string;
+      // R-7 (parity/repo): buat repo langsung sebagai template.
+      is_template?: boolean;
     };
     const name = (body.name || "").trim();
     if (!isValidRepoName(name)) {
       return reply.code(400).send({ error: "Invalid repo name: 1–100 characters; no / \\ ? # %, no .., no leading or trailing spaces" });
     }
     const visibility = body.visibility === "private" ? "private" : "public";
+    const isTemplate = body.is_template === true;
     const dup = await pool.query(
       "SELECT 1 FROM repos WHERE owner_id=$1 AND org_id IS NULL AND lower(name)=lower($2)",
       [user.id, name],
@@ -327,9 +439,9 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const barePath = await createBareRepo(user.username, name);
     try {
       const r = await pool.query<DbRepo>(
-        `INSERT INTO repos (owner_id, name, description, website, visibility)
-         VALUES ($1,$2,$3,$4,$5) RETURNING *`,
-        [user.id, name, body.description || null, body.website || null, visibility],
+        `INSERT INTO repos (owner_id, name, description, website, visibility, is_template)
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+        [user.id, name, body.description || null, body.website || null, visibility, isTemplate],
       );
       const repo = { ...r.rows[0], owner_username: user.username };
       const files: Array<{ path: string; content: string; mode: "create" }> = [];
@@ -491,22 +603,26 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     // jadi tanpa ini jalur migrasi 3b ("tambah creator sebagai
     // collaborator Admin") mati untuk PATCH/DELETE. roleFor di
     // collab-shared.ts sudah mencakup collaborators; bar ini
-    // menyamakannya.
-    const isRepoAdmin = repo.org_id
-      ? (await orgRoleFor(repo, user.id)) === "Admin" ||
-        (await collaboratorRole(repo.id, user.id)) === "Admin"
-      : user.id === repo.owner_id;
+    // menyamakannya. (Lihat isRepoAdminFor di atas.)
     // Ronde 4, TINGGI-2: bypass site admin DIHAPUS — is_admin tidak lagi
     // memberi hak mengubah/menghapus repo orang lain.
-    if (!isRepoAdmin) {
+    if (!(await isRepoAdminFor(user, repo))) {
       return reply.code(403).send({ error: "Only the repository owner can change settings" });
     }
     const body = (req.body || {}) as {
       description?: string; website?: string; visibility?: string;
       default_branch?: string; topics?: string[];
+      // R-8 (parity/repo): arsip/unarsip lewat PATCH yang sama —
+      // ini yang dipakai tombol Archive di Danger zone settings.
+      // R-7 (parity/repo): tandai/hapus tanda template.
+      archived?: boolean; is_template?: boolean;
     };
     if (body.visibility && body.visibility !== "public" && body.visibility !== "private") {
       return reply.code(400).send({ error: "visibility must be public or private" });
+    }
+    if ((body.archived !== undefined && typeof body.archived !== "boolean") ||
+      (body.is_template !== undefined && typeof body.is_template !== "boolean")) {
+      return reply.code(400).send({ error: "archived and is_template must be booleans" });
     }
     if (body.default_branch) {
       const barePath = repoDiskPath(repo.owner_username!, repo.name, !!repo.org_id);
@@ -523,9 +639,11 @@ export function registerRepoRoutes(app: FastifyInstance): void {
          visibility = COALESCE($4, visibility),
          default_branch = COALESCE($5, default_branch),
          topics = COALESCE($6, topics),
+         archived = COALESCE($7, archived),
+         is_template = COALESCE($8, is_template),
          updated_at = NOW()
        WHERE id=$1 RETURNING *`,
-      [repo.id, body.description ?? null, body.website ?? null, body.visibility ?? null, body.default_branch ?? null, body.topics ?? null],
+      [repo.id, body.description ?? null, body.website ?? null, body.visibility ?? null, body.default_branch ?? null, body.topics ?? null, body.archived ?? null, body.is_template ?? null],
     );
     const updated = { ...r.rows[0], owner_username: repo.owner_username };
     const counts = await repoCounts(repo.id);
@@ -538,17 +656,10 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const { owner, repo: repoName } = req.params as { owner: string; repo: string };
     const repo = await getRepo(owner, repoName);
     if (!repo) return reply.code(404).send({ error: "Repository not found" });
-    // Same Admin bar as PATCH above (site admin / personal owner /
-    // org Admin); the creator of an org repo is not automatically an
-    // Admin — see PATCH for the reasoning. Seperti PATCH, baris
-    // collaborator Admin eksplisit juga dihitung (integrasi 3b).
-    const isRepoAdmin = repo.org_id
-      ? (await orgRoleFor(repo, user.id)) === "Admin" ||
-        (await collaboratorRole(repo.id, user.id)) === "Admin"
-      : user.id === repo.owner_id;
+    // Same Admin bar as PATCH above (lihat isRepoAdminFor).
     // Ronde 4, TINGGI-2: bypass site admin DIHAPUS — is_admin tidak lagi
     // memberi hak mengubah/menghapus repo orang lain.
-    if (!isRepoAdmin) {
+    if (!(await isRepoAdminFor(user, repo))) {
       return reply.code(403).send({ error: "Only the repository owner can delete it" });
     }
     const body = (req.body || {}) as { name?: string };
@@ -559,6 +670,135 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     await deleteBareRepo(repo.owner_username!, repo.name, !!repo.org_id);
     await audit(user.id, "repo.delete", null, { name: `${repo.owner_username}/${repo.name}` });
     return reply.send({ ok: true });
+  });
+
+  /* ---------------- R-8 archive / unarchive (parity/repo) ----------------
+   * GitHub: hanya owner/admin; repo yang diarsipkan jadi read-only dan
+   * unarchive mengembalikannya seperti semula. PATCH /repos/:owner/:repo
+   * dengan {archived} di atas melakukan hal yang sama — dua endpoint
+   * eksplisit ini ada supaya aksi dari UI (tombol Archive di Danger
+   * zone) dan API punya bentuk yang jelas + jejak audit sendiri.
+   * Idempotent: mengarsip repo yang sudah diarsip (atau sebaliknya)
+   * tetap 200 dengan state saat ini. */
+
+  async function setArchived(
+    req: FastifyRequest,
+    reply: FastifyReply,
+    archived: boolean,
+  ): Promise<void> {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const { owner, repo: repoName } = req.params as { owner: string; repo: string };
+    const repo = await getRepo(owner, repoName);
+    if (!repo) return reply.code(404).send({ error: "Repository not found" });
+    if (!(await isRepoAdminFor(user, repo))) {
+      return reply.code(403).send({ error: "Only the repository owner can archive it" });
+    }
+    const r = await pool.query<DbRepo>(
+      "UPDATE repos SET archived=$2, updated_at=NOW() WHERE id=$1 RETURNING *",
+      [repo.id, archived],
+    );
+    const updated = { ...r.rows[0], owner_username: repo.owner_username };
+    await audit(user.id, archived ? "repo.archive" : "repo.unarchive", repo.id, {
+      name: `${repo.owner_username}/${repo.name}`,
+    });
+    const counts = await repoCounts(repo.id);
+    return reply.send({ repo: repoJson(updated, counts) });
+  }
+
+  app.post("/api/v1/repos/:owner/:repo/archive", (req, reply) => setArchived(req, reply, true));
+  app.post("/api/v1/repos/:owner/:repo/unarchive", (req, reply) => setArchived(req, reply, false));
+
+  /* ---------------- R-7 generate from template (parity/repo) ----------------
+   * GitHub-style "Use this template": POST
+   * /api/v1/repos/:owner/:repo/generate {name, description?, visibility?,
+   * owner?}. Template harus bertanda is_template dan boleh dibaca
+   * pemanggil (template privat butuh akses baca — loadRepoOr404
+   * menyamarkan 404 seperti biasa). Repo baru berisi ISI default
+   * branch template dalam SATU commit awal ("Initial commit"), tanpa
+   * riwayat template — persis GitHub generate. Hanya default branch
+   * yang disalin (branch lain template tidak ikut, seperti GitHub).
+   * owner: slug org (pemanggil harus owner org itu) atau username
+   * pemanggil sendiri; kosong = akun pribadi pemanggil. Repo baru
+   * TIDAK mewarisi is_template. */
+
+  app.post("/api/v1/repos/:owner/:repo/generate", async (req, reply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    const loaded = await loadRepoOr404(req, reply);
+    if (!loaded) return;
+    const template = loaded.repo;
+    if (!template.is_template) {
+      return reply.code(400).send({ error: "Repository is not a template repository" });
+    }
+    const body = (req.body || {}) as {
+      name?: string; description?: string; visibility?: string; owner?: string;
+    };
+    const name = (body.name || "").trim();
+    if (!isValidRepoName(name)) {
+      return reply.code(400).send({ error: "Invalid repo name: 1–100 characters; no / \\ ? # %, no .., no leading or trailing spaces" });
+    }
+    const visibility = body.visibility === "private" ? "private" : "public";
+    // Target namespace: akun pribadi pemanggil, atau org yang
+    // dimilikinya (role owner — sama seperti pembuatan repo org).
+    const targetOwner = (body.owner || "").trim();
+    let orgId: string | null = null;
+    let targetOwnerName = user.username;
+    let isOrgTarget = false;
+    if (targetOwner && targetOwner.toLowerCase() !== user.username.toLowerCase()) {
+      const o = await pool.query<{ id: string; slug: string }>(
+        `SELECT o.id, o.slug FROM orgs o JOIN org_members m ON m.org_id=o.id
+         WHERE LOWER(o.slug)=LOWER($1) AND m.user_id=$2 AND m.role='owner'`,
+        [targetOwner, user.id],
+      );
+      if (!o.rows[0]) {
+        return reply.code(400).send({ error: "Organization not found or you are not its owner" });
+      }
+      orgId = o.rows[0].id;
+      targetOwnerName = o.rows[0].slug;
+      isOrgTarget = true;
+    }
+    const dup = orgId
+      ? await pool.query("SELECT 1 FROM repos WHERE org_id=$1 AND lower(name)=lower($2)", [orgId, name])
+      : await pool.query("SELECT 1 FROM repos WHERE owner_id=$1 AND org_id IS NULL AND lower(name)=lower($2)", [user.id, name]);
+    if (dup.rows.length) {
+      return reply.code(400).send({ error: "A repository with this name already exists" });
+    }
+    const srcPath = repoDiskPath(template.owner_username!, template.name, !!template.org_id);
+    if (!fs.existsSync(srcPath)) {
+      return reply.code(404).send({ error: "Template repository has no git data on disk" });
+    }
+    const dstPath = repoDiskPath(targetOwnerName, name, isOrgTarget);
+    if (fs.existsSync(dstPath)) {
+      return reply.code(400).send({ error: "A repository with this name already exists" });
+    }
+    const barePath = await createBareRepo(targetOwnerName, name, isOrgTarget);
+    let repoId: string | null = null;
+    try {
+      const r = await pool.query<DbRepo>(
+        `INSERT INTO repos (owner_id, org_id, owner_type, name, description, visibility, default_branch, is_template)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,FALSE) RETURNING *`,
+        [user.id, orgId, isOrgTarget ? "org" : "user", name, body.description ?? null, visibility, template.default_branch],
+      );
+      repoId = r.rows[0].id;
+      const repo = { ...r.rows[0], owner_username: targetOwnerName };
+      // Salin isi default branch template sebagai SATU commit awal.
+      // GitHub generate = riwayat baru; commit template TIDAK ikut.
+      const head = await headSha(srcPath);
+      if (head) {
+        await copyTemplateContent(srcPath, template.default_branch, barePath, user.username, authorEmailFor(user));
+      }
+      await audit(user.id, "repo.generate", repo.id, {
+        template: `${template.owner_username}/${template.name}`,
+        name: `${targetOwnerName}/${name}`,
+      });
+      const counts = await repoCounts(repo.id);
+      return reply.code(201).send({ repo: repoJson(repo, counts) });
+    } catch (e) {
+      if (repoId) await pool.query("DELETE FROM repos WHERE id=$1", [repoId]).catch(() => undefined);
+      await deleteBareRepo(targetOwnerName, name, isOrgTarget).catch(() => undefined);
+      throw e;
+    }
   });
 
   /* ---------------- import ---------------- */
@@ -918,6 +1158,8 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const loaded = await loadRepoOr404(req, reply);
     if (!loaded) return;
     if (!(await canWriteRepo(user, loaded.repo))) return reply.code(403).send({ error: "Write access required" });
+    // R-8 (parity/repo): repo arsip read-only — tulis ditolak.
+    if (rejectIfArchived(loaded.repo, reply)) return;
     const body = (req.body || {}) as { name?: string; from?: string };
     const name = (body.name || "").trim();
     if (!/^[A-Za-z0-9._\-\/]+$/.test(name) || name.includes("..")) {
@@ -942,6 +1184,8 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const loaded = await loadRepoOr404(req, reply);
     if (!loaded) return;
     if (!(await canWriteRepo(user, loaded.repo))) return reply.code(403).send({ error: "Write access required" });
+    // R-8 (parity/repo): repo arsip read-only — tulis ditolak.
+    if (rejectIfArchived(loaded.repo, reply)) return;
     const { name } = req.params as { name: string };
     if (name === loaded.repo.default_branch) {
       return reply.code(400).send({ error: "Cannot delete the default branch" });
@@ -973,6 +1217,8 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const loaded = await loadRepoOr404(req, reply);
     if (!loaded) return;
     if (!(await canWriteRepo(user, loaded.repo))) return reply.code(403).send({ error: "Write access required" });
+    // R-8 (parity/repo): repo arsip read-only — tulis ditolak.
+    if (rejectIfArchived(loaded.repo, reply)) return;
     const body = (req.body || {}) as { name?: string; ref?: string; message?: string };
     const name = (body.name || "").trim();
     if (!/^[A-Za-z0-9._\-]+$/.test(name)) return reply.code(400).send({ error: "Invalid tag name" });
@@ -996,6 +1242,8 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const loaded = await loadRepoOr404(req, reply);
     if (!loaded) return;
     if (!(await canWriteRepo(user, loaded.repo))) return reply.code(403).send({ error: "Write access required" });
+    // R-8 (parity/repo): repo arsip read-only — tulis ditolak.
+    if (rejectIfArchived(loaded.repo, reply)) return;
     const { name } = req.params as { name: string };
     // Nama tag yang sama persis dengan aturan pembuatan (POST /git/tags):
     // karakter aneh / traversal ditolak 400, bukan diteruskan ke git.
@@ -1020,6 +1268,8 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const loaded = await loadRepoOr404(req, reply);
     if (!loaded) return;
     if (!(await canWriteRepo(user, loaded.repo))) return reply.code(403).send({ error: "Write access required" });
+    // R-8 (parity/repo): repo arsip read-only — tulis ditolak.
+    if (rejectIfArchived(loaded.repo, reply)) return;
     const body = (req.body || {}) as {
       path?: string; content?: string; message?: string; branch?: string; mode?: string;
     };
@@ -1075,6 +1325,8 @@ export function registerRepoRoutes(app: FastifyInstance): void {
     const loaded = await loadRepoOr404(req, reply);
     if (!loaded) return;
     if (!(await canWriteRepo(user, loaded.repo))) return reply.code(403).send({ error: "Write access required" });
+    // R-8 (parity/repo): repo arsip read-only — tulis ditolak.
+    if (rejectIfArchived(loaded.repo, reply)) return;
     const ct = String(req.headers["content-type"] || "");
     if (!ct.includes("multipart/form-data")) {
       return reply.code(400).send({ error: "Content-Type must be multipart/form-data" });
