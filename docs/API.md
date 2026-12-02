@@ -113,6 +113,12 @@ Smart HTTP via a real `git http-backend` subprocess
 | `POST /:owner/:repo.git/git-upload-pack` | Clone/fetch |
 | `POST /:owner/:repo.git/git-receive-pack` | Push |
 | `GET /:owner/:repo.git/HEAD` | Default branch pointer |
+| `POST /:owner/:repo.git/info/lfs/objects/batch` | Git LFS Batch API (upload/download/verify, transfer `basic`) — lihat `docs/lfs.md` |
+| `PUT /:owner/:repo.git/info/lfs/objects/:oid` | Git LFS object upload (raw bytes, SHA-256 harus sama dengan `:oid`) |
+| `GET /:owner/:repo.git/info/lfs/objects/:oid` | Git LFS object download |
+| `GET /:owner/:repo.git/info/lfs/locks`, `POST …/locks`, `POST …/locks/:id/unlock`, `POST …/locks/verify` | Git LFS Lock API |
+| `GET /api/v1/repos/:owner/:repo/git/commits/:sha/verification` | Status tanda tangan GPG satu commit (`verified`/`unverified`/`unsigned`) — lihat `docs/verified-commits.md` |
+| `GET /api/v1/repos/:owner/:repo/git/commits/verification?ref=&author=&path=&limit=` | Status tanda tangan GPG batch (maks 50 commit, untuk daftar commit) |
 
 Auth is HTTP Basic: password = personal access token, username is
 ignored (a PAT may also be supplied as the username). Public repos

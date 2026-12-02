@@ -1,10 +1,36 @@
+import * as fs from "fs";
 import * as path from "path";
 import { spawn } from "child_process";
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { pool } from "../db";
 import { config } from "../env";
-import { gitServerConfigParams, resolveRepoDiskPath } from "../git";
 import {
+  getCommitAuthorEmail,
+  gitServerConfigParams,
+  isValidCommitSha,
+  listCommits,
+  resolveRef,
+  resolveRepoDiskPath,
+  verifyCommitSignature,
+} from "../git";
+import {
+  LFS_MAX_BATCH_OBJECTS,
+  LFS_MAX_OBJECT_SIZE,
+  LFS_MAX_REPO_BYTES,
+  createLock,
+  isValidLockPath,
+  isValidOid,
+  lfsObjectExists,
+  lfsObjectPath,
+  lfsObjectSize,
+  lfsRepoUsageBytes,
+  lfsStoreObject,
+  listLocks,
+  unlockLock,
+  verifyLocks,
+} from "../lfs";
+import {
+  DbRepo,
   DbUser,
   authenticate,
   audit,
@@ -75,6 +101,19 @@ export function registerGitRoutes(app: FastifyInstance): void {
       done(null, body);
     });
   }
+
+  // Git LFS Batch API: JSON vendor (application/vnd.git-lfs+json).
+  app.addContentTypeParser("application/vnd.git-lfs+json", { parseAs: "string" }, (_req, body, done) => {
+    try {
+      done(null, JSON.parse(body as string));
+    } catch {
+      done(new Error("Invalid JSON body"));
+    }
+  });
+  // Upload LFS (PUT, application/octet-stream) memakai parser buffer
+  // yang SUDAH didaftarkan routes/repos.ts — jangan daftar ulang di
+  // sini (Fastify menolak parser ganda). Konsekuensi: body di-buffer
+  // di memori seperti upload release; lihat docs/lfs.md.
 
   async function handle(
     req: FastifyRequest,
@@ -275,5 +314,327 @@ export function registerGitRoutes(app: FastifyInstance): void {
       return reply.code(404).send({ error: "Repository not found" });
     }
     return reply.type("text/plain").send(`ref: refs/heads/${repo.default_branch}\n`);
+  });
+
+  /* ================================================================ */
+  /* Git LFS — Batch API ala GitHub (Tim SB Git Parity, N-11)          */
+  /*                                                                  */
+  /*   POST /:owner/:repo.git/info/lfs/objects/batch  (upload/        */
+  /*         download/verify, transfer "basic")                       */
+  /*   PUT  /:owner/:repo.git/info/lfs/objects/:oid   (upload objek)  */
+  /*   GET  /:owner/:repo.git/info/lfs/objects/:oid   (download)      */
+  /*   GET/POST .../info/lfs/locks, .../locks/:id/unlock,             */
+  /*         .../locks/verify                         (Lock API)      */
+  /*                                                                  */
+  /* Auth SAMA seperti transport git HTTPS (gitAuth): Basic + PAT      */
+  /* atau Bearer JWT; repo privat tanpa hak baca dijawab 404 (aturan  */
+  /* oracle yang sama dengan handle() di atas). Objek disimpan di      */
+  /* data/lfs/<repoId>/<oid[0:2]>/<oid[2:4]>/<oid> (lihat src/lfs.ts). */
+  /* Pointer file (.gitattributes filter=lfs) disimpan sebagai blob   */
+  /* git biasa oleh klien — server tidak menulis ulang pointer.       */
+  /* ================================================================ */
+
+  /** Otorisasi repo untuk rute LFS (aturan oracle = handle()). */
+  async function authorizeLfs(
+    req: FastifyRequest,
+    reply: FastifyReply,
+    needWrite: boolean,
+  ): Promise<{ repo: DbRepo; user: DbUser | null } | null> {
+    const { owner, repo: repoName } = req.params as { owner: string; repo: string };
+    const repo = await getRepo(owner, repoName);
+    const user = await gitAuth(req);
+    if (!user && (!repo || repo.visibility !== "public")) {
+      reply.header("WWW-Authenticate", 'Basic realm="SB Git"');
+      reply.code(401).send({ error: "Authentication required" });
+      return null;
+    }
+    if (!repo) {
+      reply.code(404).send({ error: "Repository not found" });
+      return null;
+    }
+    if (!(await canReadRepoAsync(user, repo))) {
+      reply.code(404).send({ error: "Repository not found" });
+      return null;
+    }
+    if (needWrite) {
+      if (!user) {
+        reply.header("WWW-Authenticate", 'Basic realm="SB Git"');
+        reply.code(401).send({ error: "Authentication required" });
+        return null;
+      }
+      if (!(await canWriteRepo(user, repo))) {
+        reply.code(403).send({ error: "You do not have Write access to this repository" });
+        return null;
+      }
+    }
+    return { repo, user };
+  }
+
+  function lfsBaseUrl(req: FastifyRequest): string {
+    return `${req.protocol}://${req.headers.host || "localhost"}`;
+  }
+
+  function lfsObjectHref(req: FastifyRequest, owner: string, repoName: string, oid: string): string {
+    return `${lfsBaseUrl(req)}/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}.git/info/lfs/objects/${oid}`;
+  }
+
+  app.post("/:owner/:repo.git/info/lfs/objects/batch", async (req, reply) => {
+    const body = (req.body || {}) as {
+      operation?: string;
+      objects?: Array<{ oid?: string; size?: number }>;
+      transfers?: string[];
+    };
+    const operation = body.operation;
+    if (operation !== "upload" && operation !== "download" && operation !== "verify") {
+      return reply.code(400).send({ message: "operation must be upload, download or verify" });
+    }
+    if (body.transfers && !body.transfers.includes("basic")) {
+      return reply.code(400).send({ message: 'Unsupported transfer: only "basic" is supported' });
+    }
+    const objects = Array.isArray(body.objects) ? body.objects : [];
+    if (!objects.length || objects.length > LFS_MAX_BATCH_OBJECTS) {
+      return reply.code(400).send({ message: `objects must contain 1-${LFS_MAX_BATCH_OBJECTS} entries` });
+    }
+    const authed = await authorizeLfs(req, reply, operation !== "download");
+    if (!authed) return;
+    const { owner, repo: repoName } = req.params as { owner: string; repo: string };
+    const out: Array<Record<string, unknown>> = [];
+    for (const o of objects) {
+      const oid = typeof o.oid === "string" ? o.oid : "";
+      const size = typeof o.size === "number" ? o.size : -1;
+      if (!isValidOid(oid) || size < 0 || size > LFS_MAX_OBJECT_SIZE) {
+        out.push({
+          oid,
+          size: size < 0 ? 0 : size,
+          error: {
+            code: 422,
+            message: "Invalid object: oid must be a 64-char SHA-256 hex string and size within the 2 GiB per-object limit",
+          },
+        });
+        continue;
+      }
+      const exists = await lfsObjectExists(authed.repo.id, oid);
+      const href = lfsObjectHref(req, owner, repoName, oid);
+      if (operation === "upload") {
+        out.push(
+          exists
+            ? { oid, size, authenticated: true }
+            : { oid, size, authenticated: true, actions: { upload: { href, expires_in: 86400 } } },
+        );
+      } else if (operation === "download") {
+        out.push(
+          exists
+            ? { oid, size, authenticated: true, actions: { download: { href, expires_in: 86400 } } }
+            : { oid, size, error: { code: 404, message: "Object does not exist" } },
+        );
+      } else {
+        out.push(
+          exists
+            ? { oid, size, authenticated: true }
+            : { oid, size, error: { code: 404, message: "Object does not exist" } },
+        );
+      }
+    }
+    return reply.type("application/vnd.git-lfs+json").send({ transfer: "basic", objects: out });
+  });
+
+  app.put(
+    "/:owner/:repo.git/info/lfs/objects/:oid",
+    { bodyLimit: LFS_MAX_OBJECT_SIZE + 1024 * 1024 },
+    async (req, reply) => {
+      const { oid } = req.params as { oid: string };
+      if (!isValidOid(oid)) {
+        return reply.code(400).send({ message: "Invalid oid: must be a 64-char SHA-256 hex string" });
+      }
+      const authed = await authorizeLfs(req, reply, true);
+      if (!authed) return;
+      // Body sudah di-buffer oleh parser octet-stream (routes/repos.ts).
+      const buf = req.body as Buffer | undefined;
+      if (!buf || !Buffer.isBuffer(buf)) {
+        return reply.code(400).send({ message: "Expected a raw object body (application/octet-stream)" });
+      }
+      if (buf.length > LFS_MAX_OBJECT_SIZE) {
+        return reply.code(413).send({ message: "Object exceeds the per-object LFS limit of 2 GiB" });
+      }
+      // Kuota per repo (objek yang sudah ada tidak dihitung ganda).
+      if (!(await lfsObjectExists(authed.repo.id, oid))) {
+        const usage = await lfsRepoUsageBytes(authed.repo.id);
+        if (usage + buf.length > LFS_MAX_REPO_BYTES) {
+          return reply.code(403).send({ message: "LFS storage quota for this repository exceeded (10 GiB)" });
+        }
+      }
+      try {
+        // lfsStoreObject memverifikasi SHA-256 isi == oid, lalu
+        // menulis atomik ke lokasi content-addressable.
+        const size = await lfsStoreObject(authed.repo.id, oid, buf);
+        return reply.send({ oid, size });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Upload failed";
+        if (/OID mismatch/i.test(msg)) return reply.code(400).send({ message: "Uploaded content does not match oid (SHA-256 mismatch)" });
+        if (/exceeds the per-object/i.test(msg)) return reply.code(413).send({ message: msg });
+        return reply.code(500).send({ message: msg });
+      }
+    },
+  );
+
+  app.get("/:owner/:repo.git/info/lfs/objects/:oid", async (req, reply) => {
+    const { oid } = req.params as { oid: string };
+    if (!isValidOid(oid)) return reply.code(404).send({ message: "Object does not exist" });
+    const authed = await authorizeLfs(req, reply, false);
+    if (!authed) return;
+    const size = await lfsObjectSize(authed.repo.id, oid);
+    if (size === null) return reply.code(404).send({ message: "Object does not exist" });
+    const stream = fs.createReadStream(lfsObjectPath(authed.repo.id, oid));
+    return reply
+      .header("Content-Type", "application/octet-stream")
+      .header("Content-Length", String(size))
+      .send(stream);
+  });
+
+  /* ---------------- Lock API ---------------- */
+
+  app.get("/:owner/:repo.git/info/lfs/locks", async (req, reply) => {
+    const authed = await authorizeLfs(req, reply, false);
+    if (!authed) return;
+    const q = req.query as { path?: string; id?: string; limit?: string };
+    const locks = await listLocks(authed.repo.id, { path: q.path, id: q.id });
+    const limit = Math.min(Math.max(Number(q.limit || 100) || 100, 1), 100);
+    return reply.type("application/vnd.git-lfs+json").send({ locks: locks.slice(0, limit) });
+  });
+
+  app.post("/:owner/:repo.git/info/lfs/locks", async (req, reply) => {
+    const authed = await authorizeLfs(req, reply, true);
+    if (!authed || !authed.user) return;
+    const body = (req.body || {}) as { path?: string; ref?: { name?: string } };
+    const lockPath = typeof body.path === "string" ? body.path : "";
+    if (!isValidLockPath(lockPath)) {
+      return reply.code(400).send({ message: "Invalid lock path" });
+    }
+    try {
+      const lock = await createLock(authed.repo.id, {
+        path: lockPath,
+        ownerName: authed.user.username,
+        ref: body.ref?.name,
+      });
+      return reply.code(201).type("application/vnd.git-lfs+json").send({ lock });
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      if (code === "LOCK_EXISTS") {
+        return reply.code(409).send({ message: (err as Error).message });
+      }
+      return reply.code(400).send({ message: (err as Error).message });
+    }
+  });
+
+  app.post("/:owner/:repo.git/info/lfs/locks/:id/unlock", async (req, reply) => {
+    const authed = await authorizeLfs(req, reply, true);
+    if (!authed || !authed.user) return;
+    const { id } = req.params as { id: string };
+    const body = (req.body || {}) as { force?: boolean };
+    try {
+      const lock = await unlockLock(authed.repo.id, id, {
+        requesterName: authed.user.username,
+        force: body.force === true,
+      });
+      if (!lock) return reply.code(404).send({ message: "Lock does not exist" });
+      return reply.type("application/vnd.git-lfs+json").send({ lock });
+    } catch (err) {
+      if ((err as { code?: string }).code === "LOCK_NOT_OWNER") {
+        return reply.code(403).send({ message: (err as Error).message });
+      }
+      return reply.code(400).send({ message: (err as Error).message });
+    }
+  });
+
+  app.post("/:owner/:repo.git/info/lfs/locks/verify", async (req, reply) => {
+    const authed = await authorizeLfs(req, reply, false);
+    if (!authed) return;
+    const body = (req.body || {}) as { ref?: { name?: string } };
+    const result = await verifyLocks(authed.repo.id, {
+      requesterName: authed.user ? authed.user.username : "",
+      ref: body.ref?.name,
+    });
+    return reply.type("application/vnd.git-lfs+json").send(result);
+  });
+
+  /* ================================================================ */
+  /* Verifikasi tanda tangan commit GPG — badge "Verified" (T-8)       */
+  /*                                                                  */
+  /*   GET /api/v1/repos/:owner/:repo/git/commits/:sha/verification    */
+  /*   GET /api/v1/repos/:owner/:repo/git/commits/verification         */
+  /*       ?ref=&author=&path=&limit= (batch untuk daftar commit)      */
+  /*                                                                  */
+  /* Ditempatkan di sini (bukan routes/repos.ts) supaya tim ini tidak  */
+  /* menyentuh berkas terlarang; registerGitRoutes sudah dipanggil     */
+  /* index.ts untuk HTTP + HTTPS, jadi kedua rute ini ikut terdaftar.  */
+  /* Auth = API biasa (Bearer JWT / Basic PAT) + aturan oracle repo    */
+  /* privat yang sama: tanpa hak baca -> 404.                          */
+  /* ================================================================ */
+
+  /** Kunci GPG terdaftar milik pemilik commit (dicocokkan via email author). */
+  async function registeredGpgKeysForEmail(email: string | null): Promise<string[]> {
+    if (!email) return [];
+    try {
+      const u = await pool.query("SELECT id FROM users WHERE lower(email)=lower($1)", [email]);
+      if (!u.rows[0]) return [];
+      const k = await pool.query("SELECT key_text FROM gpg_keys WHERE user_id=$1", [u.rows[0].id]);
+      return k.rows.map((r) => String(r.key_text));
+    } catch {
+      return [];
+    }
+  }
+
+  app.get("/api/v1/repos/:owner/:repo/git/commits/:sha/verification", async (req, reply) => {
+    const { owner, repo: repoName, sha } = req.params as { owner: string; repo: string; sha: string };
+    if (!isValidCommitSha(sha)) {
+      return reply.code(400).send({ error: "Invalid commit SHA" });
+    }
+    const repo = await getRepo(owner, repoName);
+    const user = await authenticate(req);
+    if (!repo || !(await canReadRepoAsync(user, repo))) {
+      return reply.code(404).send({ error: "Repository not found" });
+    }
+    const barePath = resolveRepoDiskPath(owner, repoName, !!repo.org_id);
+    let email: string | null;
+    try {
+      email = await getCommitAuthorEmail(barePath, sha);
+    } catch {
+      return reply.code(404).send({ error: "Commit not found" });
+    }
+    const verification = await verifyCommitSignature(barePath, sha, await registeredGpgKeysForEmail(email));
+    return reply.send({ sha, ...verification });
+  });
+
+  app.get("/api/v1/repos/:owner/:repo/git/commits/verification", async (req, reply) => {
+    const { owner, repo: repoName } = req.params as { owner: string; repo: string };
+    const repo = await getRepo(owner, repoName);
+    const user = await authenticate(req);
+    if (!repo || !(await canReadRepoAsync(user, repo))) {
+      return reply.code(404).send({ error: "Repository not found" });
+    }
+    const q = req.query as { ref?: string; author?: string; path?: string; limit?: string };
+    const barePath = resolveRepoDiskPath(owner, repoName, !!repo.org_id);
+    if (!fs.existsSync(barePath)) {
+      return reply.send({ ref: q.ref || repo.default_branch, verifications: [] });
+    }
+    try {
+      const sha = await resolveRef(barePath, q.ref, repo.default_branch);
+      const commits = await listCommits(barePath, sha, {
+        path: q.path,
+        author: q.author,
+        limit: Math.min(Math.max(Number(q.limit || 30) || 30, 1), 50),
+      });
+      const keysCache = new Map<string, string[]>();
+      const verifications: Array<Record<string, unknown>> = [];
+      for (const c of commits) {
+        const key = c.author_email.toLowerCase();
+        if (!keysCache.has(key)) keysCache.set(key, await registeredGpgKeysForEmail(c.author_email));
+        const v = await verifyCommitSignature(barePath, c.sha, keysCache.get(key) || []);
+        verifications.push({ sha: c.sha, ...v });
+      }
+      return reply.send({ ref: q.ref || repo.default_branch, verifications });
+    } catch (e) {
+      return reply.code(404).send({ error: e instanceof Error ? e.message : "Ref not found" });
+    }
   });
 }

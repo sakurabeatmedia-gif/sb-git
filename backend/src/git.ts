@@ -1,4 +1,5 @@
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import { config } from "./env";
 import { run, runOk } from "./util";
@@ -679,3 +680,115 @@ export const LICENSE_TEXTS: Record<string, (year: string, holder: string) => str
   "Apache-2.0": (year: string, holder: string) =>
     `Apache License\n                           Version 2.0, January 2004\n                        http://www.apache.org/licenses/\n\n   Copyright ${year} ${holder}\n\n   Licensed under the Apache License, Version 2.0 (the "License");\n   you may not use this file except in compliance with the License.\n   You may obtain a copy of the License at\n\n       http://www.apache.org/licenses/LICENSE-2.0\n\n   Unless required by applicable law or agreed to in writing, software\n   distributed under the License is distributed on an "AS IS" BASIS,\n   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n   See the License for the specific language governing permissions and\n   limitations under the License.\n`,
 };
+
+/* ------------------------------------------------------------------ */
+/* Verifikasi tanda tangan commit GPG — badge "Verified" (T-8)         */
+/* ------------------------------------------------------------------ */
+
+export type CommitSignatureStatus = "verified" | "unverified" | "unsigned";
+
+export interface CommitVerification {
+  status: CommitSignatureStatus;
+  /** Fingerprint kunci penanda tangan (40-hex), bila ada tanda tangan. */
+  fingerprint: string | null;
+  /** Nama penanda tangan dari tanda tangan, bila ada. */
+  signer: string | null;
+  /** Diisi bila verifikasi tidak bisa jalan (mis. gpg tidak ada). */
+  error?: string;
+}
+
+/** SHA commit valid: 40-hex (SHA-1) atau 64-hex (SHA-256). Dipakai
+ *  untuk sanitize SEBELUM sha diteruskan ke `git`/`gpg` — argumen
+ *  selalu lewat execFile (tanpa shell), tapi pola ini menutup juga
+ *  opsi git yang diawali `-`. */
+export function isValidCommitSha(sha: string): boolean {
+  return /^[0-9a-f]{40}$/.test(sha) || /^[0-9a-f]{64}$/.test(sha);
+}
+
+/** Email author sebuah commit (untuk mencocokkan pemilik kunci GPG). */
+export async function getCommitAuthorEmail(barePath: string, sha: string): Promise<string | null> {
+  if (!isValidCommitSha(sha)) throw new Error(`Invalid commit SHA: ${sha}`);
+  const r = await runOk("git", ["--git-dir", barePath, "log", "-1", "--format=%ae", sha]);
+  if (r.code !== 0) throw new Error(`Unknown commit: ${sha}`);
+  return r.stdout.trim() || null;
+}
+
+/**
+ * Verifikasi tanda tangan GPG sebuah commit.
+ *
+ * `keyTexts` = kunci publik PGP (armored) yang TERDAFTAR pada pemilik
+ * commit (dari tabel gpg_keys). Kunci-kunci itu diimpor ke GNUPGHOME
+ * sementara yang dibuat khusus untuk panggilan ini, lalu git
+ * memverifikasi dengan keyring itu saja — kunci di keyring sistem
+ * server TIDAK ikut dihitung, dan keyring sementara selalu dibersihkan.
+ *
+ * Status:
+ *   - "unsigned"   — commit tidak bertanda tangan (%G? = N)
+ *   - "verified"   — tanda tangan bagus SECARA KRIPTOGRAFI dari kunci
+ *                    yang terdaftar pada pemilik commit: `git
+ *                    verify-commit` keluar 0 dengan keyring yang hanya
+ *                    berisi kunci-kunci terdaftar itu. (Catatan: %G? =
+ *                    "G" saja TIDAK cukup — kunci impor segar tanpa
+ *                    trust dilaporkan git sebagai "U" (good signature,
+ *                    unknown validity) walau signaturenya sah; GitHub
+ *                    pun tidak memakai trust keyring lokal, melainkan
+ *                    "apakah kunci ini terdaftar pada user itu".)
+ *   - "unverified" — ada tanda tangan tapi rusak / kunci tak dikenal /
+ *                    kedaluwarsa / dicabut, atau gpg tidak tersedia
+ */
+export async function verifyCommitSignature(
+  barePath: string,
+  sha: string,
+  keyTexts: string[],
+): Promise<CommitVerification> {
+  if (!isValidCommitSha(sha)) throw new Error(`Invalid commit SHA: ${sha}`);
+  const gpgCheck = await runOk("gpg", ["--version"]);
+  if (gpgCheck.code !== 0) {
+    return {
+      status: "unverified",
+      fingerprint: null,
+      signer: null,
+      error: "gpg binary not available on this server",
+    };
+  }
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "sbgit-gpg-verify-"));
+  try {
+    fs.chmodSync(home, 0o700);
+    for (let i = 0; i < keyTexts.length; i++) {
+      const keyFile = path.join(home, `key-${i}.asc`);
+      fs.writeFileSync(keyFile, keyTexts[i], { mode: 0o600 });
+      // Kunci rusak diabaikan: keyring boleh kosong, hasilnya nanti
+      // "unverified" (bukan error) untuk commit bertanda tangan.
+      await runOk("gpg", ["--batch", "--yes", "--homedir", home, "--import", keyFile]);
+      try { fs.unlinkSync(keyFile); } catch { /* ignore */ }
+    }
+    const env = { ...process.env, GNUPGHOME: home };
+    // %G? = G/B/U/E/X/Y/R/N, %GF = fingerprint kunci penanda tangan,
+    // %GS = nama penanda tangan. Satu panggilan git; gpg dipanggil git
+    // di balik layar (jalur verifikasi yang sama dengan verify-commit).
+    const r = await runOk("git", ["--git-dir", barePath, "log", "-1", "--format=%G?%x00%GF%x00%GS", sha], { env });
+    if (r.code !== 0) throw new Error(`Unknown commit: ${sha}`);
+    const fields = (r.stdout.split("\n")[0] || "").split("\x00");
+    const flag = (fields[0] || "").trim();
+    const fingerprint = (fields[1] || "").trim() || null;
+    const signer = (fields[2] || "").trim() || null;
+    if (flag === "N" || flag === "") {
+      return { status: "unsigned", fingerprint: null, signer: null };
+    }
+    // Ada tanda tangan. "Verified" = verify-commit keluar 0: gpg
+    // berhasil memverifikasi signature memakai kunci dari keyring
+    // sementara — yang isinya HANYA kunci terdaftar pemilik commit.
+    // Kunci tak terdaftar / tak ada di keyring -> gpg gagal ("No
+    // public key") -> rc != 0 -> unverified. %G? sengaja TIDAK dipakai
+    // sebagai syarat: "U" (kunci terdaftar tapi belum di-trust) adalah
+    // verified di model GitHub, sementara "G" butuh trust lokal yang
+    // tidak relevan di sini.
+    if (fingerprint) {
+      const v = await runOk("git", ["--git-dir", barePath, "verify-commit", sha], { env });
+      if (v.code === 0) return { status: "verified", fingerprint, signer };
+    }
+    return { status: "unverified", fingerprint, signer };
+  } finally {
+    try { fs.rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+}

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { api, commitDate, listOf, unwrap, type Branch, type Commit, type Tag } from '../lib/api';
 import { useApi } from '../lib/hooks';
 import { Button, Card, Empty, ErrorBox, Input, Loading, PageTitle, Select, timeAgo } from '../components/ui';
+import { VerifiedBadge, type VerificationInfo } from '../components/VerifiedBadge';
 
 export function CommitsPage({ owner, repo, sha }: { owner: string; repo: string; sha?: string }) {
   const [ref, setRef] = useState('');
@@ -15,6 +16,24 @@ export function CommitsPage({ owner, repo, sha }: { owner: string; repo: string;
   );
   const commits = listOf<Commit>(res.data);
 
+  // Status verifikasi GPG (T-8): batch untuk daftar commit, tunggal
+  // untuk detail commit. Dipanggil sebelum `if (sha)` supaya urutan
+  // hook tetap.
+  const verList = useApi(
+    () => sha
+      ? Promise.resolve(null)
+      : api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/git/commits/verification?ref=${encodeURIComponent(ref || 'main')}&author=${encodeURIComponent(author)}&path=${encodeURIComponent(path)}&limit=50`),
+    [ref, author, path, sha],
+  );
+  const verOne = useApi(
+    () => sha
+      ? api<VerificationInfo>(`/api/v1/repos/${owner}/${repo}/git/commits/${sha}/verification`)
+      : Promise.resolve(null),
+    [sha],
+  );
+  const verMap = new Map<string, VerificationInfo>();
+  for (const v of listOf<VerificationInfo & { sha: string }>(verList.data)) verMap.set(v.sha, v);
+
   if (sha) {
     // GET /git/commits/:sha mengembalikan {commit, diff, stats} — unwrap.
     const c = unwrap<Commit>(res.data, 'commit') ?? commits[0];
@@ -26,6 +45,15 @@ export function CommitsPage({ owner, repo, sha }: { owner: string; repo: string;
         {c && !res.loading && !res.error && (
           <Card className="p-4">
             <p className="font-semibold">{c.message}</p>
+            {verOne.data && (
+              <p className="mt-1">
+                <VerifiedBadge
+                  status={verOne.data.status}
+                  fingerprint={verOne.data.fingerprint ?? null}
+                  signer={verOne.data.signer ?? null}
+                />
+              </p>
+            )}
             <p className="mt-1 text-sm text-[#7d8590]">{c.author_name ?? c.author ?? ''} · {timeAgo(commitDate(c))} · {c.sha}</p>
             {(c.additions !== undefined || c.deletions !== undefined) && (
               <p className="mt-1 text-sm"><span className="text-[#3fb950]">+{c.additions ?? 0}</span> <span className="text-[#f85149]">-{c.deletions ?? 0}</span></p>
@@ -55,14 +83,18 @@ export function CommitsPage({ owner, repo, sha }: { owner: string; repo: string;
       {res.error && <ErrorBox err={res.error} onRetry={res.reload} />}
       {!res.loading && !res.error && commits.length === 0 && <Empty title="No commits found" />}
       <ul className="space-y-2">
-        {commits.map((c) => (
-          <Card key={c.sha} className="px-4 py-3">
-            <a href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${c.sha}`} className="text-sm font-semibold">{c.message}</a>
-            <p className="mt-0.5 text-xs text-[#7d8590]">
-              {c.author_name ?? c.author ?? ''} committed {timeAgo(commitDate(c))} · <code>{c.sha.slice(0, 7)}</code>
-            </p>
-          </Card>
-        ))}
+        {commits.map((c) => {
+          const v = verMap.get(c.sha);
+          return (
+            <Card key={c.sha} className="px-4 py-3">
+              <a href={`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${c.sha}`} className="text-sm font-semibold">{c.message}</a>
+              {' '}{v && <VerifiedBadge status={v.status} fingerprint={v.fingerprint ?? null} signer={v.signer ?? null} />}
+              <p className="mt-0.5 text-xs text-[#7d8590]">
+                {c.author_name ?? c.author ?? ''} committed {timeAgo(commitDate(c))} · <code>{c.sha.slice(0, 7)}</code>
+              </p>
+            </Card>
+          );
+        })}
       </ul>
     </div>
   );
