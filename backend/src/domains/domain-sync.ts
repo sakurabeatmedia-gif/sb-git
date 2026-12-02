@@ -59,6 +59,7 @@ type DomainRow = {
 let lastCleanupAt = 0;
 let lastQuotaCheckAt = 0;
 let lastSlotAlarmAt = 0;
+let lastCfLimitAlarmAt = 0;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -379,18 +380,27 @@ async function checkQuotas(client: PoolClient): Promise<void> {
     console.error("[domain-sync] Railway domain quota exhausted — jalur C (Railway) mati untuk domain baru");
   }
 
-  // Kuota Cloudflare: cukup 1x/jam.
+  // Kuota Cloudflare: cukup 1x/jam. Pagar biaya ada di
+  // cloudflare.create() (menolak hostname ke-101 sebelum POST, jadi
+  // tagihan $0,10/hostname/bulan tidak pernah terjadi); di sini hanya
+  // alarm + audit supaya operator tahu pendaftaran baru sedang diblokir.
   if (now - lastQuotaCheckAt < 60 * 60 * 1000) return;
   lastQuotaCheckAt = now;
   if (!process.env.CLOUDFLARE_API_TOKEN) return;
   try {
-    const q = await cloudflare.getQuota();
-    if (q.used >= q.hard_cap) {
+    const q = await cloudflare.getUsage();
+    if (q.atLimit) {
       // eslint-disable-next-line no-console
-      console.error(`[domain-sync] Cloudflare custom hostname quota exhausted: ${q.used}/${q.hard_cap}`);
-    } else if (q.used >= q.allocated) {
-      // eslint-disable-next-line no-console
-      console.warn(`[domain-sync] Cloudflare free custom hostnames used up (${q.used}/${q.allocated}); further hostnames cost $0.10/month each`);
+      console.error(
+        `[domain-sync] Cloudflare free hostname limit reached (${q.used}/${q.limit}) — pendaftaran domain custom baru via Cloudflare diblokir kode, tidak ada tagihan`,
+      );
+      if (now - lastCfLimitAlarmAt > 24 * 60 * 60 * 1000) {
+        lastCfLimitAlarmAt = now;
+        await audit(null, "domain.cloudflare_free_limit_reached", null, {
+          used: q.used,
+          limit: q.limit,
+        });
+      }
     }
   } catch (e) {
     // eslint-disable-next-line no-console

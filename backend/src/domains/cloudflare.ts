@@ -12,6 +12,15 @@
  * paket Free/Pro/Business, lalu $0,10/hostname/bulan, maks self-service
  * 50.000). Semua domain user ke-21+ WAJIB lewat sini.
  *
+ * PAGAR BIAYA — BATAS KERAS 100 (Worker 3, 2026-12-02): angka
+ * CLOUDFLARE_FREE_HOSTNAME_LIMIT di bawah adalah batas keras di kode.
+ * create() menghitung dulu pemakaian lewat API Cloudflare dan MENOLAK
+ * hostname ke-101 dengan CloudflareFreeLimitError SEBELUM memanggil
+ * POST — jadi tagihan $0,10/hostname/bulan TIDAK PERNAH bisa terjadi.
+ * create() adalah satu-satunya fungsi di modul ini yang membuat
+ * hostname, dan route POST /domains adalah satu-satunya pemanggilnya,
+ * jadi tidak ada jalur kode yang bisa melewati batas ini.
+ *
  * DUA STATUS, JANGAN DICAMPUR (riset §4.2):
  * - status: validasi kepemilikan hostname (pending -> active).
  * - ssl.status: penerbitan sertifikat (pending_validation -> active).
@@ -43,6 +52,26 @@
  * - Apex customer TIDAK didukung penuh di paket non-Enterprise
  *   (Apex Proxying = Enterprise). Apex diarahkan ke jalur C (Railway),
  *   bukan ke modul ini (riset §4.4).
+ *
+ * AUDIT FITUR BERBAYAR (diperiksa 2026-12-02, Worker 3 — jalur B
+ * paket FREE, tidak ada add-on berbayar):
+ * Modul ini HANYA memanggil endpoint berikut — semuanya termasuk
+ * paket Free, tidak ada satu pun yang menagih:
+ *   POST   /zones/{zone_id}/custom_hostnames
+ *   GET    /zones/{zone_id}/custom_hostnames?page&per_page (hitung kuota)
+ *   GET    /zones/{zone_id}/custom_hostnames/{id} (polling status)
+ *   DELETE /zones/{zone_id}/custom_hostnames/{id}
+ *   GET    /zones/{zone_id}/custom_hostnames/quota (dicoba dulu oleh
+ *          getQuota; bila 404, fallback ke hitungan list di atas)
+ * TIDAK PERNAH dipakai di modul ini (semua berbayar / Enterprise):
+ *   - Advanced Certificate Manager / upload custom certificate
+ *     (ssl.type selalu "dv", sertifikat dikelola Cloudflare)
+ *   - Apex Proxying / BYOIP (apex tidak pernah dikirim ke modul ini;
+ *     route memilih Railway untuk apex — lihat routes/domains.ts)
+ *   - Wildcard custom hostname, selectable CA, custom metadata
+ *   - Opsi SSL berbayar lainnya (ssl.settings di create() hanya
+ *     http2 / min_tls_version / tls_1_3 — pengaturan standar gratis)
+ *   - Webhook status hostname (Enterprise-only; modul ini polling)
  *
  * Gaya kode mengikuti backend yang sudah ada: fetch global, error
  * dilempar sebagai Error biasa, AbortSignal.timeout untuk batas waktu.
@@ -93,6 +122,54 @@ export type CloudflareQuota = {
   allocated: number;
   /** Batas keras self-service (50.000 di paket non-Enterprise). */
   hard_cap: number;
+};
+
+/* ------------------------------------------------------------------ */
+/* Pagar biaya: batas keras 100 hostname gratis (paket Free)           */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Batas keras hostname Cloudflare for SaaS yang boleh dibuat SB Git.
+ * Cloudflare: 100 hostname pertama termasuk di paket Free/Pro/Business;
+ * hostname ke-101+ dikenakan $0,10/hostname/bulan (riset §4). Nilai ini
+ * adalah PAGAR BIAYA: create() di bawah menolak hostname ke-101 sebelum
+ * memanggil API, dan tidak ada fungsi lain di modul ini yang membuat
+ * hostname — jadi tagihan itu tidak pernah bisa terjadi. Jangan naikkan
+ * angka ini tanpa persetujuan eksplisit user + anggaran, karena setiap
+ * hostname di atas 100 adalah biaya bulanan nyata.
+ */
+export const CLOUDFLARE_FREE_HOSTNAME_LIMIT = 100;
+
+/** Dilempar create() bila pemakaian sudah mencapai batas gratis. */
+export class CloudflareFreeLimitError extends Error {
+  /** Jumlah hostname yang sedang terpakai (pending + active). */
+  used: number;
+  /** Batas gratis (100). */
+  limit: number;
+
+  constructor(used: number, limit: number = CLOUDFLARE_FREE_HOSTNAME_LIMIT) {
+    super(
+      `Batas gratis 100 hostname sudah tercapai (${used}/${limit} terpakai). ` +
+        `Hapus hostname yang tidak dipakai dulu untuk menambah yang baru. ` +
+        `Hostname tambahan di atas ${limit} dikenakan biaya $0,10/hostname/bulan oleh Cloudflare, ` +
+        `jadi SB Git tidak pernah membuatnya otomatis.`,
+    );
+    this.name = "CloudflareFreeLimitError";
+    this.used = used;
+    this.limit = limit;
+  }
+}
+
+/** Pemakaian hostname Cloudflare (untuk dashboard + endpoint /usage). */
+export type CloudflareUsage = {
+  /** Hostname yang menempati kuota (status pending + active). */
+  used: number;
+  /** Batas gratis (= CLOUDFLARE_FREE_HOSTNAME_LIMIT). */
+  limit: number;
+  /** Sisa slot gratis (0 bila sudah di batas). */
+  remaining: number;
+  /** true bila used >= limit (pendaftaran baru diblokir). */
+  atLimit: boolean;
 };
 
 export class CloudflareApiError extends Error {
@@ -199,10 +276,20 @@ async function cloudflareFetch<T>(
  * CATATAN: hostname yang didaftarkan di sini BELUM tentu bisa dilayani
  * sampai Worker/Snippet Host-rewrite aktif (uji go/no-go #1). Jangan
  * tampilkan "segera aktif" sebelum uji itu lolos.
+ *
+ * PAGAR BIAYA: fungsi ini menghitung pemakaian dulu lewat getUsage()
+ * dan MENOLAK hostname ke-101 dengan CloudflareFreeLimitError SEBELUM
+ * POST — POST tidak pernah dipanggil untuk hostname ke-101. Ini
+ * satu-satunya fungsi pembuat hostname di modul ini, dan route POST
+ * /domains adalah satu-satunya pemanggilnya.
  */
 export async function create(
   hostname: string,
 ): Promise<CloudflareCustomHostname> {
+  const usage = await getUsage();
+  if (usage.atLimit) {
+    throw new CloudflareFreeLimitError(usage.used, usage.limit);
+  }
   const { zoneId } = cloudflareConfig();
   return cloudflareFetch<CloudflareCustomHostname>(
     `/zones/${zoneId}/custom_hostnames`,
@@ -240,6 +327,90 @@ export async function getStatus(
 /** true hanya bila hostname + sertifikat keduanya active (riset §4.2). */
 export function isActive(h: CloudflareCustomHostname): boolean {
   return h.status === "active" && h.ssl.status === "active";
+}
+
+export type CloudflareHostnameList = {
+  hostnames: CloudflareCustomHostname[];
+  /** Total hostname terdaftar menurut Cloudflare (semua status). */
+  totalCount: number;
+};
+
+/**
+ * Daftar custom hostname (satu halaman). Dipakai penghitung kuota dan
+ * fallback getQuota. result_info.total_count menghitung semua hostname
+ * yang terdaftar (termasuk pending) — persis definisi kuota Cloudflare.
+ */
+export async function listHostnames(
+  page = 1,
+  perPage = 100,
+): Promise<CloudflareHostnameList> {
+  const { token, zoneId } = cloudflareConfig();
+  const res = await fetch(
+    `${CLOUDFLARE_API_BASE}/zones/${zoneId}/custom_hostnames?per_page=${perPage}&page=${page}`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(15000),
+    },
+  );
+  let json: CloudflareResponse<CloudflareCustomHostname[]>;
+  try {
+    json = (await res.json()) as CloudflareResponse<CloudflareCustomHostname[]>;
+  } catch {
+    throw new CloudflareApiError(
+      `Cloudflare API returned non-JSON response (HTTP ${res.status})`,
+      res.status,
+    );
+  }
+  if (!res.ok || !json.success) {
+    const msg =
+      json.errors?.map((e) => e.message).join("; ") ||
+      `Cloudflare API error (HTTP ${res.status})`;
+    throw new CloudflareApiError(msg, res.status, json.errors || []);
+  }
+  const hostnames = json.result || [];
+  return {
+    hostnames,
+    totalCount: json.result_info?.total_count ?? hostnames.length,
+  };
+}
+
+/**
+ * Jumlah hostname yang menempati kuota: status pending + active.
+ * "deleted"/"moved" tidak menempati kuota (sudah dihapus/dipindah).
+ * total_count TIDAK dipakai mentah-mentah: halaman dihitung satu-satu
+ * supaya angka ini persis jumlah yang menempati kuota. Paginasi
+ * berhenti bila halaman terakhir parsial atau sudah melewati total.
+ */
+export async function countHostnames(): Promise<number> {
+  let used = 0;
+  let page = 1;
+  for (;;) {
+    const { hostnames, totalCount } = await listHostnames(page, 100);
+    for (const h of hostnames) {
+      if (h.status === "pending" || h.status === "active") used++;
+    }
+    if (hostnames.length < 100 || page * 100 >= totalCount) break;
+    page++;
+    // Pengaman: maks self-service 50.000 hostname (riset §4).
+    if (page > 500) break;
+  }
+  return used;
+}
+
+/**
+ * Pemakaian hostname Cloudflare untuk dashboard / endpoint /usage.
+ * `limit` selalu CLOUDFLARE_FREE_HOSTNAME_LIMIT (100) — BUKAN angka
+ * `allocated` dari getQuota — karena di atas 100 Cloudflare menagih
+ * $0,10/hostname/bulan, dan SB Git tidak pernah mau sampai ke sana.
+ */
+export async function getUsage(): Promise<CloudflareUsage> {
+  const used = await countHostnames();
+  return {
+    used,
+    limit: CLOUDFLARE_FREE_HOSTNAME_LIMIT,
+    remaining: Math.max(0, CLOUDFLARE_FREE_HOSTNAME_LIMIT - used),
+    atLimit: used >= CLOUDFLARE_FREE_HOSTNAME_LIMIT,
+  };
 }
 
 /**
@@ -280,18 +451,8 @@ export async function getQuota(): Promise<CloudflareQuota> {
   } catch (err) {
     if (err instanceof CloudflareApiError && err.status === 404) {
       // Fallback: total_count dari listing (lihat catatan di atas).
-      const res = await fetch(
-        `${CLOUDFLARE_API_BASE}/zones/${zoneId}/custom_hostnames?per_page=1`,
-        {
-          headers: {
-            Authorization: `Bearer ${cloudflareConfig().token}`,
-          },
-          signal: AbortSignal.timeout(15000),
-        },
-      );
-      const json = (await res.json()) as CloudflareResponse<unknown>;
-      const used = json.result_info?.total_count ?? 0;
-      return { used, allocated: 100, hard_cap: 50000 };
+      const { totalCount } = await listHostnames(1, 1);
+      return { used: totalCount, allocated: 100, hard_cap: 50000 };
     }
     throw err;
   }

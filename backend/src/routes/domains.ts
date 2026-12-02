@@ -263,6 +263,43 @@ async function railwaySlotsRemaining(): Promise<number> {
   return RAILWAY_DOMAIN_LIMIT - (await railwaySlotsUsed());
 }
 
+/**
+ * Jumlah hostname Cloudflare yang dipakai SB Git (semua status kecuali
+ * gagal). Hitungan DB lokal — murah dan selalu tersedia; angka live dari
+ * API Cloudflare ada di endpoint GET .../domains/usage. Dipakai respons
+ * daftar domain supaya dashboard bisa menampilkan pemakaian tanpa
+ * fetch tambahan.
+ */
+async function cloudflareSlotsUsedDb(): Promise<number> {
+  const r = await pool.query<{ n: number }>(
+    `SELECT COUNT(*)::int AS n FROM custom_domains
+      WHERE provider='cloudflare' AND status <> 'gagal'`,
+  );
+  return r.rows[0]?.n || 0;
+}
+
+/** Bentuk pemakaian Cloudflare untuk dashboard (lihat cloudflare.ts:
+ *  limit selalu 100 — pagar biaya, bukan angka `allocated` Cloudflare). */
+function cloudflareUsageJson(used: number): {
+  used: number;
+  limit: number;
+  remaining: number;
+  at_limit: boolean;
+  source: string;
+  free: boolean;
+} {
+  const limit = cloudflare.CLOUDFLARE_FREE_HOSTNAME_LIMIT;
+  return {
+    used,
+    limit,
+    remaining: Math.max(0, limit - used),
+    at_limit: used >= limit,
+    /** Angka ini dari DB lokal SB Git; /usage memberi angka live Cloudflare. */
+    source: "db",
+    free: true,
+  };
+}
+
 /** Tentukan provider untuk hostname baru. Melempar Error berbahasa user bila tidak bisa. */
 async function pickProvider(hostname: string): Promise<"railway" | "cloudflare"> {
   if (isApex(hostname)) {
@@ -331,11 +368,60 @@ function registerOnBase(app: FastifyInstance, base: string): void {
       [repo.id],
     );
     const railwayRemaining = await railwaySlotsRemaining().catch(() => null);
+    const cfUsed = await cloudflareSlotsUsedDb().catch(() => null);
     return {
       domains: rows.map(domainJson),
       // Info kuota untuk UI (tampilkan peringatan bila slot menipis).
       railway_slots_remaining: railwayRemaining,
       railway_domain_limit: RAILWAY_DOMAIN_LIMIT,
+      // Pemakaian hostname Cloudflare gratis (dashboard menampilkan
+      // "N/100 hostname gratis terpakai" dari field ini).
+      cloudflare_usage: cfUsed === null ? null : cloudflareUsageJson(cfUsed),
+    };
+  });
+
+  // ---- Pemakaian kuota domain (Admin saja, sama seperti daftar) ----
+  // GET .../settings/domains/usage — dipakai dashboard untuk menampilkan
+  // pemakaian ("N/100 hostname gratis terpakai") + slot Railway.
+  // Angka Cloudflare `used` diambil LIVE dari API Cloudflare bila token
+  // tersedia; bila panggilan live gagal, fallback ke hitungan DB lokal
+  // (source: "db") supaya endpoint tetap menjawab, bukan 502.
+  // Didaftarkan SEBELUM route :id supaya Fastify tidak menelan "usage"
+  // sebagai id domain (route statis memang menang atas parametrik,
+  // tapi urutan ini membuat niatnya eksplisit).
+  app.get(`${base}/usage`, async (req, reply) => {
+    const p = req.params as { owner: string; repo: string };
+    await requireRepoRoleOr404(req, p.owner, p.repo, "Admin");
+    const dbUsed = await cloudflareSlotsUsedDb().catch(() => null);
+    let cfUsage: Record<string, unknown> | null =
+      dbUsed === null ? null : { ...cloudflareUsageJson(dbUsed), live: false };
+    try {
+      const live = await cloudflare.getUsage();
+      cfUsage = {
+        used: live.used,
+        limit: live.limit,
+        remaining: live.remaining,
+        at_limit: live.atLimit,
+        source: "cloudflare",
+        free: true,
+        live: true,
+      };
+    } catch (e) {
+      // Live gagal (token belum diset / API error): tetap kembalikan
+      // angka DB + pesan error, jangan gagalkan endpoint.
+      if (cfUsage) cfUsage.live_error = errMessage(e);
+    }
+    const railwayUsed = await railwaySlotsUsed().catch(() => null);
+    return {
+      cloudflare: cfUsage,
+      railway:
+        railwayUsed === null
+          ? null
+          : {
+            used: railwayUsed,
+            limit: RAILWAY_DOMAIN_LIMIT,
+            remaining: Math.max(0, RAILWAY_DOMAIN_LIMIT - railwayUsed),
+          },
     };
   });
 
@@ -444,6 +530,12 @@ function registerOnBase(app: FastifyInstance, base: string): void {
         }
       }
     } catch (e) {
+      // Batas gratis 100 hostname Cloudflare tercapai: ini penolakan
+      // kebijakan (409), bukan kegagalan provider (502) — pesannya sudah
+      // berbahasa user dari CloudflareFreeLimitError.
+      if (e instanceof cloudflare.CloudflareFreeLimitError) {
+        return reply.code(409).send({ error: errMessage(e) });
+      }
       // Pesan error provider ditampilkan apa adanya (riset §7.2).
       return reply.code(502).send({
         error: `Gagal mendaftarkan domain ke ${provider === "railway" ? "Railway" : "Cloudflare"}: ${errMessage(e)}`,

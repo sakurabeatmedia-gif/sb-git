@@ -378,6 +378,18 @@ interface AddDomainResponse {
   verification?: DomainVerification;
 }
 
+/** Pemakaian hostname Cloudflare gratis (dari respons endpoint daftar
+ * domain — field `cloudflare_usage`; lihat backend routes/domains.ts).
+ * Slot Railway dibaca dari `railway_slots_remaining` /
+ * `railway_domain_limit` di respons yang sama. */
+interface CloudflareUsage {
+  used: number;
+  limit: number;
+  remaining: number;
+  at_limit?: boolean;
+  source?: string;
+}
+
 /** The four user-facing domain states: unverified / waiting for the
  * certificate / active / failed (with a reason). */
 type DomainState = 'unverified' | 'waiting' | 'active' | 'failed';
@@ -440,6 +452,18 @@ function PagesSection({ owner, repo }: { owner: string; repo: string }) {
   const domains = domainsFromList.length > 0
     ? domainsFromList
     : (res.data?.pages.custom_domains ?? []);
+
+  // Pemakaian kuota domain custom — dibaca dari respons endpoint daftar
+  // domain yang sama (tidak ada fetch tambahan; endpoint itu selalu ada:
+  // GET /api/v1/repos/:owner/:repo/settings/domains). Cloudflare gratis
+  // maks 100 hostname; Railway maks 20 slot (lihat backend).
+  const cfUsage = (domainsRes.data?.cloudflare_usage ?? null) as CloudflareUsage | null;
+  const railwayRemaining = typeof domainsRes.data?.railway_slots_remaining === 'number'
+    ? (domainsRes.data.railway_slots_remaining as number)
+    : null;
+  const railwayLimit = typeof domainsRes.data?.railway_domain_limit === 'number'
+    ? (domainsRes.data.railway_domain_limit as number)
+    : null;
 
   // Automatic wildcard address: every repo gets one, no setup needed.
   // Served by the single *.pages.sbmedia.my.id certificate.
@@ -535,6 +559,22 @@ function PagesSection({ owner, repo }: { owner: string; repo: string }) {
         {domainsRes.loading && <Loading />}
         {domainsRes.error && !res.data?.pages.custom_domains && (
           <p className="text-sm text-[#7d8590]">Could not load the domain list ({domainsRes.error.message}). The list below comes from the Pages settings instead.</p>
+        )}
+        {(cfUsage || railwayRemaining !== null) && (
+          <p className="mb-3 text-sm text-[#7d8590]">
+            {cfUsage && (
+              <span>
+                {cfUsage.used}/{cfUsage.limit} hostname gratis terpakai
+                {cfUsage.at_limit
+                  ? ' — batas gratis tercapai. Hapus domain yang tidak dipakai untuk menambah yang baru.'
+                  : ` (${cfUsage.remaining} tersisa)`}
+              </span>
+            )}
+            {cfUsage && railwayRemaining !== null && railwayLimit !== null && <span> · </span>}
+            {railwayRemaining !== null && railwayLimit !== null && (
+              <span>Slot Railway: {railwayRemaining}/{railwayLimit} tersisa</span>
+            )}
+          </p>
         )}
         <ul className="space-y-2">
           {domains.map((d) => {
