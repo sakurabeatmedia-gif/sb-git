@@ -18,6 +18,7 @@ import * as path from "path";
 import { pool } from "./db";
 import { pool as collabPool } from "./collab-shared";
 import { resolveTriggerRepo, triggerPushRuns } from "./actions-trigger";
+import { runSecurityScansForPush } from "./security-scan";
 
 const ZERO = "0000000000000000000000000000000000000000";
 
@@ -53,6 +54,19 @@ async function main(): Promise<number> {
       process.stderr.write(
         `remote: warning: SB Git Actions trigger failed for ${ref}: ${(err as Error).message}\n`,
       );
+    }
+    // Ronde 6, P2-B — code scanning + Dependabot on push to the default
+    // branch. Best-effort, never fails the push: a scan failure is a
+    // remote warning, and alerts can always be regenerated on demand
+    // from the Security page.
+    if (ref.startsWith("refs/heads/")) {
+      try {
+        await runSecurityScansForPush(repo, ref, newSha);
+      } catch (err) {
+        process.stderr.write(
+          `remote: warning: SB Git security scan failed for ${ref}: ${(err as Error).message}\n`,
+        );
+      }
     }
   }
   return 0;

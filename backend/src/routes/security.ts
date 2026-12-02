@@ -17,57 +17,8 @@ import {
   badRequest, forbidden, notFound, requireRepoRead, requireRepoRole,
   nextNumber, showFile, listTreeFiles, repoBarePath, git, ROLE_RANK,
 } from "../collab-shared";
-
-interface Dep { ecosystem: string; name: string; version: string; direct: boolean }
-
-async function parseManifests(owner: string, repoName: string, ref: string, isOrg = false): Promise<Dep[]> {
-  const bare = repoBarePath(owner, repoName, isOrg);
-  const deps: Dep[] = [];
-  const pkg = await showFile(bare, ref, "package.json");
-  if (pkg) {
-    try {
-      const j = JSON.parse(pkg);
-      for (const [section, direct] of [["dependencies", true], ["devDependencies", false]] as const) {
-        const obj = j[section] as Record<string, string> | undefined;
-        if (obj) for (const [name, version] of Object.entries(obj)) deps.push({ ecosystem: "npm", name, version: String(version), direct });
-      }
-    } catch { /* invalid package.json: no deps parsed */ }
-  }
-  const req = await showFile(bare, ref, "requirements.txt");
-  if (req) {
-    for (const line of req.split("\n")) {
-      const t = line.trim();
-      if (!t || t.startsWith("#") || t.startsWith("-")) continue;
-      const m = t.match(/^([A-Za-z0-9_.-]+)\s*(?:==|>=|~=|<=|>|<)?\s*([0-9A-Za-z.*+-]*)/);
-      if (m) deps.push({ ecosystem: "pip", name: m[1], version: m[2] || "", direct: true });
-    }
-  }
-  const gomod = await showFile(bare, ref, "go.mod");
-  if (gomod) {
-    let inRequire = false;
-    for (const line of gomod.split("\n")) {
-      const t = line.trim();
-      if (t.startsWith("require (")) { inRequire = true; continue; }
-      if (inRequire && t === ")") { inRequire = false; continue; }
-      const m = t.match(/^([a-z0-9./-]+)\s+v?([0-9][0-9A-Za-z.+-]*)/i);
-      if (m && (inRequire || t.startsWith("require "))) deps.push({ ecosystem: "go", name: m[1], version: m[2], direct: true });
-    }
-  }
-  const cargo = await showFile(bare, ref, "Cargo.toml");
-  if (cargo) {
-    let section = "";
-    for (const line of cargo.split("\n")) {
-      const t = line.trim();
-      const sec = t.match(/^\[([^\]]+)\]$/);
-      if (sec) { section = sec[1]; continue; }
-      if (section === "dependencies" || section === "dev-dependencies") {
-        const m = t.match(/^([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]+)"|\{\s*version\s*=\s*"([^"]+)")/);
-        if (m) deps.push({ ecosystem: "cargo", name: m[1], version: m[2] || m[3] || "", direct: section === "dependencies" });
-      }
-    }
-  }
-  return deps;
-}
+import { parseManifests } from "../manifests";
+import { loadAdvisoryDb } from "../advisories";
 
 export function registerSecurityRoutes(app: FastifyInstance): void {
   const base = "/api/v1/repos/:owner/:repo/security";
@@ -88,6 +39,9 @@ export function registerSecurityRoutes(app: FastifyInstance): void {
       ? await pool.query("SELECT count(*)::int AS c FROM vulnerability_reports WHERE repo_id=$1 AND state='open'", [repo.id])
       : null;
     const deps = await pool.query("SELECT count(*)::int AS c FROM dependencies WHERE repo_id=$1", [repo.id]);
+    const csOpen = await pool.query("SELECT count(*)::int AS c FROM code_scanning_alerts WHERE repo_id=$1 AND ref=$2 AND state='open'", [repo.id, ref]);
+    const depOpen = await pool.query("SELECT count(*)::int AS c FROM dependabot_alerts WHERE repo_id=$1 AND ref=$2 AND state='open'", [repo.id, ref]);
+    const advDb = loadAdvisoryDb();
     return {
       repository: `${repo.owner_name}/${repo.name}`,
       security_policy_present: !!securityMd,
@@ -99,8 +53,18 @@ export function registerSecurityRoutes(app: FastifyInstance): void {
         status: "implemented by CORE in the push path; this endpoint only reports its status",
       },
       code_scanning: {
-        enabled: false,
-        note: "No code scanner is wired in yet. The Security page states this honestly; no scan results are faked.",
+        enabled: true,
+        engine: "SB Git pattern scanner (SAST-lite): built-in dangerous-code patterns + custom patterns from .sbgit/code-scanning.json. NOT CodeQL — no data-flow/taint analysis.",
+        open_alerts: csOpen.rows[0].c,
+        scope: "Scanned automatically on push to the default branch, and on demand via POST .../security/code-scanning/scan.",
+      },
+      dependabot: {
+        enabled: true,
+        engine: "Built-in curated advisory database (backend/data/advisories.json) — a small hand-maintained list, NOT the GitHub Advisory Database.",
+        advisory_db_entries: advDb.advisories.length,
+        advisory_db_updated: advDb.updated,
+        open_alerts: depOpen.rows[0].c,
+        scope: "Matched against versions declared in manifests (package.json, requirements.txt, go.mod, Cargo.toml). Lockfiles are not resolved.",
       },
     };
   });

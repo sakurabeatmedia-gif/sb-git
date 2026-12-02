@@ -435,21 +435,36 @@ revisions are real git commits.
 | `POST /api/v1/gists/:id/comments` | `{body}` | Bearer |
 | `GET /api/v1/users/:username/gists` | | optional |
 
-## Security — `src/routes/security.ts`
+## Security — `src/routes/security.ts` + `src/routes/security-scan.ts`
 
-Honest scope (see also the contract): secret scanning on push is
-CORE's pre-receive hook (local-pattern scanning, not GitHub's partner
-catalogue); no code scanner is wired in — the overview says so.
+Honest scope (see also the contract and `docs/security-scanning.md`):
+secret scanning on push is CORE's pre-receive hook (local-pattern
+scanning, not GitHub's partner catalogue). Code scanning is a local
+pattern scanner (SAST-lite, NOT CodeQL); Dependabot matches manifests
+against a small curated built-in advisory database (NOT the GitHub
+Advisory Database). Both scan automatically on push to the default
+branch and on demand.
 
 | Method & path | Body / notes | Auth |
 |---|---|---|
-| `GET /api/v1/repos/:owner/:repo/security/overview` | `security_policy_present`, open vulnerability reports, dependencies tracked, `secret_scanning` status, `code_scanning: {enabled: false}` | read |
+| `GET /api/v1/repos/:owner/:repo/security/overview` | `security_policy_present`, open vulnerability reports, dependencies tracked, `secret_scanning` status, `code_scanning: {enabled: true, open_alerts}`, `dependabot: {enabled: true, advisory_db_entries, advisory_db_updated, open_alerts}` | read |
 | `GET /api/v1/repos/:owner/:repo/security/policy` | Renders `SECURITY.md` from the default branch (404 when absent) | read |
 | `GET /api/v1/repos/:owner/:repo/security/vulnerabilities?state=` | Private reports — Write+ only | Bearer (Write+) |
 | `POST /api/v1/repos/:owner/:repo/security/vulnerabilities` | `{title, body?, severity?: low\|medium\|high\|critical}` — private: visible only to maintainers | Bearer (Triage+) |
 | `PATCH /api/v1/repos/:owner/:repo/security/vulnerabilities/:n` | `{state?: open\|fixed\|dismissed, severity?}` | Bearer (Write+) |
 | `GET /api/v1/repos/:owner/:repo/security/dependencies?ref=&refresh=true` | Dependency graph from manifests (`package.json`, `requirements.txt`, `go.mod`, `Cargo.toml`); `refresh=true` re-parses and stores | read |
 | `GET /api/v1/repos/:owner/:repo/security/sbom?ref=` | SPDX 2.3 JSON export | read |
+| `GET /api/v1/repos/:owner/:repo/security/code-scanning/rules` | Built-in + secret rules, custom-rule file format | read |
+| `GET /api/v1/repos/:owner/:repo/security/code-scanning/alerts?ref=&state=&severity=&rule=` | Alerts for a ref (default: default branch), with per-state counts | read |
+| `GET /api/v1/repos/:owner/:repo/security/code-scanning/alerts/:n` | Alert detail | read |
+| `PATCH /api/v1/repos/:owner/:repo/security/code-scanning/alerts/:n` | `{state: open\|dismissed, dismissed_reason?: false-positive\|wont-fix\|used-in-tests}` | Bearer (Write+) |
+| `POST /api/v1/repos/:owner/:repo/security/code-scanning/scan` | `{ref?}` — run the scan now | Bearer (Write+) |
+| `GET /api/v1/repos/:owner/:repo/security/dependabot/database` | Advisory DB metadata: version, updated date, entry count, honest coverage note | read |
+| `GET /api/v1/repos/:owner/:repo/security/dependabot/alerts?ref=&state=&severity=&ecosystem=` | Alerts for a ref, with per-state counts | read |
+| `GET /api/v1/repos/:owner/:repo/security/dependabot/alerts/:n` | Alert detail | read |
+| `PATCH /api/v1/repos/:owner/:repo/security/dependabot/alerts/:n` | `{state: open\|dismissed, dismissed_reason?}` | Bearer (Write+) |
+| `POST /api/v1/repos/:owner/:repo/security/dependabot/scan` | `{ref?}` — run the scan now | Bearer (Write+) |
+| `POST /api/v1/repos/:owner/:repo/security/dependabot/alerts/:n/fix` | Create a Dependabot fix PR (branch `dependabot/<eco>/<pkg>-<fixed>`, bumps the manifest) | Bearer (Write+) |
 
 ## GraphQL — `src/routes/graphql.ts` + `src/graphql/`
 

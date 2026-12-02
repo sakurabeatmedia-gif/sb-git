@@ -6,6 +6,7 @@ import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { pool } from "../db";
 import { config } from "../env";
 import { triggerPushRuns, type TriggerRepo } from "../actions-trigger";
+import { runSecurityScansForPush } from "../security-scan";
 import {
   GITIGNORE_TEMPLATES,
   LICENSE_TEXTS,
@@ -1056,6 +1057,9 @@ export function registerRepoRoutes(app: FastifyInstance): void {
       {
         const triggerRepo: TriggerRepo = { id: loaded.repo.id, owner: loaded.repo.owner_username!, name: loaded.repo.name, isOrg: !!loaded.repo.org_id, defaultBranch: loaded.repo.default_branch };
         await triggerPushRuns({ repo: triggerRepo, ref: `refs/heads/${branch}`, oldSha: baseSha || "0000000000000000000000000000000000000000", newSha: sha, actorId: user.id }).catch(() => undefined);
+        // Ronde 6, P2-B: commit web juga memindai keamanan (plumbing
+        // melewati git hook) — hanya default branch, best-effort.
+        void runSecurityScansForPush(triggerRepo, `refs/heads/${branch}`, sha).catch(() => undefined);
       }
       return reply.code(201).send({ commit: sha, branch, path: filePath });
     } catch (e) {
@@ -1149,6 +1153,9 @@ export function registerRepoRoutes(app: FastifyInstance): void {
       {
         const triggerRepo: TriggerRepo = { id: loaded.repo.id, owner: loaded.repo.owner_username!, name: loaded.repo.name, isOrg: !!loaded.repo.org_id, defaultBranch: loaded.repo.default_branch };
         await triggerPushRuns({ repo: triggerRepo, ref: `refs/heads/${branch}`, oldSha: baseSha || "0000000000000000000000000000000000000000", newSha: sha, actorId: user.id }).catch(() => undefined);
+        // Ronde 6, P2-B: upload web juga memindai keamanan (lihat commit
+        // file di atas) — hanya default branch, best-effort.
+        void runSecurityScansForPush(triggerRepo, `refs/heads/${branch}`, sha).catch(() => undefined);
       }
       return reply.code(201).send({ commit: sha, branch, files: ops.map((o) => o.path) });
     } catch (e) {
