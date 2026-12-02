@@ -4,7 +4,7 @@
  * - Private vulnerability reporting: reports are visible only to
  *   repo maintainers (Write+), never public.
  * - Dependency graph from manifests (package.json, requirements.txt,
- *   go.mod, Cargo.toml) + SBOM export (SPDX JSON).
+ *   go.mod, Cargo.toml, composer.json, Gemfile) + SBOM export (SPDX JSON).
  * - Secret scanning on push belongs to CORE; this module only exposes
  *   GET .../security/overview stating its status honestly.
  * - Code scanning: no scanner is wired in; the overview says so.
@@ -19,6 +19,7 @@ import {
 } from "../collab-shared";
 import { parseManifests } from "../manifests";
 import { loadAdvisoryDb } from "../advisories";
+import { CODE_SCAN_RULES } from "../code-scan";
 
 export function registerSecurityRoutes(app: FastifyInstance): void {
   const base = "/api/v1/repos/:owner/:repo/security";
@@ -54,17 +55,17 @@ export function registerSecurityRoutes(app: FastifyInstance): void {
       },
       code_scanning: {
         enabled: true,
-        engine: "SB Git pattern scanner (SAST-lite): built-in dangerous-code patterns + custom patterns from .sbgit/code-scanning.json. NOT CodeQL — no data-flow/taint analysis.",
+        engine: `SB Git pattern scanner (SAST-lite): ${CODE_SCAN_RULES.length} built-in dangerous-code patterns + custom patterns from .sbgit/code-scanning.json. NOT CodeQL — no data-flow/taint analysis.`,
         open_alerts: csOpen.rows[0].c,
         scope: "Scanned automatically on push to the default branch, and on demand via POST .../security/code-scanning/scan.",
       },
       dependabot: {
         enabled: true,
-        engine: "Built-in curated advisory database (backend/src/advisories-data.json) — a small hand-maintained list, NOT the GitHub Advisory Database.",
+        engine: `Built-in curated advisory database (${advDb.advisories.length} entries, backend/src/advisories-data.json) — hand-maintained, NOT the GitHub Advisory Database.`,
         advisory_db_entries: advDb.advisories.length,
         advisory_db_updated: advDb.updated,
         open_alerts: depOpen.rows[0].c,
-        scope: "Matched against versions declared in manifests (package.json, requirements.txt, go.mod, Cargo.toml). Lockfiles are not resolved.",
+        scope: "Matched against versions declared in manifests (package.json, requirements.txt, go.mod, Cargo.toml, composer.json, Gemfile). Lockfiles are not resolved.",
       },
     };
   });
@@ -146,7 +147,7 @@ export function registerSecurityRoutes(app: FastifyInstance): void {
       [repo.id, ref],
     );
     const manifests = await listTreeFiles(repoBarePath(repo.owner_name, repo.name, !!repo.org_id), ref, "");
-    const found = manifests.filter((f) => ["package.json", "requirements.txt", "go.mod", "Cargo.toml"].includes(f.split("/").pop() || ""));
+    const found = manifests.filter((f) => ["package.json", "requirements.txt", "go.mod", "Cargo.toml", "composer.json", "Gemfile"].includes(f.split("/").pop() || ""));
     return { ref, manifests: found, dependencies: rows };
   });
 

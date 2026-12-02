@@ -2,14 +2,15 @@
  * SB Git — Dependabot advisory database (Tim SB Git Lanjutan, ronde 6, P2-B).
  *
  * HONEST SCOPE: the built-in database (backend/src/advisories-data.json) is a
- * small curated list of well-known public vulnerabilities (~25 entries).
- * It is NOT the GitHub Advisory Database and does not claim full
- * coverage: a clean scan means "no match in this small built-in list",
- * not "no known vulnerabilities". The file is human-editable and the
- * API reports the entry count + last update date so the limit is
- * visible. Matching is done against the version DECLARED in the
- * manifest (package.json / requirements.txt / go.mod / Cargo.toml) —
- * lockfiles are not resolved.
+ * curated list of well-known public vulnerabilities (100+ entries across
+ * npm, pip, go, cargo, composer and rubygems — see the file for the exact
+ * count; the API reports it live). It is NOT the GitHub Advisory Database
+ * and does not claim full coverage: a clean scan means "no match in this
+ * curated list", not "no known vulnerabilities". The file is
+ * human-editable and the API reports the entry count + last update date
+ * so the limit is visible. Matching is done against the version DECLARED
+ * in the manifest (package.json / requirements.txt / go.mod / Cargo.toml /
+ * composer.json / Gemfile) — lockfiles are not resolved.
  */
 import * as fs from "fs";
 import * as path from "path";

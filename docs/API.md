@@ -441,7 +441,7 @@ Honest scope (see also the contract and `docs/security-scanning.md`):
 secret scanning on push is CORE's pre-receive hook (local-pattern
 scanning, not GitHub's partner catalogue). Code scanning is a local
 pattern scanner (SAST-lite, NOT CodeQL); Dependabot matches manifests
-against a small curated built-in advisory database (NOT the GitHub
+against a curated built-in advisory database (100+ entries, NOT the GitHub
 Advisory Database). Both scan automatically on push to the default
 branch and on demand.
 
@@ -452,7 +452,7 @@ branch and on demand.
 | `GET /api/v1/repos/:owner/:repo/security/vulnerabilities?state=` | Private reports — Write+ only | Bearer (Write+) |
 | `POST /api/v1/repos/:owner/:repo/security/vulnerabilities` | `{title, body?, severity?: low\|medium\|high\|critical}` — private: visible only to maintainers | Bearer (Triage+) |
 | `PATCH /api/v1/repos/:owner/:repo/security/vulnerabilities/:n` | `{state?: open\|fixed\|dismissed, severity?}` | Bearer (Write+) |
-| `GET /api/v1/repos/:owner/:repo/security/dependencies?ref=&refresh=true` | Dependency graph from manifests (`package.json`, `requirements.txt`, `go.mod`, `Cargo.toml`); `refresh=true` re-parses and stores | read |
+| `GET /api/v1/repos/:owner/:repo/security/dependencies?ref=&refresh=true` | Dependency graph from manifests (`package.json`, `requirements.txt`, `go.mod`, `Cargo.toml`, `composer.json`, `Gemfile`); `refresh=true` re-parses and stores | read |
 | `GET /api/v1/repos/:owner/:repo/security/sbom?ref=` | SPDX 2.3 JSON export | read |
 | `GET /api/v1/repos/:owner/:repo/security/code-scanning/rules` | Built-in + secret rules, custom-rule file format | read |
 | `GET /api/v1/repos/:owner/:repo/security/code-scanning/alerts?ref=&state=&severity=&rule=` | Alerts for a ref (default: default branch), with per-state counts | read |
