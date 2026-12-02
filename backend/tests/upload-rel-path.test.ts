@@ -6,8 +6,21 @@
  * (mis. `src/app.js`) diterima apa adanya, sementara path yang lolos
  * dari folder target ditolak.
  *
- * Dijalankan:  cd backend && ADMIN_JWT_SECRET=<secret-32+-karakter> npx tsx tests/upload-rel-path.test.ts
- * (keluar 0 bila semua PASS, 1 bila ada yang gagal).
+ * Dijalankan (perintah ini sudah diuji 2026-12-03, keluar 0 bila semua
+ * PASS, 1 bila ada yang gagal):
+ *   cd backend && ADMIN_JWT_SECRET=$(openssl rand -hex 32) npx tsx tests/upload-rel-path.test.ts
+ *
+ * Dua jebakan yang dulu tertulis di header ini:
+ *   - `node tests/...` TIDAK jalan: backend/package.json `"type":
+ *     "commonjs"` + file ini TypeScript/ESM — harus `npx tsx`.
+ *   - Placeholder `<secret-...>` TIDAK bisa dicopy-paste apa adanya:
+ *     `<...>` adalah redirect shell, jadi perintah literalnya gagal
+ *     (`bash: ...: No such file or directory`). Pakai nilai nyata
+ *     32+ karakter seperti di atas (`openssl rand -hex 32`).
+ * Secret tetap dibutuhkan walau tes ini murni TANPA Postgres: import
+ * `../src/util` menarik `src/env.ts`, yang throw bila ADMIN_JWT_SECRET
+ * kosong/placeholder/< 32 karakter. Secret di sini cuma dummy lokal —
+ * bukan kredensial apa pun.
  *
  * TANPA Postgres: fungsi ini murni, tidak menyentuh DB/git.
  *

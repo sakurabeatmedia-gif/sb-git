@@ -641,7 +641,13 @@ expect "activity feed" 200 "$BASE/api/v1/activity?repo=$U1/collab" -H "Authoriza
 
 # --- security ---
 expect "security overview" 200 "$BASE/api/v1/repos/$U1/collab/security/overview" -H "Authorization: Bearer $T1"
-expect_json "overview honest about code scanning" '.code_scanning.enabled == false'
+# P2-B (commit 5f7590e) mengaktifkan code scanning (SAST-lite) — ekspektasi
+# lama `.code_scanning.enabled == false` sudah salah sejak itu dan BUKAN
+# regresi (lihat backend/src/routes/security.ts: overview mengembalikan
+# enabled:true + engine "SB Git pattern scanner (SAST-lite)" + open_alerts).
+# Jangan ubah perilaku backend agar tes lama lolos; yang diperbarui di sini
+# adalah ekspektasinya, ke nilai jujur yang sekarang.
+expect_json "overview: code scanning enabled (P2-B SAST-lite)" '.code_scanning.enabled == true and (.code_scanning.engine | test("SAST-lite")) and .code_scanning.open_alerts >= 0'
 expect "security policy (no SECURITY.md yet)" 404 "$BASE/api/v1/repos/$U1/collab/security/policy" -H "Authorization: Bearer $T1"
 expect "dependency graph refresh" 200 "$BASE/api/v1/repos/$U1/collab/security/dependencies?refresh=true" -H "Authorization: Bearer $T1"
 expect_json "lodash dep found" '.dependencies | map(.name) | contains(["lodash"])'

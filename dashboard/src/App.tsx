@@ -33,7 +33,7 @@ import SearchPage, { GlobalIssuesPage, GlobalPullsPage } from './pages/Search';
 import { NewOrgPage, OrgPage, OrgsListPage } from './pages/Orgs';
 import GuideSection from './pages/Guide';
 import { RepoTabs, Shell } from './components/layout';
-import { canAdminRole, clearSession, getStoredUser, getToken, repoViewerRole, unwrapRepo, api } from './lib/api';
+import { canAdminRole, clearSession, getStoredUser, getToken, needsAdminProbe, probeRepoAdmin, repoViewerRole, unwrapRepo, api } from './lib/api';
 import { useHashRoute, type Route } from './lib/router';
 import { useApi } from './lib/hooks';
 import { Card } from './components/ui';
@@ -81,18 +81,30 @@ export function routeNeedsAuth(route: Route): boolean {
 function RepoPage({ route }: { route: Extract<Route, { name: 'repo' }> }) {
   const { owner, repo, tab, sub } = route;
   const detail = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}`), [owner, repo]);
+  const me = getStoredUser();
   const r = unwrapRepo(detail.data);
   const counts = r
     ? { issues: r.open_issues ?? r.open_issues_count, pulls: r.open_prs ?? r.open_prs_count }
     : undefined;
-  const canAdmin = canAdminRole(repoViewerRole(detail.data, owner, getStoredUser()));
+  // Peran Admin efektif: `viewer_role` kasar ("member"/"collaborator")
+  // bisa menyembunyikan Admin eksplisit (anggota org + collaborator
+  // Admin, atau kolaborator Admin repo personal) — probe Admin-only
+  // bila perlu (needsAdminProbe/probeRepoAdmin di lib/api.ts). Probe
+  // TIDAK jalan untuk anon/pemilik/pembaca, dan 404-nya fail-closed
+  // (tombol Settings tetap tersembunyi). Sekali probe lolos, Admin
+  // berlaku juga untuk link "Edit About" di RepoCode (prop di bawah).
+  const adminProbe = useApi(
+    () => (needsAdminProbe(detail.data, me) ? probeRepoAdmin(owner, repo) : Promise.resolve(false)),
+    [owner, repo, detail.data, me?.username],
+  );
+  const canAdmin = canAdminRole(repoViewerRole(detail.data, owner, me)) || adminProbe.data === true;
 
   let content: React.ReactNode = null;
   const fileQuery = new URLSearchParams(window.location.hash.split('?')[1] ?? '');
 
   switch (tab) {
     case 'code':
-      content = <RepoCode owner={owner} repo={repo} />;
+      content = <RepoCode owner={owner} repo={repo} canAdminProbe={adminProbe.data === true} />;
       break;
     case 'issues': {
       if (sub === 'new') content = <NewIssuePage owner={owner} repo={repo} />;
@@ -179,7 +191,7 @@ function RepoPage({ route }: { route: Extract<Route, { name: 'repo' }> }) {
       break;
     }
     default:
-      content = <RepoCode owner={owner} repo={repo} />;
+      content = <RepoCode owner={owner} repo={repo} canAdminProbe={adminProbe.data === true} />;
   }
 
   return (
