@@ -5,7 +5,7 @@ import * as path from "path";
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { pool } from "../db";
 import { config } from "../env";
-import { triggerPushRuns, type TriggerRepo } from "../actions-trigger";
+import { triggerPushRuns, triggerCreateRuns, type TriggerRepo } from "../actions-trigger";
 import { runSecurityScansForPush } from "../security-scan";
 import {
   GITIGNORE_TEMPLATES,
@@ -930,6 +930,10 @@ export function registerRepoRoutes(app: FastifyInstance): void {
       if (exists.code === 0) return reply.code(400).send({ error: "Branch already exists" });
       await run("git", ["--git-dir", barePath, "update-ref", `refs/heads/${name}`, fromSha]);
       await audit(user.id, "branch.create", loaded.repo.id, { branch: name, from: fromSha });
+      // Actions (Tim SB Git Parity, A-5): `create` event (branch).
+      // Best-effort, satu baris pemanggil — kegagalan trigger tidak
+      // boleh menggagalkan branch yang sudah dibuat.
+      await triggerCreateRuns({ repo: { id: loaded.repo.id, owner: loaded.repo.owner_username!, name: loaded.repo.name, isOrg: !!loaded.repo.org_id, defaultBranch: loaded.repo.default_branch }, ref: `refs/heads/${name}`, refType: "branch", headSha: fromSha, actorId: user.id }).catch(() => undefined);
       return reply.code(201).send({ branch: { name, sha: fromSha } });
     } catch (e) {
       return reply.code(404).send({ error: errMessage(e) });
@@ -984,6 +988,10 @@ export function registerRepoRoutes(app: FastifyInstance): void {
       } else {
         await run("git", ["--git-dir", barePath, "update-ref", `refs/tags/${name}`, sha]);
       }
+      // Actions (Tim SB Git Parity, A-5): `create` event (tag).
+      // Best-effort, satu baris pemanggil — kegagalan trigger tidak
+      // boleh menggagalkan tag yang sudah dibuat.
+      await triggerCreateRuns({ repo: { id: loaded.repo.id, owner: loaded.repo.owner_username!, name: loaded.repo.name, isOrg: !!loaded.repo.org_id, defaultBranch: loaded.repo.default_branch }, ref: `refs/tags/${name}`, refType: "tag", headSha: sha, actorId: user.id }).catch(() => undefined);
       return reply.code(201).send({ tag: { name, sha } });
     } catch (e) {
       return reply.code(400).send({ error: errMessage(e) });

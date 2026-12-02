@@ -77,7 +77,7 @@ export function registerActionRoutes(app: FastifyInstance): void {
       const name = f.split("/").pop()!;
       try {
         const { wf } = await loadWorkflow(repo.owner_name, repo.name, ref, name, !!repo.org_id);
-        out.push({ name: wf.name || name, path: f, file: name, on: wf.on, inputs: wf.inputs, jobs: wf.jobs.map((j) => ({ id: j.id, name: j.name || j.id, runs_on: j.runsOn, steps: j.steps.length })) });
+        out.push({ name: wf.name || name, path: f, file: name, on: wf.on, schedules: wf.schedules, schedule_errors: wf.scheduleErrors, inputs: wf.inputs, jobs: wf.jobs.map((j) => ({ id: j.id, name: j.name || j.id, runs_on: j.runsOn, uses: j.uses || null, steps: j.steps.length })) });
       } catch {
         out.push({ name, path: f, file: name, parse_error: true });
       }
@@ -91,7 +91,7 @@ export function registerActionRoutes(app: FastifyInstance): void {
     const q = req.query as { ref?: string };
     const ref = q.ref || `refs/heads/${repo.default_branch}`;
     const { wf, content } = await loadWorkflow(repo.owner_name, repo.name, ref, p.name, !!repo.org_id);
-    return { workflow: { name: wf.name || p.name, path: `.github/workflows/${p.name}`, on: wf.on, inputs: wf.inputs, jobs: wf.jobs }, content };
+    return { workflow: { name: wf.name || p.name, path: `.github/workflows/${p.name}`, on: wf.on, schedules: wf.schedules, schedule_errors: wf.scheduleErrors, inputs: wf.inputs, secrets: wf.secrets, jobs: wf.jobs }, content };
   });
 
   // ---- runs ----
