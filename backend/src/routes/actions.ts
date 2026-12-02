@@ -4,6 +4,9 @@
  * Only built-in steps are executed by the runner (see src/runner.ts);
  * no GitHub Actions catalogue is claimed.
  */
+import * as fs from "fs";
+import * as path from "path";
+import { spawn } from "child_process";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { pool, config } from "../collab-shared";
 import {
@@ -137,6 +140,50 @@ export function registerActionRoutes(app: FastifyInstance): void {
     }
     const text = parts.length ? parts.join("\n") : "No logs recorded for this run yet.";
     return reply.type("text/plain; charset=utf-8").send(text);
+  });
+
+  // ---- run artifacts (uploaded by actions/upload-artifact) ----
+  // The runner stores artifacts on disk under
+  // <actionsArtifactsDir>/<run_id>/<name>/ with a manifest.json; these
+  // endpoints read that store back. Anyone who can read the repo can
+  // list/download artifacts, like GitHub.
+  app.get("/api/v1/repos/:owner/:repo/actions/runs/:id/artifacts", async (req) => {
+    const p = req.params as { owner: string; repo: string; id: string };
+    const { repo } = await requireRepoRead(req, p.owner, p.repo);
+    const run = await pool.query("SELECT id FROM action_runs WHERE id=$1 AND repo_id=$2", [p.id, repo.id]);
+    if (!run.rows.length) throw notFound("run not found");
+    const runDir = path.join(config.actionsArtifactsDir, p.id);
+    const artifacts: Array<{ name: string; files: Array<{ path: string; size: number }>; size: number; created_at: string | null }> = [];
+    try {
+      const entries = await fs.promises.readdir(runDir, { withFileTypes: true });
+      for (const e of entries) {
+        if (!e.isDirectory()) continue;
+        let manifest: { files?: Array<{ path: string; size: number }>; created_at?: string } | null = null;
+        try {
+          manifest = JSON.parse(await fs.promises.readFile(path.join(runDir, e.name, "manifest.json"), "utf8"));
+        } catch { /* no manifest: list as empty artifact */ }
+        const files = manifest?.files || [];
+        artifacts.push({ name: e.name, files, size: files.reduce((n, f) => n + (f.size || 0), 0), created_at: manifest?.created_at || null });
+      }
+    } catch { /* no artifacts stored for this run yet */ }
+    return { artifacts };
+  });
+
+  app.get("/api/v1/repos/:owner/:repo/actions/runs/:id/artifacts/:name/download", async (req, reply: FastifyReply) => {
+    const p = req.params as { owner: string; repo: string; id: string; name: string };
+    const { repo } = await requireRepoRead(req, p.owner, p.repo);
+    const run = await pool.query("SELECT id FROM action_runs WHERE id=$1 AND repo_id=$2", [p.id, repo.id]);
+    if (!run.rows.length) throw notFound("run not found");
+    const dir = path.join(config.actionsArtifactsDir, p.id, p.name);
+    try {
+      await fs.promises.readFile(path.join(dir, "manifest.json"), "utf8");
+    } catch {
+      throw notFound("artifact not found");
+    }
+    const tar = spawn("tar", ["--exclude=manifest.json", "-czf", "-", "-C", dir, "."]);
+    reply.header("Content-Disposition", `attachment; filename="${p.name.replace(/["\\]/g, "_")}.tar.gz"`);
+    reply.type("application/gzip");
+    return reply.send(tar.stdout);
   });
 
   app.post("/api/v1/repos/:owner/:repo/actions/workflows/:name/dispatch", async (req) => {

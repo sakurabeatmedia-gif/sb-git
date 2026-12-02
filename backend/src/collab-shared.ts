@@ -88,6 +88,16 @@ export const config = {
   publicUrl: (process.env.PUBLIC_URL || "http://127.0.0.1:3001").replace(/\/$/, ""),
   runnerToken: process.env.RUNNER_TOKEN || "",
   runnerWorkDir: process.env.RUNNER_WORK_DIR || path.join(require("os").tmpdir(), "sbgit-runner"),
+  // Actions runner: cache store + artifact store (ronde 6). Default di
+  // bawah data/ berdampingan dengan repos/; override via env supaya
+  // E2E bisa menunjuk direktori throwaway. Key cache/artifacts tidak
+  // pernah menyentuh repos/ atau database.
+  actionsCacheDir: path.resolve(
+    process.env.ACTIONS_CACHE_DIR || path.join(__dirname, "..", "..", "data", "actions-cache"),
+  ),
+  actionsArtifactsDir: path.resolve(
+    process.env.ACTIONS_ARTIFACTS_DIR || path.join(__dirname, "..", "..", "data", "artifacts"),
+  ),
 };
 
 export const pool = new Pool({ connectionString: config.databaseUrl, max: 10 });

@@ -85,10 +85,10 @@ export function repoExistsOnDisk(owner: string, repo: string, isOrg = false): bo
   return fs.existsSync(resolveRepoDiskPath(owner, repo, isOrg));
 }
 
-/** Absolute path of the compiled (or source) pre-receive hook runner. */
-function hookRunnerPaths(): { js: string | null; tsx: string | null } {
-  const distJs = path.join(__dirname, "git-hook.js");
-  const srcTs = path.join(__dirname, "git-hook.ts");
+/** Absolute path of the compiled (or source) hook runner <name>.js/.ts. */
+function hookRunnerPaths(name: string): { js: string | null; tsx: string | null } {
+  const distJs = path.join(__dirname, `${name}.js`);
+  const srcTs = path.join(__dirname, `${name}.ts`);
   return {
     js: fs.existsSync(distJs) ? distJs : null,
     tsx: fs.existsSync(srcTs) ? srcTs : null,
@@ -115,27 +115,24 @@ export function gitServerConfigParams(): string {
 }
 
 /**
- * Install the shared pre-receive hook (idempotent). The hook enforces
- * branch protection (from the DB, when the table exists) and blocks
- * pushes that introduce secrets (local-pattern scan). It delegates to
- * the compiled dist/git-hook.js (or tsx src/git-hook.ts in dev).
+ * Install a shared hook script (idempotent). The hook delegates to the
+ * compiled dist/<runner>.js (or tsx src/<runner>.ts in dev). A missing
+ * runner makes the hook a no-op rather than a broken push.
  */
-export function ensureSharedPreReceiveHook(): string {
+function ensureSharedHook(name: string, runnerFile: string, comment: string): string {
   const dir = sharedHooksDir();
   fs.mkdirSync(dir, { recursive: true });
-  const { js, tsx } = hookRunnerPaths();
+  const { js, tsx } = hookRunnerPaths(runnerFile);
   const backendDir = path.resolve(__dirname, "..");
-  const lines: string[] = ["#!/bin/sh", "# SB Git pre-receive hook: branch protection + local-pattern secret scanning."];
+  const lines: string[] = ["#!/bin/sh", `# SB Git ${name} hook: ${comment}`];
   if (js) {
     lines.push(`exec node "${js}"`);
   } else if (tsx) {
     lines.push(`exec "${path.join(backendDir, "node_modules", ".bin", "tsx")}" "${tsx}"`);
   } else {
-    // No hook runner available (should not happen after build); the
-    // hook is a no-op rather than a broken push.
     lines.push("exit 0");
   }
-  const hookPath = path.join(dir, "pre-receive");
+  const hookPath = path.join(dir, name);
   const content = lines.join("\n") + "\n";
   if (!fs.existsSync(hookPath) || fs.readFileSync(hookPath, "utf8") !== content) {
     fs.writeFileSync(hookPath, content, { mode: 0o755 });
@@ -144,9 +141,43 @@ export function ensureSharedPreReceiveHook(): string {
   return hookPath;
 }
 
+/**
+ * Install the shared pre-receive hook (idempotent). The hook enforces
+ * branch protection (from the DB, when the table exists) and blocks
+ * pushes that introduce secrets (local-pattern scan). It delegates to
+ * the compiled dist/git-hook.js (or tsx src/git-hook.ts in dev).
+ */
+export function ensureSharedPreReceiveHook(): string {
+  return ensureSharedHook(
+    "pre-receive",
+    "git-hook",
+    "branch protection + local-pattern secret scanning.",
+  );
+}
+
+/**
+ * Install the shared post-receive hook (idempotent, ronde 6). The hook
+ * fires Actions triggers for the push (see src/git-actions-hook.ts):
+ * `push` workflows + `pull_request` (synchronize) workflows for open
+ * PRs on the pushed branch. It never fails a push — errors are remote
+ * warnings and the hook exits 0.
+ */
+export function ensureSharedPostReceiveHook(): string {
+  return ensureSharedHook(
+    "post-receive",
+    "git-actions-hook",
+    "Actions triggers (push + pull_request synchronize).",
+  );
+}
+
+/** Install both shared hooks (pre-receive + post-receive). */
+export function ensureSharedHooks(): string[] {
+  return [ensureSharedPreReceiveHook(), ensureSharedPostReceiveHook()];
+}
+
 /** Backwards-compatible alias: hooks are shared, not per-repo. */
 export function installPreReceiveHook(_barePath: string): void {
-  ensureSharedPreReceiveHook();
+  ensureSharedHooks();
 }
 
 /** Create a bare repo on disk with main as default branch. */
@@ -163,7 +194,7 @@ export async function createBareRepo(owner: string, repo: string, isOrg = false)
   // config: this VM's git wrapper strips non-allowlisted keys from repo
   // config. They are passed per-invocation instead (see
   // gitServerConfigParams(), used by the git http-backend spawn env).
-  ensureSharedPreReceiveHook();
+  ensureSharedHooks();
   return barePath;
 }
 

@@ -1,10 +1,12 @@
 /**
  * SB Git — minimal YAML subset parser for GitHub Actions workflow files.
  * Only the constructs SB Git's runner understands: top-level `name`,
- * `on` (events + workflow_dispatch inputs), `jobs` (id, runs-on, env,
- * steps with name/run/uses/with/if). Anything else is ignored, never
- * silently treated as something else. Full YAML is intentionally NOT
- * claimed: unsupported constructs fail the run with a clear message.
+ * `on` (events + per-event branches/branches-ignore/paths/
+ * paths-ignore/types filters + workflow_dispatch inputs), `jobs` (id,
+ * runs-on, env, steps with name/run/uses/with/if). Anything else is
+ * ignored, never silently treated as something else. Full YAML is
+ * intentionally NOT claimed: unsupported constructs fail the run with
+ * a clear message.
  */
 export interface WorkflowStep {
   name?: string;
@@ -23,9 +25,20 @@ export interface WorkflowJob {
   steps: WorkflowStep[];
 }
 
+export interface WorkflowEventConfig {
+  branches?: string[];
+  "branches-ignore"?: string[];
+  paths?: string[];
+  "paths-ignore"?: string[];
+  types?: string[];
+}
+
 export interface Workflow {
   name?: string;
   on: string[];
+  /** Per-event trigger config (branches/paths/types filters). Keys are
+   * event names; an event with no config entry means "no filter". */
+  onEvents: Record<string, WorkflowEventConfig>;
   inputs: Record<string, { description?: string; required?: boolean; default?: string; type?: string }>;
   jobs: WorkflowJob[];
 }
@@ -54,7 +67,42 @@ export function parseWorkflow(yaml: string): Workflow {
     const indent = raw.length - raw.trimStart().length;
     lines.push({ indent, text: raw.trim(), raw });
   }
-  const wf: Workflow = { on: [], inputs: {}, jobs: [] };
+  const wf: Workflow = { on: [], onEvents: {}, inputs: {}, jobs: [] };
+  const ensureEvent = (name: string): WorkflowEventConfig => {
+    if (!wf.onEvents[name]) wf.onEvents[name] = {};
+    return wf.onEvents[name];
+  };
+  // Parse the subtree under `on: workflow_dispatch:` — `inputs:` at
+  // indent 4, input names at indent 6, fields at indent 8. Shared by
+  // the map-form `on:` block below.
+  const parseDispatchInputs = (): void => {
+    i++;
+    while (i < lines.length && lines[i].indent > 2) {
+      const ikv = keyVal(lines[i].text);
+      if (ikv && ikv[0] === "inputs") {
+        i++;
+        let curInput = "";
+        while (i < lines.length && lines[i].indent > 4) {
+          const lkv = keyVal(lines[i].text);
+          if (!lkv) { i++; continue; }
+          if (lines[i].indent === 6) {
+            curInput = lkv[0];
+            wf.inputs[curInput] = {};
+            if (lkv[1]) wf.inputs[curInput].default = parseScalar(lkv[1]);
+          } else if (curInput && lines[i].indent > 6) {
+            const f = wf.inputs[curInput];
+            if (lkv[0] === "description") f.description = parseScalar(lkv[1]);
+            if (lkv[0] === "default") f.default = parseScalar(lkv[1]);
+            if (lkv[0] === "type") f.type = parseScalar(lkv[1]);
+            if (lkv[0] === "required") f.required = lkv[1] === "true";
+          }
+          i++;
+        }
+        continue;
+      }
+      i++;
+    }
+  };
   let i = 0;
   const keyVal = (text: string): [string, string] | null => {
     const m = text.match(/^([^:#][^:]*):\s*(.*)$/);
@@ -72,44 +120,83 @@ export function parseWorkflow(yaml: string): Workflow {
     if (key === "on") {
       if (val.startsWith("[")) {
         wf.on = val.slice(1, val.indexOf("]")).split(",").map((s) => parseScalar(s)).filter(Boolean);
+        for (const ev of wf.on) ensureEvent(ev);
         i++;
       } else if (val) {
         wf.on = [parseScalar(val)];
+        ensureEvent(wf.on[0]);
         i++;
       } else {
+        // Block form. Three shapes (all seen in real workflows):
+        //   on:
+        //     push:                      <- event, indent 2 (map key)
+        //       branches: [main]         <- filter, indent 4 (flow list)
+        //       paths:
+        //         - src/**                <- filter item, indent 6
+        //     pull_request:
+        //       types: [opened]
+        //   on:
+        //     - push                     <- event, indent 2 (list item)
+        //     - pull_request
+        // Sub-keys other than branches/branches-ignore/paths/
+        // paths-ignore/types are ignored (e.g. `tags:`, `schedule:` is
+        // not a push/pull_request filter). workflow_dispatch inputs
+        // keep the old subtree parsing (inputs at indent 4, names at
+        // indent 6, fields at indent 8).
         i++;
+        let curEvent: string | null = null;
+        let curFilter: keyof WorkflowEventConfig | null = null;
         while (i < lines.length && lines[i].indent > 0) {
-          const ev = lines[i].text.replace(/:$/, "").trim();
-          const evKv = keyVal(lines[i].text);
-          if (evKv) wf.on.push(evKv[0]);
-          // workflow_dispatch inputs
-          if (evKv && evKv[0] === "workflow_dispatch") {
-            i++;
-            while (i < lines.length && lines[i].indent > 2) {
-              const ikv = keyVal(lines[i].text);
-              if (ikv && ikv[0] === "inputs") {
-                i++;
-                let curInput = "";
-                while (i < lines.length && lines[i].indent > 4) {
-                  const lkv = keyVal(lines[i].text);
-                  if (!lkv) { i++; continue; }
-                  if (lines[i].indent === 6) {
-                    curInput = lkv[0];
-                    wf.inputs[curInput] = {};
-                    if (lkv[1]) wf.inputs[curInput].default = parseScalar(lkv[1]);
-                  } else if (curInput && lines[i].indent > 6) {
-                    const f = wf.inputs[curInput];
-                    if (lkv[0] === "description") f.description = parseScalar(lkv[1]);
-                    if (lkv[0] === "default") f.default = parseScalar(lkv[1]);
-                    if (lkv[0] === "type") f.type = parseScalar(lkv[1]);
-                    if (lkv[0] === "required") f.required = lkv[1] === "true";
-                  }
-                  i++;
-                }
-                continue;
+          const l = lines[i];
+          if (l.indent === 2) {
+            curFilter = null;
+            if (l.text.startsWith("- ")) {
+              const name = parseScalar(l.text.slice(2));
+              if (name) {
+                curEvent = name;
+                wf.on.push(name);
+                ensureEvent(name);
               }
               i++;
+              continue;
             }
+            const evKv = keyVal(l.text);
+            if (!evKv) { i++; continue; }
+            curEvent = evKv[0];
+            wf.on.push(curEvent);
+            ensureEvent(curEvent);
+            if (curEvent === "workflow_dispatch") {
+              parseDispatchInputs();
+              curEvent = null;
+              continue;
+            }
+            i++;
+            continue;
+          }
+          if (l.indent === 4 && curEvent) {
+            const fk = keyVal(l.text);
+            if (!fk) { i++; continue; }
+            if (fk[0] === "branches" || fk[0] === "branches-ignore" || fk[0] === "paths" || fk[0] === "paths-ignore" || fk[0] === "types") {
+              curFilter = fk[0] as keyof WorkflowEventConfig;
+              const cfg = ensureEvent(curEvent);
+              if (fk[1].startsWith("[")) {
+                cfg[curFilter] = fk[1].slice(1, fk[1].indexOf("]")).split(",").map((s) => parseScalar(s)).filter(Boolean);
+                curFilter = null;
+              } else {
+                cfg[curFilter] = cfg[curFilter] || [];
+              }
+            } else {
+              curFilter = null;
+            }
+            i++;
+            continue;
+          }
+          if (l.indent === 6 && curEvent && curFilter) {
+            if (l.text.startsWith("- ")) {
+              const v = parseScalar(l.text.slice(2));
+              if (v) (ensureEvent(curEvent)[curFilter] as string[]).push(v);
+            }
+            i++;
             continue;
           }
           i++;

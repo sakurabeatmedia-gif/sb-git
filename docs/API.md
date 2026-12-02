@@ -240,6 +240,8 @@ events + `workflow_dispatch` inputs, `jobs`, `runs-on`, `steps` with
 | `GET /api/v1/repos/:owner/:repo/actions/workflows/:name?ref=` | Workflow + raw file content | read |
 | `GET /api/v1/repos/:owner/:repo/actions/runs?status=&workflow=&limit=` | | read |
 | `GET /api/v1/repos/:owner/:repo/actions/runs/:id` | Run + jobs + streamed logs | read |
+| `GET /api/v1/repos/:owner/:repo/actions/runs/:id/artifacts` | Artifacts uploaded by the run (name, files, size) | read |
+| `GET /api/v1/repos/:owner/:repo/actions/runs/:id/artifacts/:name/download` | Artifact as `.tar.gz` | read |
 | `POST /api/v1/repos/:owner/:repo/actions/workflows/:name/dispatch` | `{ref?, inputs?, environment?}` — requires a `workflow_dispatch` trigger; required inputs validated | Bearer (Write+) |
 | `POST /api/v1/repos/:owner/:repo/actions/runs/:id/rerun` | `{failed_only?}` — re-queues jobs of a completed/cancelled run | Bearer (Write+) |
 | `POST /api/v1/repos/:owner/:repo/actions/runs/:id/cancel` | | Bearer (Write+) |
@@ -256,14 +258,27 @@ events + `workflow_dispatch` inputs, `jobs`, `runs-on`, `steps` with
 
 Runner: `RUNNER_TOKEN=<same value as backend> npm run runner`
 (`src/runner.ts`). Polls `jobs/next`, clones the ref into a work dir,
-runs steps, streams logs, completes the job. Supported steps: `run:`
-(bash) and the built-ins `actions/checkout` (already checked out) and
+runs steps, streams logs, completes the job. Workflows run
+automatically on `push` and `pull_request` (opened / synchronize /
+reopened) — via the `post-receive` hook for git pushes and explicit
+triggers for web file commits/uploads, PR open/reopen/merge and
+conflict resolution — honouring each workflow's `on:` branches /
+branches-ignore / paths / paths-ignore / types filters; manual
+dispatch still works. A run is never created twice for the same
+(workflow, head SHA, event). Supported steps: `run:` (bash) and the
+built-ins `actions/checkout` (already checked out),
 `actions/setup-node` (system node; a requested `node-version` that is
-not installed is logged honestly and the system node is used).
-Any other `uses:` fails the step with a clear message — the GitHub
-Actions catalogue is **not** claimed. `${{ inputs.x }}`,
-`${{ vars.X }}` and `${{ secrets.X }}` are interpolated; secret
-values are masked in logs.
+not installed is logged honestly and the system node is used),
+`actions/setup-python` (system python3, or `pythonX.Y` when that
+binary exists), `actions/cache` (local tarball cache keyed by `key`,
+exact hit or `restore-keys` prefix, saved at job end),
+`actions/upload-artifact` (stored per run, listed + downloadable from
+the run page) and `actions/download-artifact` (same-run artifacts
+only). Any other `uses:` fails the step with a clear message — the
+GitHub Actions catalogue is **not** claimed. `${{ inputs.x }}`,
+`${{ vars.X }}`, `${{ secrets.X }}`, `${{ runner.os }}` and
+`${{ hashFiles('pattern') }}` are interpolated; secret values are
+masked in logs.
 
 ## Notifications + Search — `src/routes/collab.ts`
 

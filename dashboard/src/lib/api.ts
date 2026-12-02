@@ -118,6 +118,16 @@ export async function apiText(path: string): Promise<string> {
   return res.text();
 }
 
+/** Fetch raw bytes (artifact downloads). */
+export async function apiBlob(path: string): Promise<Blob> {
+  const headers: Record<string, string> = {};
+  const token = getToken();
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const res = await fetch(`${API_URL}${path}`, { headers });
+  if (!res.ok) throw await parseError(res);
+  return res.blob();
+}
+
 // ---- Types (API-CONTRACT.md) ----
 
 export interface User {

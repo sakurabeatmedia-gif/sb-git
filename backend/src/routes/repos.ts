@@ -5,6 +5,7 @@ import * as path from "path";
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { pool } from "../db";
 import { config } from "../env";
+import { triggerPushRuns, type TriggerRepo } from "../actions-trigger";
 import {
   GITIGNORE_TEMPLATES,
   LICENSE_TEXTS,
@@ -1020,6 +1021,13 @@ export function registerRepoRoutes(app: FastifyInstance): void {
       });
       await pool.query("UPDATE repos SET updated_at=NOW() WHERE id=$1", [loaded.repo.id]);
       await audit(user.id, "file.edit", loaded.repo.id, { path: filePath, mode, branch, commit: sha });
+      // Web commits bypass git hooks (plumbing, bukan push) — picu
+      // Actions push secara eksplisit. Best-effort: kegagalan trigger
+      // tidak boleh menggagalkan commit yang sudah mendarat.
+      {
+        const triggerRepo: TriggerRepo = { id: loaded.repo.id, owner: loaded.repo.owner_username!, name: loaded.repo.name, isOrg: !!loaded.repo.org_id, defaultBranch: loaded.repo.default_branch };
+        await triggerPushRuns({ repo: triggerRepo, ref: `refs/heads/${branch}`, oldSha: baseSha || "0000000000000000000000000000000000000000", newSha: sha, actorId: user.id }).catch(() => undefined);
+      }
       return reply.code(201).send({ commit: sha, branch, path: filePath });
     } catch (e) {
       return reply.code(400).send({ error: errMessage(e) });
@@ -1107,6 +1115,12 @@ export function registerRepoRoutes(app: FastifyInstance): void {
       await audit(user.id, "file.upload", loaded.repo.id, {
         branch, commit: sha, files: ops.map((o) => o.path), count: ops.length,
       });
+      // Seperti commit file web di atas: upload plumbing tidak melewati
+      // git hook, jadi picu Actions push secara eksplisit (best-effort).
+      {
+        const triggerRepo: TriggerRepo = { id: loaded.repo.id, owner: loaded.repo.owner_username!, name: loaded.repo.name, isOrg: !!loaded.repo.org_id, defaultBranch: loaded.repo.default_branch };
+        await triggerPushRuns({ repo: triggerRepo, ref: `refs/heads/${branch}`, oldSha: baseSha || "0000000000000000000000000000000000000000", newSha: sha, actorId: user.id }).catch(() => undefined);
+      }
       return reply.code(201).send({ commit: sha, branch, files: ops.map((o) => o.path) });
     } catch (e) {
       return reply.code(400).send({ error: errMessage(e) });

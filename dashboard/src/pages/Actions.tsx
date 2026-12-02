@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api, apiText, getStoredUser, goLogin, listOf, unwrap, type Workflow, type WorkflowRun } from '../lib/api';
+import { api, apiBlob, apiText, getStoredUser, goLogin, listOf, unwrap, type Workflow, type WorkflowRun } from '../lib/api';
 import { useApi } from '../lib/hooks';
 import { Button, Card, Empty, ErrorBox, Input, Loading, PageTitle, Select, SignInPrompt, timeAgo } from '../components/ui';
 
@@ -34,7 +34,7 @@ export function ActionsPage({ owner, repo }: { owner: string; repo: string }) {
   return (
     <div>
       <PageTitle title="Actions" subtitle={`${owner}/${repo} — workflows from .github/workflows/*.yml, run by the local runner`} />
-      <p className="mb-4 text-sm text-[#7d8590]">The local runner executes <code>run:</code> steps in bash. Only two <code>uses:</code> actions are built in — <code>actions/checkout</code> and <code>actions/setup-node</code> (system node); any other <code>uses:</code> fails the step with a clear message. There is no cloud runner fleet.</p>
+      <p className="mb-4 text-sm text-[#7d8590]">Workflows in <code>.github/workflows/*.yml</code> run automatically on <code>push</code> and <code>pull_request</code> (opened / synchronize / reopened), honouring each workflow&apos;s <code>on:</code> branches/paths/types filters — plus manual dispatch. The local runner executes <code>run:</code> steps in bash. Built-in <code>uses:</code> actions: <code>actions/checkout</code>, <code>actions/setup-node</code> (system node), <code>actions/setup-python</code> (system python3), <code>actions/cache</code>, <code>actions/upload-artifact</code> and <code>actions/download-artifact</code> (same-run artifacts only); any other <code>uses:</code> fails the step with a clear message. There is no cloud runner fleet.</p>
       {msg && <p className="mb-3 text-sm text-[#7d8590]">{msg}</p>}
       <div className="grid gap-6 lg:grid-cols-3">
         <div>
@@ -100,6 +100,7 @@ export function RunDetailPage({ owner, repo, id }: { owner: string; repo: string
   const me = getStoredUser();
   const [msg, setMsg] = useState('');
   const [logs, setLogs] = useState('');
+  const [artifacts, setArtifacts] = useState<Array<{ name: string; files: Array<{ path: string; size: number }>; size: number; created_at?: string | null }>>([]);
   const run = useApi(() => api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/actions/runs/${id}`));
   // GET /actions/runs/:id mengembalikan {run: {...}} — unwrap.
   const r = unwrap<WorkflowRun>(run.data, 'run');
@@ -118,8 +119,23 @@ export function RunDetailPage({ owner, repo, id }: { owner: string; repo: string
     apiText(`/api/v1/repos/${owner}/${repo}/actions/runs/${id}/logs`).then(setLogs).catch(() => {
       if (r.logs) setLogs(String(r.logs));
     });
+    api<{ artifacts: Array<{ name: string; files: Array<{ path: string; size: number }>; size: number; created_at?: string | null }> }>(`/api/v1/repos/${owner}/${repo}/actions/runs/${id}/artifacts`)
+      .then((d) => setArtifacts(d.artifacts ?? []))
+      .catch(() => setArtifacts([]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [r?.status, id]);
+
+  async function downloadArtifact(name: string) {
+    try {
+      const blob = await apiBlob(`/api/v1/repos/${owner}/${repo}/actions/runs/${id}/artifacts/${encodeURIComponent(name)}/download`);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${name}.tar.gz`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) { setMsg(err instanceof Error ? err.message : String(err)); }
+  }
 
   async function rerun(all: boolean) {
     if (!me) { goLogin(); return; }
@@ -168,6 +184,18 @@ export function RunDetailPage({ owner, repo, id }: { owner: string; repo: string
         ))}
         {(r.jobs ?? []).length === 0 && <Empty title="No jobs reported for this run yet" />}
       </div>
+      <Card className="mt-4 p-4">
+        <h3 className="mb-2 text-sm font-semibold">Artifacts</h3>
+        {artifacts.length === 0 && <p className="text-sm text-[#7d8590]">No artifacts uploaded by this run.</p>}
+        <ul className="space-y-1">
+          {artifacts.map((a) => (
+            <li key={a.name} className="flex flex-wrap items-center justify-between gap-2 text-sm">
+              <span>{a.name} <span className="text-xs text-[#7d8590]">{a.files.length} file(s){a.size ? ` · ${a.size < 1024 ? `${a.size} B` : `${(a.size / 1024).toFixed(1)} KiB`}` : ''}</span></span>
+              <Button variant="ghost" onClick={() => downloadArtifact(a.name)}>Download (.tar.gz)</Button>
+            </li>
+          ))}
+        </ul>
+      </Card>
       <Card className="mt-4 p-4">
         <h3 className="mb-2 text-sm font-semibold">Logs</h3>
         {logs ? <pre className="max-h-96 overflow-auto whitespace-pre-wrap text-xs leading-relaxed">{logs}</pre> : <p className="text-sm text-[#7d8590]">No logs available yet.</p>}

@@ -15,6 +15,11 @@ import {
   showFile, listTreeFiles, roleFor, ApiError, authorEmailForUser, type RepoRow,
 } from "../collab-shared";
 import { closeIssuesFromMessage } from "./issues";
+import { triggerPullRequestRuns, triggerPushRuns, type TriggerRepo } from "../actions-trigger";
+
+function triggerRepoOf(repo: RepoRow): TriggerRepo {
+  return { id: repo.id, owner: repo.owner_name, name: repo.name, isOrg: !!repo.org_id, defaultBranch: repo.default_branch };
+}
 
 async function withTempClone<T>(barePath: string, fn: (dir: string) => Promise<T>): Promise<T> {
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "sbgit-pr-"));
@@ -239,6 +244,9 @@ export function registerPrRoutes(app: FastifyInstance): void {
     await notifyMentions(b.body || "", repo, user.id, `/api/v1/repos/${repo.owner_name}/${repo.name}/pulls/${n}`, "pr", n, `Mentioned in PR #${n}: ${pr.title}`);
     await logActivity(repo.id, user.id, "pr_opened", `PR #${n}: ${pr.title}`, { number: n });
     await dispatchWebhooks(repo.id, "pull_request", { action: "opened", pull_request: await prJson(repo, pr), repository: `${repo.owner_name}/${repo.name}` });
+    // Actions: PR dibuka = event pull_request (opened). Best-effort —
+    // kegagalan trigger tidak boleh menggagalkan pembuatan PR.
+    await triggerPullRequestRuns({ repo: triggerRepoOf(repo), number: n, baseBranch: b.base, headBranch: b.head, headSha: headSha || "", action: "opened", actorId: user.id }).catch(() => undefined);
     return { pull: await prJson(repo, pr) };
   });
 
@@ -319,6 +327,8 @@ export function registerPrRoutes(app: FastifyInstance): void {
     const authorName = user.username;
     // RENDAH-3 (ronde 4): merge commit memakai alamat noreply bila opt-in.
     const authorEmail = await authorEmailForUser(user);
+    // SHA base sebelum merge — dipakai pemicu Actions push sesudah merge.
+    const baseShaBefore = await refSha(bare, `refs/heads/${pr.base_branch}`);
     let mergedSha: string;
     let mergedMessages = "";
     try {
@@ -358,6 +368,9 @@ export function registerPrRoutes(app: FastifyInstance): void {
     }
     await logActivity(repo.id, user.id, "pr_merged", `PR #${pr.number} merged (${method})`, { number: pr.number, method, sha: mergedSha });
     await dispatchWebhooks(repo.id, "pull_request", { action: "closed", merged: true, pull_request: await prJson(repo, { ...pr, state: "merged" }), repository: `${repo.owner_name}/${repo.name}` });
+    // Actions: merge mendorong base branch (push via temp clone tidak
+    // melewati git hook) — picu workflow `push` eksplisit, best-effort.
+    await triggerPushRuns({ repo: triggerRepoOf(repo), ref: `refs/heads/${pr.base_branch}`, oldSha: baseShaBefore || "0000000000000000000000000000000000000000", newSha: mergedSha, actorId: user.id }).catch(() => undefined);
     return { merged: true, method, sha: mergedSha, closed_issues: closedIssues };
   });
 
@@ -378,6 +391,11 @@ export function registerPrRoutes(app: FastifyInstance): void {
     if (!rows.length) throw notFound("closed pull request not found");
     await pool.query("UPDATE prs SET state='open', closed_at=NULL, updated_at=now() WHERE id=$1", [rows[0].id]);
     await logActivity(repo.id, user.id, "pr_reopened", `PR #${rows[0].number} reopened`, { number: rows[0].number });
+    // Actions: PR dibuka lagi = event pull_request (reopened).
+    {
+      const pr = rows[0] as PrRow;
+      await triggerPullRequestRuns({ repo: triggerRepoOf(repo), number: pr.number, baseBranch: pr.base_branch, headBranch: pr.head_branch, headSha: pr.head_sha || "", action: "reopened", actorId: user.id }).catch(() => undefined);
+    }
     return { ok: true };
   });
 
@@ -410,6 +428,9 @@ export function registerPrRoutes(app: FastifyInstance): void {
       return stdout.trim();
     });
     await pool.query("UPDATE prs SET head_sha=$1, updated_at=now() WHERE id=$2", [newSha, pr.id]);
+    // Resolve-conflict mendorong head branch via temp clone (tanpa git
+    // hook) — picu push + pull_request (synchronize) eksplisit.
+    await triggerPushRuns({ repo: triggerRepoOf(repo), ref: `refs/heads/${pr.head_branch}`, oldSha: pr.head_sha || "0000000000000000000000000000000000000000", newSha, actorId: user.id }).catch(() => undefined);
     return { ok: true, sha: newSha };
   });
 

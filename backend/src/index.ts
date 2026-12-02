@@ -6,6 +6,7 @@ import rateLimit from "@fastify/rate-limit";
 import { config, loadEnv, tlsFiles } from "./env";
 import { pool } from "./db";
 import { runMigrations } from "./migrate";
+import { ensureSharedHooks } from "./git";
 import { registerAuthRoutes } from "./routes/auth";
 import { registerRepoRoutes } from "./routes/repos";
 import { registerGitRoutes } from "./routes/git";
@@ -205,6 +206,11 @@ function registerPagesOnlyRoutes(app: FastifyInstance): void {
 
 async function main(): Promise<void> {
   await runMigrations();
+  // Shared git hooks (pre-receive + post-receive/Actions triggers) live
+  // outside any repo; install/refresh them at startup so repos created
+  // before the post-receive hook existed get it too. Best-effort: a
+  // hook install failure must not stop the server.
+  try { ensureSharedHooks(); } catch { /* hooks install at repo creation as fallback */ }
   const app = config.pagesService ? buildPagesApp() : buildApp();
   await app.listen({ port: config.port, host: config.host });
   if (config.pagesService) {
