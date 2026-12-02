@@ -19,8 +19,11 @@
  *   Template .md: front matter YAML (name/about/title/labels/assignees)
  *   diurai dan DIHAPUS dari body — body yang dikembalikan sudah bersih,
  *   siap diisi ke form. Template form YAML (.yml) dikembalikan dengan
- *   is_form=true dan body kosong: SB Git belum merender form YAML ala
- *   GitHub (jujur di UI, bukan disembunyikan).
+ *   is_form=true + struktur `form` yang sudah diurai
+ *   (backend/src/issue-form-parse.ts — subset GitHub: markdown, input,
+ *   textarea, dropdown, checkboxes, required, placeholder, options,
+ *   multiple); `body` tetap kosong karena form dirender dari `form`,
+ *   bukan dari teks.
  *
  * Fungsi parse diekspor supaya bisa diuji murni tanpa DB/git
  * (backend/tests/templates.test.ts).
@@ -29,6 +32,7 @@ import type { FastifyInstance } from "fastify";
 import {
   badRequest, listTreeFiles, repoBarePath, requireRepoRead, showFile,
 } from "../collab-shared";
+import { parseIssueFormYaml, type IssueForm } from "../issue-form-parse";
 
 export interface RepoTemplate {
   name: string;
@@ -40,8 +44,16 @@ export interface RepoTemplate {
   path: string;
   /** Isi template TANPA front matter — siap masuk ke badan issue/PR. */
   body: string;
-  /** true untuk issue form YAML (.yml) — belum dirender sebagai form. */
+  /** true untuk issue form YAML (.yml) — dirender sebagai form dari `form`. */
   is_form: boolean;
+  /**
+   * Struktur form yang sudah diurai (hanya bila is_form). `undefined`
+   * bila YAML bukan map / tidak bisa diurai — UI lalu jatuh kembali ke
+   * form issue kosong (bukan menebak isi form).
+   */
+  form?: IssueForm;
+  /** Masalah parse yang membuat sebagian field dilewati (bila ada). */
+  form_errors?: string[];
 }
 
 function stripQuotes(v: string): string {
@@ -134,19 +146,41 @@ function yamlScalar(content: string, key: string): string {
   return m ? stripQuotes(m[1]) : "";
 }
 
-/** Urai issue form YAML (.yml) — hanya name + description yang dibaca. */
+/**
+ * Urai issue form YAML (.yml) — name, description, title, labels,
+ * assignees (top-level) + struktur `body` sebagai form
+ * (backend/src/issue-form-parse.ts). Bila YAML bukan map / tidak bisa
+ * diurai, kembalikan entri form tanpa `form` (UI jatuh ke form kosong)
+ * — lebih jujur daripada menebak.
+ */
 export function parseYamlFormTemplate(content: string, path: string): RepoTemplate {
   const base = path.split("/").pop() || path;
   const fallbackName = base.replace(/\.ya?ml$/i, "");
+  const { form, errors } = parseIssueFormYaml(content);
+  if (!form) {
+    return {
+      name: yamlScalar(content, "name") || fallbackName,
+      about: yamlScalar(content, "description") || "",
+      title: "",
+      labels: [],
+      assignees: [],
+      path,
+      body: "",
+      is_form: true,
+      form_errors: errors,
+    };
+  }
   return {
-    name: yamlScalar(content, "name") || fallbackName,
-    about: yamlScalar(content, "description") || "",
-    title: "",
-    labels: [],
-    assignees: [],
+    name: form.name || fallbackName,
+    about: form.description,
+    title: form.title,
+    labels: form.labels,
+    assignees: form.assignees,
     path,
     body: "",
     is_form: true,
+    form,
+    ...(errors.length ? { form_errors: errors } : {}),
   };
 }
 

@@ -6,26 +6,45 @@
  * IDENTIK dengan REST. Tidak ada jalur baca/tulis baru di luar itu.
  */
 import { GraphQLError } from "graphql";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
 import {
   pool,
   git,
+  gitOk,
   showFile,
   listTreeFiles,
   repoBarePath,
   refSha,
+  refExists,
   resolveRepo,
   roleFor,
   ROLE_RANK,
   optionalAuth,
   nextNumber,
   subscribe,
+  notify,
   notifyRepoWatchers,
   notifyMentions,
   logActivity,
   dispatchWebhooks,
+  authorEmailForUser,
   type AuthUser,
   type RepoRow,
 } from "../collab-shared";
+import { createBareRepo, deleteBareRepo, initialCommit } from "../git";
+import { isValidRepoName } from "../util";
+import {
+  REACTION_CONTENTS,
+  isValidReactionContent,
+  isValidReactionSubjectType,
+  subjectBelongsToRepo,
+  type ReactionSubjectType as RestReactionSubjectType,
+} from "../routes/reactions";
+import { mergeBlockers } from "../routes/prs";
+import { closeIssuesFromMessage } from "../routes/issues";
+import { triggerPullRequestRuns, triggerPushRuns, type TriggerRepo } from "../actions-trigger";
 import type { FastifyRequest } from "fastify";
 
 export interface GqlContext {
@@ -103,6 +122,96 @@ async function loadRepoOrThrow(owner: string, name: string, viewer: AuthUser | n
   const repo = await loadRepoVisible(owner, name, viewer);
   if (!repo) throw repoNotFound(owner, name);
   return repo;
+}
+
+/**
+ * Peran minimal ala REST requireRepoRole (tapi sebagai GraphQLError,
+ * dan repo privat tanpa peran apa pun sudah ditolak loadRepoOrThrow
+ * sebagai "not found" — sama seperti REST: 404, bukan 403, supaya
+ * keberadaan repo privat tidak bocor).
+ */
+async function requireRole(viewer: AuthUser, repo: RepoRow, minRole: string): Promise<void> {
+  const role = await roleFor(viewer.id, repo);
+  if (!role || ROLE_RANK[role] < ROLE_RANK[minRole]) {
+    throw new GraphQLError(`requires ${minRole} access on ${repo.owner_name}/${repo.name}`);
+  }
+}
+
+async function loadIssueOrThrow(repo: RepoRow, number: number): Promise<Record<string, unknown>> {
+  const { rows } = await pool.query("SELECT * FROM issues WHERE repo_id=$1 AND number=$2", [repo.id, number]);
+  if (!rows.length) throw new GraphQLError(`Issue not found: #${number}`);
+  return rows[0];
+}
+
+async function loadPrOrThrow(repo: RepoRow, number: number): Promise<Record<string, unknown>> {
+  const { rows } = await pool.query("SELECT * FROM prs WHERE repo_id=$1 AND number=$2", [repo.id, number]);
+  if (!rows.length) throw new GraphQLError(`Pull request not found: #${number}`);
+  return rows[0];
+}
+
+function triggerRepoOf(repo: RepoRow): TriggerRepo {
+  return { id: repo.id, owner: repo.owner_name, name: repo.name, isOrg: !!repo.org_id, defaultBranch: repo.default_branch };
+}
+
+/** Clone sementara bare repo (cerminan withTempClone di routes/prs.ts). */
+async function withTempClone<T>(barePath: string, fn: (dir: string) => Promise<T>): Promise<T> {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "sbgit-gql-pr-"));
+  try {
+    await git(["clone", "--quiet", barePath, dir]);
+    return await fn(dir);
+  } finally {
+    await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/** Pemetaan enum GraphQL ReactionSubjectType -> string REST reactions.ts. */
+const REACTION_SUBJECT_MAP: Record<string, RestReactionSubjectType> = {
+  ISSUE: "issue",
+  ISSUE_COMMENT: "issue_comment",
+  PULL_REQUEST: "pr",
+  PR_COMMENT: "pr_comment",
+  DISCUSSION: "discussion",
+  DISCUSSION_COMMENT: "discussion_comment",
+};
+
+/** Ringkasan reaksi ala REST GET /reactions (dipakai add/removeReaction). */
+async function reactionSummary(
+  subjectType: RestReactionSubjectType,
+  subjectId: string,
+  viewerId: string,
+): Promise<Record<string, unknown>> {
+  const { rows } = await pool.query(
+    `SELECT content, user_id, count(*)::int AS c FROM reactions
+      WHERE subject_type=$1 AND subject_id=$2 GROUP BY content, user_id`,
+    [subjectType, subjectId],
+  );
+  const countsMap = new Map<string, number>();
+  const mine: string[] = [];
+  let total = 0;
+  for (const r of rows) {
+    countsMap.set(r.content as string, (countsMap.get(r.content as string) || 0) + (r.c as number));
+    total += r.c as number;
+    if (r.user_id === viewerId && !mine.includes(r.content as string)) mine.push(r.content as string);
+  }
+  const gqlSubject = Object.keys(REACTION_SUBJECT_MAP).find((k) => REACTION_SUBJECT_MAP[k] === subjectType) || subjectType;
+  return {
+    subjectType: gqlSubject,
+    subjectId,
+    counts: [...countsMap.entries()].map(([content, count]) => ({ content, count })),
+    total,
+    mine,
+  };
+}
+
+/** Terapkan label (nama) ke issue — hanya label yang sudah ada di repo. */
+async function setIssueLabels(repo: RepoRow, issueId: string, names: string[]): Promise<void> {
+  await pool.query("DELETE FROM issue_labels WHERE issue_id=$1", [issueId]);
+  for (const name of names) {
+    const l = await pool.query("SELECT id FROM labels WHERE repo_id=$1 AND name=$2", [repo.id, name]);
+    if (l.rows.length) {
+      await pool.query("INSERT INTO issue_labels (issue_id, label_id) VALUES ($1,$2) ON CONFLICT DO NOTHING", [issueId, l.rows[0].id]);
+    }
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -679,5 +788,303 @@ export const rootValue: Record<string, unknown> = {
     const repo = await loadRepoOrThrow(args.input.owner, args.input.repository, ctx.viewer);
     await pool.query("DELETE FROM stars WHERE user_id=$1 AND repo_id=$2", [ctx.viewer.id, repo.id]);
     return { repository: repoObj(repo, ctx.viewer), starred: false };
+  },
+
+  /* ---- N-13: mutasi tambahan (paritas GitHub) ---- */
+
+  createPullRequest: async (args: { input: { owner: string; repository: string; base: string; head: string; title: string; body?: string; draft?: boolean } }, ctx: GqlContext) => {
+    if (!ctx.viewer) throw unauthenticated();
+    const input = args.input;
+    if (!input.title || !input.title.trim()) throw new GraphQLError("title is required");
+    if (!input.base || !input.head) throw new GraphQLError("base and head are required");
+    if (input.base === input.head) throw new GraphQLError("base and head must differ");
+    const repo = await loadRepoOrThrow(input.owner, input.repository, ctx.viewer);
+    const repoRef: RepoRef = { owner_name: repo.owner_name || "", name: repo.name, id: repo.id };
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
+    if (!(await refExists(bare, `refs/heads/${input.base}`))) throw new GraphQLError(`base branch not found: ${input.base}`);
+    if (!(await refExists(bare, `refs/heads/${input.head}`))) throw new GraphQLError(`head branch not found: ${input.head}`);
+    const headSha = await refSha(bare, `refs/heads/${input.head}`);
+    const baseSha = await refSha(bare, `refs/heads/${input.base}`);
+    const n = await nextNumber("prs", repo.id);
+    const { rows } = await pool.query(
+      `INSERT INTO prs (repo_id, number, title, body, draft, base_branch, head_branch, head_sha, base_sha, author_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+      [repo.id, n, input.title.trim(), input.body || "", !!input.draft, input.base, input.head, headSha, baseSha, ctx.viewer.id],
+    );
+    const pr = rows[0];
+    await subscribe(ctx.viewer.id, repo.id, "author");
+    await notifyMentions(input.body || "", repo, ctx.viewer.id, prUrl(repoRef, n), "pr", n, `Mentioned in PR #${n}: ${pr.title}`);
+    await notifyRepoWatchers(repo, ctx.viewer.id, {
+      type: "pr", reason: "new_pr",
+      title: `New pull request #${n}: ${pr.title}`,
+      url: prUrl(repoRef, n), refType: "pr", refNumber: n,
+    });
+    await logActivity(repo.id, ctx.viewer.id, "pr_opened", `PR #${n}: ${pr.title}`, { number: n });
+    await dispatchWebhooks(repo.id, "pull_request", {
+      action: "opened",
+      pull_request: { id: pr.id, number: n, title: pr.title, body: pr.body, state: "open" },
+      repository: `${repo.owner_name}/${repo.name}`,
+    });
+    await triggerPullRequestRuns({ repo: triggerRepoOf(repo), number: n, baseBranch: input.base, headBranch: input.head, headSha: headSha || "", action: "opened", actorId: ctx.viewer.id }).catch(() => undefined);
+    return { pullRequest: prObj(repoRef, pr) };
+  },
+
+  mergePullRequest: async (args: { input: { owner: string; repository: string; number: number; method?: string; message?: string } }, ctx: GqlContext) => {
+    if (!ctx.viewer) throw unauthenticated();
+    const input = args.input;
+    const method = (input.method || "MERGE").toLowerCase();
+    if (!["merge", "squash", "rebase"].includes(method)) throw new GraphQLError("method must be MERGE, SQUASH or REBASE");
+    const repo = await loadRepoOrThrow(input.owner, input.repository, ctx.viewer);
+    await requireRole(ctx.viewer, repo, "Write");
+    const repoRef: RepoRef = { owner_name: repo.owner_name || "", name: repo.name, id: repo.id };
+    const pr = await loadPrOrThrow(repo, input.number);
+    if (pr.state !== "open") throw new GraphQLError(`pull request is ${pr.state}, not open`);
+    if (pr.draft) throw new GraphQLError("draft pull requests cannot be merged");
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
+    const headSha = await refSha(bare, `refs/heads/${pr.head_branch as string}`);
+    const blockers = await mergeBlockers(repo, pr as unknown as Parameters<typeof mergeBlockers>[1], headSha);
+    if (blockers.length) throw new GraphQLError(`merge blocked: ${blockers.join("; ")}`);
+    const authorEmail = await authorEmailForUser(ctx.viewer);
+    const baseShaBefore = await refSha(bare, `refs/heads/${pr.base_branch as string}`);
+    let mergedSha: string;
+    let mergedMessages = "";
+    try {
+      mergedSha = await withTempClone(bare, async (dir) => {
+        const g = (a: string[], inp?: string) => git(a, dir, inp ? { input: inp } : {});
+        await g(["config", "user.name", ctx.viewer!.username]);
+        await g(["config", "user.email", authorEmail]);
+        await g(["checkout", pr.base_branch as string]);
+        await g(["pull", "--quiet", "origin", pr.base_branch as string]).catch(() => undefined);
+        if (method === "merge") {
+          await g(["merge", "--no-ff", "-m", input.message || `Merge pull request #${pr.number} from ${pr.head_branch}`, `origin/${pr.head_branch}`]);
+        } else if (method === "squash") {
+          await g(["merge", "--squash", `origin/${pr.head_branch}`]);
+          await g(["commit", "-m", input.message || `${pr.title} (#${pr.number})`]);
+        } else {
+          await g(["checkout", pr.head_branch as string]);
+          await g(["rebase", pr.base_branch as string]);
+          await g(["checkout", pr.base_branch as string]);
+          await g(["merge", "--ff-only", pr.head_branch as string]);
+        }
+        const { stdout: logOut } = await g(["log", "--format=%B%x1e", `origin/${pr.base_branch}..HEAD`]);
+        mergedMessages = logOut;
+        await g(["push", "--quiet", "origin", `${pr.base_branch}:${pr.base_branch}`]);
+        const { stdout } = await g(["rev-parse", "HEAD"]);
+        return stdout.trim();
+      });
+    } catch (err) {
+      throw new GraphQLError(`merge failed: ${(err as Error).message}`);
+    }
+    const { rows: upd } = await pool.query(
+      "UPDATE prs SET state='merged', merged_at=now(), merged_by=$2, head_sha=$3, updated_at=now() WHERE id=$1 RETURNING *",
+      [pr.id, ctx.viewer.id, mergedSha],
+    );
+    const closedIssues = await closeIssuesFromMessage(repo, `${pr.body}\n${mergedMessages}`, ctx.viewer.id);
+    if (pr.author_id !== ctx.viewer.id) {
+      await notify({ userId: pr.author_id as string, repoId: repo.id, type: "pr", reason: "merged", title: `PR #${pr.number} merged: ${pr.title}`, url: prUrl(repoRef, pr.number as number), actorId: ctx.viewer.id, refType: "pr", refNumber: pr.number as number });
+    }
+    await logActivity(repo.id, ctx.viewer.id, "pr_merged", `PR #${pr.number} merged (${method})`, { number: pr.number, method, sha: mergedSha });
+    await dispatchWebhooks(repo.id, "pull_request", { action: "closed", merged: true, pull_request: { id: pr.id, number: pr.number, title: pr.title, state: "merged" }, repository: `${repo.owner_name}/${repo.name}` });
+    await triggerPushRuns({ repo: triggerRepoOf(repo), ref: `refs/heads/${pr.base_branch}`, oldSha: baseShaBefore || "0000000000000000000000000000000000000000", newSha: mergedSha, actorId: ctx.viewer.id }).catch(() => undefined);
+    return { pullRequest: prObj(repoRef, upd[0]), merged: true, sha: mergedSha, closedIssues };
+  },
+
+  closePullRequest: async (args: { input: { owner: string; repository: string; number: number } }, ctx: GqlContext) => {
+    if (!ctx.viewer) throw unauthenticated();
+    const input = args.input;
+    const repo = await loadRepoOrThrow(input.owner, input.repository, ctx.viewer);
+    await requireRole(ctx.viewer, repo, "Triage");
+    const repoRef: RepoRef = { owner_name: repo.owner_name || "", name: repo.name, id: repo.id };
+    const pr = await loadPrOrThrow(repo, input.number);
+    if (pr.state !== "open") throw new GraphQLError(`pull request is ${pr.state}, not open`);
+    const { rows: upd } = await pool.query(
+      "UPDATE prs SET state='closed', closed_at=now(), updated_at=now() WHERE id=$1 RETURNING *",
+      [pr.id],
+    );
+    await logActivity(repo.id, ctx.viewer.id, "pr_closed", `PR #${upd[0].number} closed`, { number: upd[0].number });
+    return { pullRequest: prObj(repoRef, upd[0]) };
+  },
+
+  createRepository: async (args: { input: { name: string; description?: string; visibility?: string; initReadme?: boolean } }, ctx: GqlContext) => {
+    if (!ctx.viewer) throw unauthenticated();
+    const input = args.input;
+    const name = (input.name || "").trim();
+    if (!isValidRepoName(name)) throw new GraphQLError("Invalid repo name: 1–100 characters; no / \\ ? # %, no .., no leading or trailing spaces");
+    const visibility = input.visibility === "PRIVATE" ? "private" : "public";
+    const dup = await pool.query(
+      "SELECT 1 FROM repos WHERE owner_id=$1 AND org_id IS NULL AND lower(name)=lower($2)",
+      [ctx.viewer.id, name],
+    );
+    if (dup.rows.length) throw new GraphQLError("A repository with this name already exists");
+    const barePath = await createBareRepo(ctx.viewer.username, name);
+    try {
+      const { rows } = await pool.query(
+        `INSERT INTO repos (owner_id, name, description, website, visibility)
+         VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+        [ctx.viewer.id, name, input.description || null, null, visibility],
+      );
+      const repoRow = { ...rows[0], owner_name: ctx.viewer.username } as RepoRow;
+      if (input.initReadme) {
+        const email = await authorEmailForUser(ctx.viewer);
+        await initialCommit(barePath, [{ path: "README.md", content: `# ${name}\n\n${input.description || ""}\n`, mode: "create" }], ctx.viewer.username, email);
+      }
+      await logActivity(repoRow.id, ctx.viewer.id, "repo_created", `Repository ${name} created`, { name });
+      return { repository: repoObj(repoRow, ctx.viewer) };
+    } catch (err) {
+      await deleteBareRepo(ctx.viewer.username, name).catch(() => undefined);
+      throw err;
+    }
+  },
+
+  updateIssue: async (args: { input: { owner: string; repository: string; number: number; title?: string; body?: string; state?: string; labels?: string[]; assignee?: string | null; milestoneNumber?: number | null } }, ctx: GqlContext) => {
+    if (!ctx.viewer) throw unauthenticated();
+    const input = args.input;
+    const repo = await loadRepoOrThrow(input.owner, input.repository, ctx.viewer);
+    await requireRole(ctx.viewer, repo, "Triage");
+    const repoRef: RepoRef = { owner_name: repo.owner_name || "", name: repo.name, id: repo.id };
+    const issue = await loadIssueOrThrow(repo, input.number);
+    const sets: string[] = ["updated_at=now()"];
+    const params: unknown[] = [issue.id];
+    const pushSet = (sql: string, val: unknown) => { params.push(val); sets.push(sql.replace("?", `$${params.length}`)); };
+    if (input.title !== undefined) pushSet("title=?", input.title);
+    if (input.body !== undefined) pushSet("body=?", input.body);
+    if (input.state !== undefined) {
+      const st = input.state === "OPEN" ? "open" : "closed";
+      pushSet("state=?", st);
+      if (st === "closed") sets.push("closed_at=now()");
+      else sets.push("closed_at=NULL");
+    }
+    let assigneeId: string | null | undefined;
+    if (input.assignee !== undefined) {
+      if (input.assignee === null || input.assignee === "") assigneeId = null;
+      else {
+        const u = await pool.query("SELECT id FROM users WHERE lower(username)=lower($1)", [input.assignee]);
+        if (!u.rows.length) throw new GraphQLError(`unknown user: ${input.assignee}`);
+        assigneeId = u.rows[0].id;
+      }
+      pushSet("assignee_id=?", assigneeId);
+    }
+    if (input.milestoneNumber !== undefined) {
+      if (input.milestoneNumber === null) pushSet("milestone_id=?", null);
+      else {
+        const m = await pool.query("SELECT id FROM milestones WHERE repo_id=$1 AND number=$2", [repo.id, input.milestoneNumber]);
+        if (!m.rows.length) throw new GraphQLError(`milestone not found: #${input.milestoneNumber}`);
+        pushSet("milestone_id=?", m.rows[0].id);
+      }
+    }
+    const { rows: upd } = await pool.query(
+      `UPDATE issues SET ${sets.join(", ")} WHERE id=$1 RETURNING *`,
+      params,
+    );
+    if (Array.isArray(input.labels)) await setIssueLabels(repo, issue.id as string, input.labels);
+    if (assigneeId && assigneeId !== issue.assignee_id) {
+      await subscribe(assigneeId, repo.id, "assign");
+      await notify({ userId: assigneeId, repoId: repo.id, type: "issue", reason: "assign", title: `Assigned: ${upd[0].title} (#${upd[0].number})`, url: issueUrl(repoRef, upd[0].number as number), actorId: ctx.viewer.id, refType: "issue", refNumber: upd[0].number as number });
+    }
+    if (input.state === "CLOSED" && issue.state !== "closed") {
+      await logActivity(repo.id, ctx.viewer.id, "issue_closed", `Issue #${upd[0].number} closed`, { number: upd[0].number });
+    }
+    return { issue: issueObj(repoRef, upd[0]) };
+  },
+
+  addReaction: async (args: { input: { owner: string; repository: string; subjectType: string; subjectId: string; content: string } }, ctx: GqlContext) => {
+    if (!ctx.viewer) throw unauthenticated();
+    const input = args.input;
+    const repo = await loadRepoOrThrow(input.owner, input.repository, ctx.viewer);
+    const subjectType = REACTION_SUBJECT_MAP[input.subjectType];
+    if (!subjectType || !isValidReactionSubjectType(subjectType)) throw new GraphQLError("subjectType must be ISSUE, ISSUE_COMMENT, PULL_REQUEST, PR_COMMENT, DISCUSSION or DISCUSSION_COMMENT");
+    if (!isValidReactionContent(input.content)) throw new GraphQLError(`content must be one of ${REACTION_CONTENTS.join(", ")}`);
+    if (!(await subjectBelongsToRepo(repo, subjectType, input.subjectId))) throw new GraphQLError("subject not found");
+    await pool.query(
+      "INSERT INTO reactions (repo_id, subject_type, subject_id, user_id, content) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+      [repo.id, subjectType, input.subjectId, ctx.viewer.id, input.content],
+    );
+    return { reaction: await reactionSummary(subjectType, input.subjectId, ctx.viewer.id), reacted: true };
+  },
+
+  removeReaction: async (args: { input: { owner: string; repository: string; subjectType: string; subjectId: string; content: string } }, ctx: GqlContext) => {
+    if (!ctx.viewer) throw unauthenticated();
+    const input = args.input;
+    const repo = await loadRepoOrThrow(input.owner, input.repository, ctx.viewer);
+    const subjectType = REACTION_SUBJECT_MAP[input.subjectType];
+    if (!subjectType || !isValidReactionSubjectType(subjectType)) throw new GraphQLError("subjectType must be ISSUE, ISSUE_COMMENT, PULL_REQUEST, PR_COMMENT, DISCUSSION or DISCUSSION_COMMENT");
+    if (!isValidReactionContent(input.content)) throw new GraphQLError(`content must be one of ${REACTION_CONTENTS.join(", ")}`);
+    if (!(await subjectBelongsToRepo(repo, subjectType, input.subjectId))) throw new GraphQLError("subject not found");
+    await pool.query(
+      "DELETE FROM reactions WHERE subject_type=$1 AND subject_id=$2 AND user_id=$3 AND content=$4",
+      [subjectType, input.subjectId, ctx.viewer.id, input.content],
+    );
+    return { reaction: await reactionSummary(subjectType, input.subjectId, ctx.viewer.id), reacted: false };
+  },
+
+  createRelease: async (args: { input: { owner: string; repository: string; tagName: string; name?: string; body?: string; draft?: boolean; prerelease?: boolean; targetCommitish?: string } }, ctx: GqlContext) => {
+    if (!ctx.viewer) throw unauthenticated();
+    const input = args.input;
+    if (!input.tagName) throw new GraphQLError("tagName is required");
+    if (!/^[A-Za-z0-9._/-]+$/.test(input.tagName)) throw new GraphQLError("invalid tagName");
+    const repo = await loadRepoOrThrow(input.owner, input.repository, ctx.viewer);
+    await requireRole(ctx.viewer, repo, "Write");
+    const repoRef: RepoRef = { owner_name: repo.owner_name || "", name: repo.name, id: repo.id };
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
+    const target = input.targetCommitish || repo.default_branch;
+    const targetRef = target.startsWith("refs/") ? target : `refs/heads/${target}`;
+    if (!(await gitOk(["rev-parse", "--verify", "--quiet", targetRef], bare))) {
+      throw new GraphQLError(`target not found: ${target}`);
+    }
+    const tagRef = `refs/tags/${input.tagName}`;
+    if (!(await gitOk(["rev-parse", "--verify", "--quiet", tagRef], bare))) {
+      await git(["tag", input.tagName, targetRef], bare);
+    }
+    try {
+      const { rows } = await pool.query(
+        `INSERT INTO releases (repo_id, tag_name, name, body, draft, prerelease, author_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+        [repo.id, input.tagName, input.name || input.tagName, input.body || "", !!input.draft, !!input.prerelease, ctx.viewer.id],
+      );
+      await logActivity(repo.id, ctx.viewer.id, "release_created", `Release ${input.tagName} created`, { tag: input.tagName });
+      await dispatchWebhooks(repo.id, "release", { action: "published", release: rows[0], repository: `${repo.owner_name}/${repo.name}` });
+      return { release: releaseObj(repoRef, rows[0]) };
+    } catch (err) {
+      if ((err as { code?: string }).code === "23505") throw new GraphQLError(`release already exists for tag ${input.tagName}`);
+      throw err;
+    }
+  },
+
+  updateRepository: async (args: { input: { owner: string; repository: string; description?: string; visibility?: string; defaultBranch?: string } }, ctx: GqlContext) => {
+    if (!ctx.viewer) throw unauthenticated();
+    const input = args.input;
+    const repo = await loadRepoOrThrow(input.owner, input.repository, ctx.viewer);
+    await requireRole(ctx.viewer, repo, "Admin");
+    if (input.defaultBranch) {
+      const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
+      if (!(await refExists(bare, `refs/heads/${input.defaultBranch}`))) {
+        throw new GraphQLError(`Branch does not exist: ${input.defaultBranch}`);
+      }
+      await git(["symbolic-ref", "HEAD", `refs/heads/${input.defaultBranch}`], bare);
+    }
+    const { rows } = await pool.query(
+      `UPDATE repos SET description = COALESCE($2, description),
+         visibility = COALESCE($3, visibility),
+         default_branch = COALESCE($4, default_branch),
+         updated_at = NOW() WHERE id=$1 RETURNING *`,
+      [repo.id, input.description ?? null, input.visibility === "PRIVATE" ? "private" : input.visibility === "PUBLIC" ? "public" : null, input.defaultBranch ?? null],
+    );
+    const updated = { ...rows[0], owner_name: repo.owner_name } as RepoRow;
+    await logActivity(repo.id, ctx.viewer.id, "repo_updated", `Repository ${repo.name} updated`, {});
+    return { repository: repoObj(updated, ctx.viewer) };
+  },
+
+  deleteBranch: async (args: { input: { owner: string; repository: string; name: string } }, ctx: GqlContext) => {
+    if (!ctx.viewer) throw unauthenticated();
+    const input = args.input;
+    const repo = await loadRepoOrThrow(input.owner, input.repository, ctx.viewer);
+    await requireRole(ctx.viewer, repo, "Write");
+    if (input.name === repo.default_branch) throw new GraphQLError("Cannot delete the default branch");
+    const bare = repoBarePath(repo.owner_name, repo.name, !!repo.org_id);
+    const exists = await gitOk(["show-ref", "--verify", "--quiet", `refs/heads/${input.name}`], bare);
+    if (!exists) throw new GraphQLError(`Branch not found: ${input.name}`);
+    await git(["update-ref", "-d", `refs/heads/${input.name}`], bare);
+    await logActivity(repo.id, ctx.viewer.id, "branch_deleted", `Branch ${input.name} deleted`, { branch: input.name });
+    return { deleted: true };
   },
 };

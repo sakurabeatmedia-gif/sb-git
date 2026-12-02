@@ -4,6 +4,11 @@ Paritas dengan GitHub GraphQL API (`api.github.com/graphql`), irisan inti —
 ronde 6, P2-C (Tim SB Git Lanjutan). Endpoint dan auth-nya mengikuti REST
 SB Git; tidak ada dependensi auth baru.
 
+Mutation N-13 (Tim SB Git Parity, 2026-12-03): 10 mutation baru di samping
+5 yang lama — `createPullRequest`, `mergePullRequest`, `closePullRequest`,
+`createRepository`, `updateIssue`, `addReaction`/`removeReaction`,
+`createRelease`, `updateRepository`, `deleteBranch` (total 15).
+
 ## Endpoint
 
 | | |
@@ -26,10 +31,19 @@ publik tetap bisa dibaca; repo privat tidak terlihat sama sekali.
   dibedakan (seperti GitHub; tidak ada oracle keberadaan repo privat).
 - `search` tidak pernah mengembalikan repo privat / issue di repo privat
   yang tidak berhak dilihat pemanggil.
-- Mutasi butuh login. `closeIssue` butuh peran Triage ke atas (sama
-  seperti `PATCH /issues/:n` di REST). `createIssue`/`addIssueComment`
-  boleh dilakukan siapa pun yang login dan bisa membaca repo (sama
-  seperti REST `requireRepoInteract`).
+- Mutasi butuh login. Peran minimalnya sama dengan REST:
+  - `createIssue`/`addIssueComment`/`createPullRequest`/`addReaction`/
+    `removeReaction` — siapa pun yang login dan bisa membaca repo (seperti
+    REST `requireRepoInteract`).
+  - `closeIssue`/`closePullRequest`/`updateIssue` — Triage ke atas (seperti
+    REST `PATCH /issues/:n` / `POST /pulls/:n/close`).
+  - `mergePullRequest`/`createRelease`/`deleteBranch` — Write ke atas
+    (seperti REST merge/release/hapus branch).
+  - `updateRepository` — Admin (seperti REST `PATCH /repos/:owner/:repo`).
+  - `createRepository` — login saja (repo baru milik viewer).
+- `mergePullRequest` memakai merge git asli (merge/squash/rebase),
+  menegakkan branch protection yang sama seperti REST (review yang
+  disyaratkan, status check) dan menutup issue `Fixes #n` dari badan PR.
 - Email pengguna tidak pernah muncul di respons GraphQL (hanya `login`).
 
 ## Skema (ringkas)
@@ -50,8 +64,31 @@ type Mutation {
   closeIssue(input: CloseIssueInput!): CloseIssuePayload
   addStar(input: StarInput!): StarPayload
   removeStar(input: StarInput!): StarPayload
+  createPullRequest(input: CreatePullRequestInput!): CreatePullRequestPayload
+  mergePullRequest(input: MergePullRequestInput!): MergePullRequestPayload
+  closePullRequest(input: ClosePullRequestInput!): ClosePullRequestPayload
+  createRepository(input: CreateRepositoryInput!): CreateRepositoryPayload
+  updateIssue(input: UpdateIssueInput!): UpdateIssuePayload
+  addReaction(input: AddReactionInput!): ReactionPayload
+  removeReaction(input: RemoveReactionInput!): ReactionPayload
+  createRelease(input: CreateReleaseInput!): CreateReleasePayload
+  updateRepository(input: UpdateRepositoryInput!): UpdateRepositoryPayload
+  deleteBranch(input: DeleteBranchInput!): DeleteBranchPayload
 }
 ```
+
+`updateIssue` mengubah judul/body/state/label (diganti seluruhnya)/
+assignee (string kosong atau `null` = lepas)/milestone (nomor milestone;
+`null` = lepas). `addReaction`/`removeReaction` memakai
+`subjectType` (`ISSUE`, `ISSUE_COMMENT`, `PULL_REQUEST`, `PR_COMMENT`,
+`DISCUSSION`, `DISCUSSION_COMMENT`), `subjectId` (UUID seperti REST),
+dan `content` salah satu dari 8 GitHub (`+1`, `-1`, `laugh`, `hooray`,
+`confused`, `heart`, `rocket`, `eyes`); `addReaction` yang diulang
+tidak mendobel (seperti toggle REST). `mergePullRequest` memakai
+`method` (`MERGE`, `SQUASH`, `REBASE`; default `MERGE`) dan mengembalikan
+`merged`, `sha` merge commit, dan `closedIssues` (nomor issue yang
+tertutup lewat `Fixes #n`). `createRelease` membuat tag git bila belum
+ada (seperti REST). `deleteBranch` menolak menghapus default branch.
 
 `Repository` menyediakan: `nameWithOwner`, `owner`, `description`,
 `visibility`/`isPrivate`, `defaultBranchRef { name target { oid message
@@ -147,7 +184,50 @@ mutation {
 }
 ```
 
-### Introspeksi
+### Buat PR + merge + reaksi + release (butuh token)
+
+```graphql
+mutation {
+  createPullRequest(input: { owner: "octocat", repository: "hello-world", base: "main", head: "feat-x", title: "Fitur x" }) {
+    pullRequest { number title state }
+  }
+}
+```
+
+```graphql
+mutation {
+  mergePullRequest(input: { owner: "octocat", repository: "hello-world", number: 1, method: SQUASH }) {
+    merged
+    sha
+    pullRequest { state merged }
+  }
+}
+```
+
+```graphql
+mutation {
+  updateIssue(input: { owner: "octocat", repository: "hello-world", number: 1, state: CLOSED, labels: ["bug"], assignee: "octocat" }) {
+    issue { number title state }
+  }
+}
+```
+
+```graphql
+mutation {
+  addReaction(input: { owner: "octocat", repository: "hello-world", subjectType: ISSUE, subjectId: "<uuid-issue>", content: "+1" }) {
+    reacted
+    reaction { total counts { content count } mine }
+  }
+}
+```
+
+```graphql
+mutation {
+  createRelease(input: { owner: "octocat", repository: "hello-world", tagName: "v1.0.0", name: "Rilis 1" }) {
+    release { tagName name }
+  }
+}
+```
 
 ```graphql
 query {
@@ -162,10 +242,14 @@ query {
 ## Tes
 
 - `backend/tests/graphql.test.ts` — murni (tanpa DB): skema, introspeksi,
-  validasi contoh query, cursor.
+  validasi contoh query, cursor. Mencakup ke-15 mutation (5 lama + 10
+  baru, N-13).
 - `backend/tests/graphql-e2e.test.ts` — live (butuh Postgres + migrasi):
   viewer, repo publik/privat, README + `object()`, mutasi issue/komentar/
-  tutup/star, search, konsistensi dengan REST, explorer HTML.
+  tutup/star, search, konsistensi dengan REST, explorer HTML, plus
+  seksi 11 (N-13): tiap mutation baru dijalankan dan efeknya
+  diverifikasi lewat REST/git (PR merge mendaratkan file di `main`,
+  release membuat tag git, reaksi tercatat di REST, dsb.).
 
 Jalankan: `cd backend && npx tsx tests/graphql.test.ts`, lalu E2E dengan
 `DATABASE_URL=... ADMIN_JWT_SECRET=... npx tsx tests/graphql-e2e.test.ts`
@@ -176,8 +260,11 @@ Jalankan: `cd backend && npx tsx tests/graphql.test.ts`, lalu E2E dengan
 - `node(id:)` global (GitHub Node interface) belum ada.
 - Cursor pagination penuh ala GitHub (connection `edges`/`cursor` per
   node) belum ada — baru `nodes` + `pageInfo` dengan cursor offset.
-- Mutasi PR (`createPullRequest`, review, merge), release, dan
-  organisasi (`organization { ... }`) belum ada.
+- Mutasi review PR (`addPullRequestReview`, `submitPullRequestReview`),
+  `reopenIssue`/`reopenPullRequest`, dan organisasi
+  (`organization { ... }`) belum ada. `createPullRequest` GraphQL tidak
+  menjalankan auto-request review CODEOWNERS seperti REST (PR tetap
+  dibuat + notifikasi watcher jalan).
 - Subscriptions (live update) belum ada.
 - Field lanjutan GitHub belum ada: `projects`, `discussions`, `actions`
   (workflow runs), `checks`, `code search` (`type: CODE`), `repository`

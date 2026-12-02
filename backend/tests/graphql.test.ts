@@ -66,11 +66,38 @@ async function main() {
     `query { search(type: ISSUE, query: "bug", first: 10) { totalCount nodes { ... on Issue { number title } } } }`,
     `mutation { createIssue(input: { owner: "a", repository: "b", title: "x" }) { issue { number title } } }`,
     `mutation { addStar(input: { owner: "a", repository: "b" }) { starred repository { stargazerCount } } }`,
+    // N-13 — tiap mutation baru harus valid terhadap skema.
+    `mutation { createPullRequest(input: { owner: "a", repository: "b", base: "main", head: "feat", title: "x" }) { pullRequest { number title state } } }`,
+    `mutation { mergePullRequest(input: { owner: "a", repository: "b", number: 1, method: SQUASH }) { merged sha pullRequest { state } closedIssues } }`,
+    `mutation { closePullRequest(input: { owner: "a", repository: "b", number: 1 }) { pullRequest { number state } } }`,
+    `mutation { createRepository(input: { name: "baru", description: "d", visibility: PRIVATE, initReadme: true }) { repository { nameWithOwner visibility } } }`,
+    `mutation { updateIssue(input: { owner: "a", repository: "b", number: 1, title: "t2", state: CLOSED, labels: ["bug"], assignee: "octocat", milestoneNumber: 2 }) { issue { number title state } } }`,
+    `mutation { addReaction(input: { owner: "a", repository: "b", subjectType: ISSUE, subjectId: "00000000-0000-0000-0000-000000000000", content: "+1" }) { reacted reaction { total counts { content count } mine } } }`,
+    `mutation { removeReaction(input: { owner: "a", repository: "b", subjectType: ISSUE, subjectId: "00000000-0000-0000-0000-000000000000", content: "heart" }) { reacted reaction { total } } }`,
+    `mutation { createRelease(input: { owner: "a", repository: "b", tagName: "v1.0.0", name: "Rilis 1", prerelease: false }) { release { tagName name } } }`,
+    `mutation { updateRepository(input: { owner: "a", repository: "b", description: "baru", visibility: PRIVATE }) { repository { description visibility } } }`,
+    `mutation { deleteBranch(input: { owner: "a", repository: "b", name: "feat" }) { deleted } }`,
   ];
   samples.forEach((q, i) => {
     const errs = validateGql(q);
     check(`validasi: contoh query #${i + 1} valid`, errs.length === 0, errs.join("; "));
   });
+
+  // 4b — introspeksi: tipe + enum mutation baru ada.
+  const mutFields = await graphql({
+    schema,
+    source: '{ __type(name: "Mutation") { fields { name } } }',
+  });
+  const mutNames = ((mutFields.data as { __type: { fields: { name: string }[] } }).__type.fields || []).map((f) => f.name);
+  for (const f of ["createPullRequest", "mergePullRequest", "closePullRequest", "createRepository", "updateIssue", "addReaction", "removeReaction", "createRelease", "updateRepository", "deleteBranch"]) {
+    check(`introspeksi: Mutation.${f} ada`, mutNames.includes(f));
+  }
+  check("introspeksi: 15 mutation total (5 lama + 10 baru)", mutNames.length === 15, `ada ${mutNames.length}: ${mutNames.join(",")}`);
+  const typeNames = await graphql({ schema, source: "{ __schema { types { name } } }" });
+  const allTypes = ((typeNames.data as { __schema: { types: { name: string }[] } }).__schema.types || []).map((t) => t.name);
+  for (const t of ["MergeMethod", "ReactionSubjectType", "ReactionSummary", "ReactionCount", "CreatePullRequestPayload", "MergePullRequestPayload", "CreateRepositoryPayload", "UpdateIssuePayload", "ReactionPayload", "CreateReleasePayload", "UpdateRepositoryPayload", "DeleteBranchPayload"]) {
+    check(`introspeksi: tipe ${t} ada`, allTypes.includes(t));
+  }
 
   // 5 — query tidak valid ditolak (field tidak ada + argumen tidak ada).
   check("validasi: field tidak ada ditolak", validateGql(`{ repository(owner: "a", name: "b") { tidakAda } }`).length > 0);

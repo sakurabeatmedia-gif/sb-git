@@ -3,7 +3,16 @@ import { api, getStoredUser, goLogin, labelColor, labelName, listOf, unwrap, typ
 import { useApi } from '../lib/hooks';
 import { Badge, Button, Card, Empty, ErrorBox, Input, Loading, Markdown, PageTitle, Select, SignInPrompt, StateBadge, Textarea, timeAgo } from '../components/ui';
 import { Reactions } from '../components/Reactions';
+import { IssueForm, type IssueFormData } from '../components/IssueForm';
 import { navigate } from '../lib/router';
+
+/** Struktur form YAML dari GET /templates (lihat components/IssueForm.tsx). */
+function templateForm(t: RepoTemplate): IssueFormData | undefined {
+  return (t as unknown as { form?: IssueFormData }).form;
+}
+function templateFormErrors(t: RepoTemplate): string[] {
+  return (t as unknown as { form_errors?: string[] }).form_errors || [];
+}
 
 export function IssuesPage({ owner, repo }: { owner: string; repo: string }) {
   const [state, setState] = useState('open');
@@ -115,23 +124,41 @@ export function NewIssuePage({ owner, repo }: { owner: string; repo: string }) {
       navigate(`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${created.number}`);
     } catch (err) { setError(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); }
   }
+  // Submit dari issue form YAML: body sudah dirakit format GitHub oleh
+  // IssueForm; assignee REST hanya satu (ambil yang pertama dari form).
+  async function submitForm(args: { title: string; body: string; labels: string[]; assignees: string[] }) {
+    setBusy(true);
+    setError('');
+    try {
+      const r = await api<Record<string, unknown>>(`/api/v1/repos/${owner}/${repo}/issues`, { body: { title: args.title, body: args.body, labels: args.labels.length ? args.labels : undefined, assignee: args.assignees[0] || undefined } });
+      const created = unwrap<Issue>(r, 'issue');
+      if (!created?.number) throw new Error('Issue created, but the server did not return its number.');
+      navigate(`#/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${created.number}`);
+    } catch (err) { setError(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); }
+  }
   // Ada template tapi belum dipilih → halaman pilih template (ala GitHub).
   if (templates.length > 0 && chosen === null) {
     return (
       <div className="max-w-2xl">
         <PageTitle title="New issue" subtitle={`${owner}/${repo} — choose a template`} />
         <div className="space-y-2">
-          {templates.map((t) => (
+          {templates.map((t) => {
+            const form = templateForm(t);
+            const formErrors = templateFormErrors(t);
+            return (
             <Card key={t.path} className="flex items-start justify-between gap-3 px-4 py-3">
               <div className="min-w-0">
                 <p className="text-sm font-semibold">{t.name}</p>
                 {t.about && <p className="mt-0.5 text-xs text-[#7d8590]">{t.about}</p>}
-                {t.is_form && <p className="mt-0.5 text-xs text-[#7d8590]">Issue form (YAML) — not yet supported by SB Git.</p>}
+                {t.is_form && form && <p className="mt-0.5 text-xs text-[#7d8590]">Issue form (YAML) — {form.fields.length} field{form.fields.length === 1 ? '' : 's'}.</p>}
+                {t.is_form && !form && <p className="mt-0.5 text-xs text-[#f85149]">Issue form (YAML) — tidak bisa diurai, akan dibuka sebagai blank issue.</p>}
+                {formErrors.length > 0 && <p className="mt-0.5 text-xs text-[#d29922]">Sebagian field dilewati: {formErrors.join('; ')}</p>}
                 <p className="mt-0.5 text-xs text-[#7d8590]">{t.path}</p>
               </div>
-              <Button disabled={!!t.is_form} onClick={() => choose(t)}>Use template</Button>
+              <Button onClick={() => choose(t)}>Use template</Button>
             </Card>
-          ))}
+            );
+          })}
           {blankAllowed && (
             <Card className="flex items-start justify-between gap-3 px-4 py-3">
               <div>
@@ -143,6 +170,29 @@ export function NewIssuePage({ owner, repo }: { owner: string; repo: string }) {
           )}
           {!blankAllowed && <p className="text-xs text-[#7d8590]">Blank issues are disabled for this repository (see .github/ISSUE_TEMPLATE/config.yml).</p>}
         </div>
+      </div>
+    );
+  }
+  // Template form YAML yang berhasil diurai → render sebagai FORM ASLI
+  // (bukan textarea). Bila form tidak ada (YAML gagal diurai), jatuh ke
+  // form issue biasa di bawah.
+  const chosenTpl = chosen && chosen !== 'blank' ? chosen : null;
+  const chosenForm = chosenTpl && chosenTpl.is_form ? templateForm(chosenTpl) : undefined;
+  if (chosenForm && chosenTpl) {
+    return (
+      <div className="max-w-2xl">
+        <PageTitle title="New issue" subtitle={`${owner}/${repo}`} />
+        <Card className="p-5">
+          <p className="mb-3 text-sm text-[#7d8590]">
+            Using template: <span className="font-semibold text-[#e6edf3]">{chosenTpl.name}</span>
+            {chosenTpl.labels && chosenTpl.labels.length > 0 && <> · labels: {chosenTpl.labels.join(', ')}</>}
+            {' '}<button type="button" className="text-[#58a6ff] underline" onClick={changeTemplate}>Change template</button>
+          </p>
+          {templateFormErrors(chosenTpl).length > 0 && (
+            <p className="mb-3 text-xs text-[#d29922]">Sebagian field dilewati: {templateFormErrors(chosenTpl).join('; ')}</p>
+          )}
+          <IssueForm form={chosenForm} initialTitle={title} busy={busy} error={error} onSubmit={submitForm} />
+        </Card>
       </div>
     );
   }

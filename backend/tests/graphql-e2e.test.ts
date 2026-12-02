@@ -27,6 +27,10 @@
  *   8. addStar/removeStar + stargazerCount.
  *   9. GET /graphql: explorer HTML + ?query= jalan.
  *  10. Query tidak valid -> errors.
+ *  11. (N-13) Mutation baru: createRepository, updateRepository,
+ *      updateIssue, addReaction/removeReaction, createRelease,
+ *      createPullRequest, mergePullRequest, closePullRequest,
+ *      deleteBranch — efeknya diverifikasi lewat REST/git.
  */
 import { buildApp } from "../src/index";
 import { runMigrations } from "../src/migrate";
@@ -210,6 +214,207 @@ async function main() {
   // 10 — query tidak valid -> errors.
   const bad = await gql("{ repository(owner: \"a\", name: \"b\") { tidakAda } }");
   check("query tidak valid: ada errors", (bad.body.errors || []).length > 0, JSON.stringify(bad.body).slice(0, 200));
+
+  // 11 — N-13: mutation baru, efeknya diverifikasi lewat REST/git
+  // (bukan sekadar "200 OK"). Repo gql-pub dipakai ulang; issue #1
+  // dari seksi 4 masih ada (closed) dan dipakai updateIssue/reaksi.
+  const gqlCreated = await gql(
+    `mutation { createRepository(input: { name: "gql-created", description: "dibuat via GraphQL", initReadme: true }) { repository { nameWithOwner description visibility readme { text } } } }`,
+    token,
+  );
+  const createdRepo = (gqlCreated.body.data as { createRepository: { repository: Record<string, unknown> } }).createRepository?.repository;
+  check("createRepository: nameWithOwner + PUBLIC",
+    createdRepo?.nameWithOwner === `${USER}/gql-created` && createdRepo?.visibility === "PUBLIC",
+    JSON.stringify(gqlCreated.body).slice(0, 300));
+  check("createRepository: initReadme benar-benar commit README",
+    typeof (createdRepo?.readme as { text?: string })?.text === "string" && ((createdRepo?.readme as { text: string }).text.includes("# gql-created")),
+    JSON.stringify(gqlCreated.body).slice(0, 300));
+  const dupRepo = await gql(`mutation { createRepository(input: { name: "gql-created" }) { repository { name } } }`, token);
+  check("createRepository: nama duplikat ditolak", (dupRepo.body.errors || []).length > 0, JSON.stringify(dupRepo.body).slice(0, 200));
+  const badName = await gql(`mutation { createRepository(input: { name: "a/b" }) { repository { name } } }`, token);
+  check("createRepository: nama tidak valid ditolak", (badName.body.errors || []).length > 0);
+  const anonCreateRepo = await gql(`mutation { createRepository(input: { name: "anon-repo" }) { repository { name } } }`);
+  check("createRepository anon: error Authentication required",
+    (anonCreateRepo.body.errors || []).some((e) => e.message.includes("Authentication required")));
+
+  const updRepo = await gql(
+    `mutation { updateRepository(input: { owner: "${USER}", repository: "${PUB}", description: "diubah via GraphQL" }) { repository { nameWithOwner description } } }`,
+    token,
+  );
+  check("updateRepository: deskripsi berubah",
+    (updRepo.body.data as { updateRepository: { repository: { description: string } } }).updateRepository?.repository?.description === "diubah via GraphQL",
+    JSON.stringify(updRepo.body).slice(0, 300));
+  const restRepo = await rest("GET", `/api/v1/repos/${USER}/${PUB}`, token);
+  check("konsistensi REST: deskripsi repo ikut berubah",
+    ((restRepo.body as { repo?: { description?: string } }).repo?.description) === "diubah via GraphQL",
+    JSON.stringify(restRepo.body).slice(0, 300));
+  const updRepoAnon = await gql(`mutation { updateRepository(input: { owner: "${USER}", repository: "${PUB}", description: "x" }) { repository { name } } }`);
+  check("updateRepository anon: ditolak", (updRepoAnon.body.errors || []).length > 0);
+
+  // updateIssue: label + milestone disiapkan lewat REST.
+  const label = await rest("POST", `/api/v1/repos/${USER}/${PUB}/labels`, token, { name: "bug", color: "ff0000" });
+  check("setup: label bug dibuat", label.status === 201 || label.status === 200, `status=${label.status}`);
+  const ms = await rest("POST", `/api/v1/repos/${USER}/${PUB}/milestones`, token, { title: "M1" });
+  const msNumber = (ms.body as { milestone?: { number?: number; id?: string } }).milestone?.number;
+  check("setup: milestone M1 dibuat", typeof msNumber === "number", JSON.stringify(ms.body).slice(0, 200));
+  const updIssue = await gql(
+    `mutation { updateIssue(input: { owner: "${USER}", repository: "${PUB}", number: 1, title: "Bug GraphQL pertama (diubah)", state: OPEN, labels: ["bug"], assignee: "${USER}", milestoneNumber: ${msNumber} }) { issue { number title state assignee { login } labels { nodes { name } } } } }`,
+    token,
+  );
+  const updIssueData = (updIssue.body.data as { updateIssue: { issue: Record<string, unknown> } }).updateIssue?.issue;
+  check("updateIssue: title + state OPEN + assignee",
+    updIssueData?.title === "Bug GraphQL pertama (diubah)" && updIssueData?.state === "OPEN" &&
+    (updIssueData?.assignee as { login?: string })?.login === USER,
+    JSON.stringify(updIssue.body).slice(0, 400));
+  check("updateIssue: label bug menempel",
+    ((updIssueData?.labels as { nodes?: { name: string }[] })?.nodes || []).some((l) => l.name === "bug"),
+    JSON.stringify(updIssue.body).slice(0, 400));
+  const restIssueUpd = await rest("GET", `/api/v1/repos/${USER}/${PUB}/issues/1`, token);
+  const restIssueUpdBody = restIssueUpd.body as { issue?: { title?: string; state?: string; assignee?: string; milestone_id?: string; labels?: { name: string }[] } };
+  check("konsistensi REST: issue #1 berubah + milestone menempel",
+    restIssueUpdBody.issue?.title === "Bug GraphQL pertama (diubah)" && restIssueUpdBody.issue?.state === "open" &&
+    restIssueUpdBody.issue?.assignee === USER && restIssueUpdBody.issue?.milestone_id === (ms.body as { milestone?: { id?: string } }).milestone?.id &&
+    (restIssueUpdBody.issue?.labels || []).some((l) => l.name === "bug"),
+    JSON.stringify(restIssueUpd.body).slice(0, 400));
+  const updIssueBadUser = await gql(`mutation { updateIssue(input: { owner: "${USER}", repository: "${PUB}", number: 1, assignee: "tidak-ada-user" }) { issue { number } } }`, token);
+  check("updateIssue: assignee tak dikenal ditolak", (updIssueBadUser.body.errors || []).length > 0);
+
+  // addReaction / removeReaction di issue #1, verifikasi via REST.
+  const issueId = (restIssueUpd.body as { issue?: { id?: string } }).issue?.id || "";
+  check("setup: id issue #1 didapat", !!issueId);
+  const reacted = await gql(
+    `mutation { addReaction(input: { owner: "${USER}", repository: "${PUB}", subjectType: ISSUE, subjectId: "${issueId}", content: "+1" }) { reacted reaction { total counts { content count } mine } } }`,
+    token,
+  );
+  const reactData = (reacted.body.data as { addReaction: { reacted: boolean; reaction: { total: number; counts: { content: string; count: number }[]; mine: string[] } } }).addReaction;
+  check("addReaction: reacted true + total 1 + mine +1",
+    reactData?.reacted === true && reactData?.reaction?.total === 1 &&
+    reactData?.reaction?.counts?.some((c) => c.content === "+1" && c.count === 1) &&
+    reactData?.reaction?.mine?.includes("+1"),
+    JSON.stringify(reacted.body).slice(0, 300));
+  const restReactions = await rest("GET", `/api/v1/repos/${USER}/${PUB}/reactions?subject_type=issue&subject_id=${issueId}`, token);
+  check("konsistensi REST: reaksi +1 tercatat",
+    ((restReactions.body as { reactions?: { counts?: Record<string, number> }[] }).reactions?.[0]?.counts?.["+1"]) === 1,
+    JSON.stringify(restReactions.body).slice(0, 300));
+  const reactedAgain = await gql(
+    `mutation { addReaction(input: { owner: "${USER}", repository: "${PUB}", subjectType: ISSUE, subjectId: "${issueId}", content: "+1" }) { reacted reaction { total } } }`,
+    token,
+  );
+  check("addReaction ganda: tidak dobel (total tetap 1)",
+    (reactedAgain.body.data as { addReaction: { reaction: { total: number } } }).addReaction?.reaction?.total === 1);
+  const badContent = await gql(
+    `mutation { addReaction(input: { owner: "${USER}", repository: "${PUB}", subjectType: ISSUE, subjectId: "${issueId}", content: "bogus" }) { reacted } }`,
+    token,
+  );
+  check("addReaction: content tak valid ditolak", (badContent.body.errors || []).length > 0);
+  const unreacted = await gql(
+    `mutation { removeReaction(input: { owner: "${USER}", repository: "${PUB}", subjectType: ISSUE, subjectId: "${issueId}", content: "+1" }) { reacted reaction { total } } }`,
+    token,
+  );
+  check("removeReaction: reacted false + total 0",
+    (unreacted.body.data as { removeReaction: { reacted: boolean; reaction: { total: number } } }).removeReaction?.reacted === false &&
+    (unreacted.body.data as { removeReaction: { reaction: { total: number } } }).removeReaction?.reaction?.total === 0);
+
+  // createRelease: tag git dibuat + baris release ada di REST.
+  const rel = await gql(
+    `mutation { createRelease(input: { owner: "${USER}", repository: "${PUB}", tagName: "v1.0.0", name: "Rilis 1", body: "catatan rilis" }) { release { tagName name body } } }`,
+    token,
+  );
+  check("createRelease: tagName + name",
+    (rel.body.data as { createRelease: { release: { tagName: string; name: string } } }).createRelease?.release?.tagName === "v1.0.0",
+    JSON.stringify(rel.body).slice(0, 300));
+  const restRels = await rest("GET", `/api/v1/repos/${USER}/${PUB}/releases`, token);
+  check("konsistensi REST: release v1.0.0 ada",
+    ((restRels.body as { releases?: { tag_name: string }[] }).releases || []).some((r) => r.tag_name === "v1.0.0"),
+    JSON.stringify(restRels.body).slice(0, 300));
+  const restTags = await rest("GET", `/api/v1/repos/${USER}/${PUB}/git/tags`, token);
+  check("konsistensi git: tag v1.0.0 ada",
+    ((restTags.body as { tags?: { name: string }[] }).tags || []).some((t) => t.name === "v1.0.0"),
+    JSON.stringify(restTags.body).slice(0, 300));
+  const dupRel = await gql(`mutation { createRelease(input: { owner: "${USER}", repository: "${PUB}", tagName: "v1.0.0" }) { release { tagName } } }`, token);
+  check("createRelease: tag duplikat ditolak", (dupRel.body.errors || []).length > 0);
+
+  // PR: branch feat-x + commit → createPullRequest → merge (git asli) → main berisi file.
+  const br = await rest("POST", `/api/v1/repos/${USER}/${PUB}/git/branches`, token, { name: "feat-x" });
+  check("setup: branch feat-x dibuat", br.status === 201, `status=${br.status} body=${JSON.stringify(br.body).slice(0, 200)}`);
+  const featFile = await rest("POST", `/api/v1/repos/${USER}/${PUB}/git/files`, token,
+    { path: "feat.txt", content: "fitur x\n", message: "Add feat.txt", branch: "feat-x", mode: "create" });
+  check("setup: feat.txt di-commit ke feat-x", featFile.status === 201, `status=${featFile.status}`);
+  const prCreated = await gql(
+    `mutation { createPullRequest(input: { owner: "${USER}", repository: "${PUB}", base: "main", head: "feat-x", title: "PR feat x", body: "deskripsi PR" }) { pullRequest { number title state baseRefName headRefName author { login } } } }`,
+    token,
+  );
+  const pr1 = (prCreated.body.data as { createPullRequest: { pullRequest: Record<string, unknown> } }).createPullRequest?.pullRequest;
+  check("createPullRequest: number 1 + OPEN + base/head benar",
+    pr1?.number === 1 && pr1?.state === "OPEN" && pr1?.baseRefName === "main" && pr1?.headRefName === "feat-x",
+    JSON.stringify(prCreated.body).slice(0, 400));
+  const restPr1 = await rest("GET", `/api/v1/repos/${USER}/${PUB}/pulls/1`, token);
+  check("konsistensi REST: PR #1 open",
+    (restPr1.body as { pull?: { state?: string } }).pull?.state === "open");
+  const prBadHead = await gql(`mutation { createPullRequest(input: { owner: "${USER}", repository: "${PUB}", base: "main", head: "tidak-ada", title: "x" }) { pullRequest { number } } }`, token);
+  check("createPullRequest: head tak ada ditolak", (prBadHead.body.errors || []).length > 0);
+  const prAnon = await gql(`mutation { createPullRequest(input: { owner: "${USER}", repository: "${PUB}", base: "main", head: "feat-x", title: "x" }) { pullRequest { number } } }`);
+  check("createPullRequest anon: error Authentication required",
+    (prAnon.body.errors || []).some((e) => e.message.includes("Authentication required")));
+
+  const merged = await gql(
+    `mutation { mergePullRequest(input: { owner: "${USER}", repository: "${PUB}", number: 1, method: MERGE }) { merged sha pullRequest { number state merged } closedIssues } }`,
+    token,
+  );
+  const mergedData = (merged.body.data as { mergePullRequest: { merged: boolean; sha: string; pullRequest: { state: string; merged: boolean } } }).mergePullRequest;
+  check("mergePullRequest: merged true + sha 40-hex + state MERGED",
+    mergedData?.merged === true && /^[0-9a-f]{40}$/.test(mergedData?.sha || "") &&
+    mergedData?.pullRequest?.state === "MERGED" && mergedData?.pullRequest?.merged === true,
+    JSON.stringify(merged.body).slice(0, 400));
+  const restPrMerged = await rest("GET", `/api/v1/repos/${USER}/${PUB}/pulls/1`, token);
+  check("konsistensi REST: PR #1 merged",
+    (restPrMerged.body as { pull?: { state?: string } }).pull?.state === "merged");
+  const mainTree = await rest("GET", `/api/v1/repos/${USER}/${PUB}/git/tree?ref=main`, token);
+  check("konsistensi git: feat.txt mendarat di main sesudah merge",
+    ((mainTree.body as { entries?: { path?: string; name?: string }[] }).entries || []).some((e) => e.path === "feat.txt" || e.name === "feat.txt"),
+    JSON.stringify(mainTree.body).slice(0, 400));
+  const mergedAgain = await gql(`mutation { mergePullRequest(input: { owner: "${USER}", repository: "${PUB}", number: 1 }) { merged } }`, token);
+  check("mergePullRequest: PR sudah merged ditolak", (mergedAgain.body.errors || []).length > 0);
+
+  // closePullRequest: PR #2 dibuat lalu ditutup.
+  const br2 = await rest("POST", `/api/v1/repos/${USER}/${PUB}/git/branches`, token, { name: "feat-y" });
+  check("setup: branch feat-y dibuat", br2.status === 201);
+  const featY = await rest("POST", `/api/v1/repos/${USER}/${PUB}/git/files`, token,
+    { path: "feat-y.txt", content: "fitur y\n", message: "Add feat-y.txt", branch: "feat-y", mode: "create" });
+  check("setup: feat-y.txt di-commit ke feat-y", featY.status === 201);
+  const pr2 = await gql(
+    `mutation { createPullRequest(input: { owner: "${USER}", repository: "${PUB}", base: "main", head: "feat-y", title: "PR feat y" }) { pullRequest { number state } } }`,
+    token,
+  );
+  check("createPullRequest #2: number 2",
+    (pr2.body.data as { createPullRequest: { pullRequest: { number: number } } }).createPullRequest?.pullRequest?.number === 2);
+  const closedPr = await gql(
+    `mutation { closePullRequest(input: { owner: "${USER}", repository: "${PUB}", number: 2 }) { pullRequest { number state } } }`,
+    token,
+  );
+  check("closePullRequest: state CLOSED",
+    (closedPr.body.data as { closePullRequest: { pullRequest: { state: string } } }).closePullRequest?.pullRequest?.state === "CLOSED",
+    JSON.stringify(closedPr.body).slice(0, 300));
+  const restPr2 = await rest("GET", `/api/v1/repos/${USER}/${PUB}/pulls/2`, token);
+  check("konsistensi REST: PR #2 closed",
+    (restPr2.body as { pull?: { state?: string } }).pull?.state === "closed");
+
+  // deleteBranch: hapus feat-y (sudah tidak dipakai PR #2 yang closed),
+  // default branch tidak boleh dihapus.
+  const delBr = await gql(
+    `mutation { deleteBranch(input: { owner: "${USER}", repository: "${PUB}", name: "feat-y" }) { deleted } }`,
+    token,
+  );
+  check("deleteBranch: deleted true",
+    (delBr.body.data as { deleteBranch: { deleted: boolean } }).deleteBranch?.deleted === true,
+    JSON.stringify(delBr.body).slice(0, 200));
+  const branches = await rest("GET", `/api/v1/repos/${USER}/${PUB}/git/branches`, token);
+  const branchNames = ((branches.body as { branches?: { name: string }[] }).branches || []).map((b) => b.name);
+  check("konsistensi git: feat-y hilang dari daftar branch", !branchNames.includes("feat-y") && branchNames.includes("main"), JSON.stringify(branchNames));
+  const delDefault = await gql(`mutation { deleteBranch(input: { owner: "${USER}", repository: "${PUB}", name: "main" }) { deleted } }`, token);
+  check("deleteBranch: default branch ditolak", (delDefault.body.errors || []).length > 0);
+  const delMissing = await gql(`mutation { deleteBranch(input: { owner: "${USER}", repository: "${PUB}", name: "tidak-ada" }) { deleted } }`, token);
+  check("deleteBranch: branch tak ada ditolak", (delMissing.body.errors || []).length > 0);
 
   await app.close();
   await closeDb();

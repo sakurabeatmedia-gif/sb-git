@@ -20,6 +20,11 @@ import {
   parseTemplateFrontMatter,
   parseYamlFormTemplate,
 } from "../src/routes/templates";
+import {
+  assembleIssueBody,
+  parseIssueFormYaml,
+  validateIssueFormAnswers,
+} from "../src/issue-form-parse";
 
 let failures = 0;
 function check(name: string, cond: boolean, extra?: string) {
@@ -124,6 +129,93 @@ check("config file: bug.md bukan config", isTemplateConfigFile(".github/ISSUE_TE
 check("config file: feature.yml bukan config", isTemplateConfigFile(".github/ISSUE_TEMPLATE/feature.yml") === false);
 check("config file: config-template.yml bukan config", isTemplateConfigFile(".github/ISSUE_TEMPLATE/config-template.yml") === false);
 check("config file: myconfig.yml bukan config", isTemplateConfigFile(".github/ISSUE_TEMPLATE/myconfig.yml") === false);
+
+// 9. Issue form YAML (I-4): semua tipe field GitHub diurai + dirakit.
+const formYml = `name: Bug report
+description: Laporkan bug lewat form
+title: "[Bug] "
+labels: [bug, needs-triage]
+assignees:
+  - octocat
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Terima kasih sudah melapor.
+        Isi form ini selengkapnya.
+  - type: textarea
+    id: repro
+    attributes:
+      label: Langkah reproduksi
+      description: Langkah demi langkah
+      placeholder: Tulis langkahnya
+    validations:
+      required: true
+  - type: dropdown
+    attributes:
+      label: Versi
+      options:
+        - 1.0
+        - 2.0
+      multiple: true
+  - type: checkboxes
+    attributes:
+      label: Checklist
+      options:
+        - label: Saya sudah cek
+        - label: Saya pakai versi terbaru
+          required: true
+  - type: input
+    attributes:
+      label: Sistem operasi
+`;
+const { form: fullForm, errors: fullErrors } = parseIssueFormYaml(formYml);
+check("form: tanpa error parse", fullErrors.length === 0, JSON.stringify(fullErrors));
+check("form: name", fullForm?.name === "Bug report");
+check("form: description", fullForm?.description === "Laporkan bug lewat form");
+check("form: title", fullForm?.title === "[Bug] ");
+check("form: labels [a, b]", eq(fullForm?.labels, ["bug", "needs-triage"]));
+check("form: assignees list", eq(fullForm?.assignees, ["octocat"]));
+check("form: 5 field", fullForm?.fields.length === 5);
+check("form: markdown value block scalar", fullForm?.fields[0].type === "markdown" && (fullForm?.fields[0].value || "").includes("Terima kasih"));
+check("form: textarea id dari item", fullForm?.fields[1].id === "repro" && fullForm?.fields[1].required === true);
+check("form: textarea placeholder", fullForm?.fields[1].placeholder === "Tulis langkahnya");
+check("form: dropdown multiple + options", fullForm?.fields[2].type === "dropdown" && fullForm?.fields[2].multiple === true && eq(fullForm?.fields[2].options, ["1.0", "2.0"]));
+check("form: checkboxes options + required per opsi", fullForm?.fields[3].type === "checkboxes" && eq(fullForm?.fields[3].options, ["Saya sudah cek", "Saya pakai versi terbaru"]) && fullForm?.fields[3].checkboxOptions?.[1].required === true);
+check("form: input label", fullForm?.fields[4].type === "input" && fullForm?.fields[4].label === "Sistem operasi");
+
+// 10. Rakit body format GitHub + validasi required.
+const assembled = assembleIssueBody(fullForm!, {
+  repro: "1. Buka app\n2. Crash",
+  versi: ["1.0", "2.0"],
+  checklist: ["Saya sudah cek"],
+  "sistem-operasi": "",
+});
+check("rakit: markdown dilewati", !assembled.includes("Terima kasih"));
+check("rakit: heading + jawaban textarea", assembled.includes("### Langkah reproduksi\n\n1. Buka app\n2. Crash"));
+check("rakit: dropdown multi dipisah koma", assembled.includes("### Versi\n\n1.0, 2.0"));
+check("rakit: checkboxes [x]/[ ]", assembled.includes("- [x] Saya sudah cek") && assembled.includes("- [ ] Saya pakai versi terbaru"));
+check("rakit: kosong opsional = _No response_", assembled.includes("### Sistem operasi\n\n_No response_"));
+check("validasi: required terisi → lolos", validateIssueFormAnswers(fullForm!, { repro: "x" }).length === 0);
+check("validasi: required kosong → disebut", eq(validateIssueFormAnswers(fullForm!, { repro: "  " }), ["Langkah reproduksi"]));
+check("validasi: dropdown required kosong → disebut", validateIssueFormAnswers({ ...fullForm!, fields: [{ ...fullForm!.fields[2], required: true }] }, { versi: [] }).length === 1);
+
+// 11. Tipe tak dikenal dilewati dengan error (bukan ditebak), field lain tetap jalan.
+const badForm = parseIssueFormYaml("name: X\nbody:\n  - type: unknownthing\n    attributes:\n      label: A\n  - type: textarea\n    attributes:\n      label: B\n");
+check("form: tipe tak dikenal → error", badForm.errors.length === 1 && badForm.errors[0].includes("unknownthing"));
+check("form: field valid tetap diurai", badForm.form?.fields.length === 1 && badForm.form?.fields[0].label === "B");
+const notMap = parseIssueFormYaml("- a\n- b\n");
+check("form: dokumen bukan map → form null + error", notMap.form === null && notMap.errors.length > 0);
+
+// 12. parseYamlFormTemplate (API): form + title/labels/assignees ikut keluar.
+const tForm = parseYamlFormTemplate(formYml, ".github/ISSUE_TEMPLATE/bug.yml");
+check("template form: is_form", tForm.is_form === true);
+check("template form: body tetap kosong", tForm.body === "");
+check("template form: name/about/title", tForm.name === "Bug report" && tForm.about === "Laporkan bug lewat form" && tForm.title === "[Bug] ");
+check("template form: labels + assignees", eq(tForm.labels, ["bug", "needs-triage"]) && eq(tForm.assignees, ["octocat"]));
+check("template form: form 5 field", tForm.form?.fields.length === 5);
+const tFormBroken = parseYamlFormTemplate("- a\n- b\n", ".github/ISSUE_TEMPLATE/x.yml");
+check("template form rusak: is_form + tanpa form (UI fallback)", tFormBroken.is_form === true && tFormBroken.form === undefined && (tFormBroken.form_errors?.length || 0) > 0);
 
 if (failures) {
   console.log(`\n${failures} FAIL`);
