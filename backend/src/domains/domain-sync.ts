@@ -61,6 +61,69 @@ let lastQuotaCheckAt = 0;
 let lastSlotAlarmAt = 0;
 let lastCfLimitAlarmAt = 0;
 
+/* ------------------------------------------------------------------ */
+/* Kesehatan worker (GAP-7, audit domain 2026-12-03)                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Status kesehatan domain-sync — supaya operator tahu sync MATI sebelum
+ * user melapor (sebelumnya: tanpa token, worker diam-diam nonaktif
+ * hanya dengan console.warn). Diekspos di GET /health (field
+ * domain_sync) + GET /api/v1/admin/domain-sync/status. Tidak ada nilai
+ * token di sini — hanya boolean "terpasang/tidak".
+ */
+export interface DomainSyncHealth {
+  /** Worker berjalan (startDomainSync dipanggil + minimal satu token ada). */
+  enabled: boolean;
+  /** Minimal satu token provider terpasang. */
+  configured: boolean;
+  railway_token: boolean;
+  cloudflare_token: boolean;
+  started_at: string | null;
+  last_cycle_at: string | null;
+  last_cycle_ok: boolean | null;
+  last_cycle_error: string | null;
+  cycles: number;
+  /** Domain yang masih menunggu polling (null bila DB tidak bisa dibaca). */
+  pending: number | null;
+  railway_domain_limit: number;
+  /** "env" = diset operator; "default" = asumsi Pro 20 (GAP-8). */
+  railway_domain_limit_source: "env" | "default";
+}
+
+const syncHealth: Omit<DomainSyncHealth, "pending"> = {
+  enabled: false,
+  configured: false,
+  railway_token: false,
+  cloudflare_token: false,
+  started_at: null,
+  last_cycle_at: null,
+  last_cycle_ok: null,
+  last_cycle_error: null,
+  cycles: 0,
+  railway_domain_limit: RAILWAY_DOMAIN_LIMIT,
+  railway_domain_limit_source: process.env.RAILWAY_DOMAIN_LIMIT ? "env" : "default",
+};
+
+export async function getDomainSyncStatus(): Promise<DomainSyncHealth> {
+  let pending: number | null = null;
+  try {
+    const r = await pool.query<{ n: number }>(
+      "SELECT COUNT(*)::int AS n FROM custom_domains WHERE status = ANY($1)",
+      [SYNCABLE_STATUSES],
+    );
+    pending = r.rows[0]?.n ?? 0;
+  } catch {
+    pending = null;
+  }
+  return {
+    ...syncHealth,
+    railway_token: !!process.env.RAILWAY_API_TOKEN,
+    cloudflare_token: !!process.env.CLOUDFLARE_API_TOKEN,
+    pending,
+  };
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -116,11 +179,27 @@ export function mapCloudflareStatus(h: cloudflare.CloudflareCustomHostname): {
 /* ------------------------------------------------------------------ */
 
 export function startDomainSync(): NodeJS.Timeout | null {
-  if (!process.env.RAILWAY_API_TOKEN && !process.env.CLOUDFLARE_API_TOKEN) {
+  syncHealth.configured = !!(process.env.RAILWAY_API_TOKEN || process.env.CLOUDFLARE_API_TOKEN);
+  syncHealth.railway_token = !!process.env.RAILWAY_API_TOKEN;
+  syncHealth.cloudflare_token = !!process.env.CLOUDFLARE_API_TOKEN;
+  // GAP-8: angka limit default 20 mengasumsikan Pro. Bila proyek masih
+  // Hobby (2/service), set RAILWAY_DOMAIN_LIMIT=2 — kalau tidak, alarm
+  // slot + pickProvider memakai angka yang salah. Peringatan ini dicetak
+  // di setiap start service aplikasi, juga bila token belum ada (batas
+  // ini dipakai route POST begitu token dipasang).
+  if (!process.env.RAILWAY_DOMAIN_LIMIT) {
     // eslint-disable-next-line no-console
-    console.warn("[domain-sync] no provider token configured — domain sync disabled");
+    console.warn("[domain-sync] RAILWAY_DOMAIN_LIMIT not set — assuming 20 (Pro). If this project is still on Hobby, set RAILWAY_DOMAIN_LIMIT=2 in the app service variables.");
+  }
+  if (!syncHealth.configured) {
+    // GAP-7: jangan diam-diam mati — peringatan ini + GET /health
+    // (domain_sync.configured=false) adalah satu-satunya sinyal operator.
+    // eslint-disable-next-line no-console
+    console.warn("[domain-sync] no provider token configured — domain sync disabled (domains stuck in belum_terverifikasi until a token is set; see GET /health -> domain_sync)");
     return null;
   }
+  syncHealth.enabled = true;
+  syncHealth.started_at = new Date().toISOString();
   // eslint-disable-next-line no-console
   console.log("[domain-sync] starting, interval 5m");
   // Jalankan sekali langsung saat start (supaya domain yang menunggu
@@ -141,9 +220,18 @@ export async function runCycle(): Promise<void> {
       await syncDueDomains(client);
       await cleanupStalePending(client);
       await checkQuotas(client);
+      syncHealth.last_cycle_at = new Date().toISOString();
+      syncHealth.last_cycle_ok = true;
+      syncHealth.last_cycle_error = null;
+      syncHealth.cycles++;
     } finally {
       await client.query("SELECT pg_advisory_unlock($1)", [ADVISORY_LOCK_KEY]);
     }
+  } catch (e) {
+    syncHealth.last_cycle_at = new Date().toISOString();
+    syncHealth.last_cycle_ok = false;
+    syncHealth.last_cycle_error = errMessage(e);
+    throw e;
   } finally {
     client.release();
   }

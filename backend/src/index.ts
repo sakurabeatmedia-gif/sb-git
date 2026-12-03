@@ -22,7 +22,7 @@ import { registerInsightsRoutes } from "./routes/insights";
 import { registerSettingsRoutes } from "./routes/settings";
 import { registerDomainRoutes } from "./routes/domains";
 import { servePagesRepo } from "./routes/repos";
-import { startDomainSync } from "./domains/domain-sync";
+import { startDomainSync, getDomainSyncStatus } from "./domains/domain-sync";
 import { startActionsScheduler } from "./actions-scheduler";
 import { handlePagesByHostname, rawHost, siteNotFoundHtml } from "./domains/host";
 import { registerOrgRoutes } from "./routes/orgs";
@@ -37,6 +37,16 @@ import { registerSshInfoRoute, startSshServer } from "./ssh";
 import { contentTypeFor } from "./util";
 
 loadEnv();
+
+/**
+ * Commit yang sedang jalan — Railway menyetel RAILWAY_GIT_COMMIT_SHA
+ * tiap deploy (GAP-13, audit domain 2026-12-03): supaya deployment live
+ * bisa dicocokkan dengan repo tanpa tebak-tebakan (GET /health ->
+ * commit). GIT_COMMIT adalah fallback untuk deploy non-Railway.
+ */
+function runningCommit(): string | null {
+  return process.env.RAILWAY_GIT_COMMIT_SHA || process.env.GIT_COMMIT || null;
+}
 
 export function buildApp(): FastifyInstance {
   // trustProxy: Railway terminates TLS and forwards the real client IP in
@@ -61,7 +71,9 @@ export function buildApp(): FastifyInstance {
     } catch {
       db = false;
     }
-    return { ok: true, service: "sbgit", version: "0.1.0", db };
+    // domain_sync (GAP-7): token terpasang? siklus terakhir kapan?
+    // berapa domain pending? — supaya sync yang mati ketahuan dari luar.
+    return { ok: true, service: "sbgit", version: "0.1.0", db, commit: runningCommit(), domain_sync: await getDomainSyncStatus() };
   });
 
   // Git smart HTTP transport (registered before the API routes so the
@@ -200,8 +212,9 @@ function registerPagesOnlyRoutes(app: FastifyInstance): void {
       db = false;
     }
     // service "sbgit-pages" (bukan "sbgit") supaya healthcheck/log bisa
-    // membedakan service Pages dari service aplikasi.
-    return { ok: true, service: "sbgit-pages", version: "0.1.0", db };
+    // membedakan service Pages dari service aplikasi. domain_sync di sini
+    // selalu enabled=false — worker itu hanya jalan di service aplikasi.
+    return { ok: true, service: "sbgit-pages", version: "0.1.0", db, commit: runningCommit(), domain_sync: await getDomainSyncStatus() };
   });
 
   app.get("/*", async (req, reply) => {
@@ -303,7 +316,7 @@ function registerHttpsRoutes(app: FastifyInstance): void {
     timeWindow: "1 minute",
     errorResponseBuilder: () => ({ error: "Too many requests, slow down" }),
   });
-  app.get("/health", async () => ({ ok: true, service: "sbgit", version: "0.1.0", db: true }));
+  app.get("/health", async () => ({ ok: true, service: "sbgit", version: "0.1.0", db: true, commit: runningCommit() }));
   registerGitRoutes(app);
   registerSshInfoRoute(app);
   registerAuthRoutes(app);

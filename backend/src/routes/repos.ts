@@ -5,6 +5,7 @@ import * as path from "path";
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { pool } from "../db";
 import { config } from "../env";
+import { getPagesSettings } from "../pages-settings";
 import { triggerPushRuns, triggerCreateRuns, type TriggerRepo } from "../actions-trigger";
 import { runSecurityScansForPush } from "../security-scan";
 import {
@@ -1506,6 +1507,15 @@ export function registerRepoRoutes(app: FastifyInstance): void {
  * bagi yang login) DAN routing Pages-by-hostname (tanpa auth, hanya repo
  * publik — resolvePagesRepo sudah menyaringnya). Isi = badan handler lama
  * verbatim, tanpa perubahan logika.
+ *
+ * Pengaturan Pages (repo_pages, migrasi 014; GAP-1):
+ * - enabled=false -> 404 "Pages is disabled" (admin mematikan dari
+ *   Settings; domain custom ke repo ini juga ditolak di POST domains).
+ * - source='gh-pages' (sudah dikonfigurasi) -> HANYA branch gh-pages,
+ *   tanpa fallback /docs. source='docs' -> HANYA /docs di default branch.
+ * - Belum dikonfigurasi (tanpa baris) -> perilaku lama: gh-pages dulu,
+ *   fallback /docs. Repo yang sudah live tidak berubah sampai admin
+ *   menyimpan pengaturannya.
  */
 export async function servePagesRepo(
   req: FastifyRequest,
@@ -1517,12 +1527,23 @@ export async function servePagesRepo(
   if (!fs.existsSync(barePath)) {
     return reply.code(404).type("text/plain").send("This repository has no Pages site yet (publish a gh-pages branch or a /docs folder on the default branch)");
   }
+  // Pengaturan Pages: gagal baca (mis. tabel belum ada) -> perlakukan
+  // sebagai belum dikonfigurasi, jangan gagalkan penyajian.
+  const pages = await getPagesSettings(repo.id).catch(() => ({ enabled: true, source: "gh-pages" as const, configured: false }));
+  if (!pages.enabled) {
+    return reply.code(404).type("text/plain").send("Pages is disabled for this repository");
+  }
   // Prefer the gh-pages branch; fall back to /docs on the default branch.
+  // Bila sumber dipilih eksplisit 'docs', gh-pages diabaikan sama sekali.
   let baseRef: string | null = null;
   let prefix = "";
   const ghPages = await runOk("git", ["--git-dir", barePath, "rev-parse", "--verify", "refs/heads/gh-pages^{commit}"]);
-  if (ghPages.code === 0) {
+  if (ghPages.code === 0 && !(pages.configured && pages.source === "docs")) {
     baseRef = ghPages.stdout.trim();
+  } else if (pages.configured && pages.source === "gh-pages") {
+    // Sumber dipilih eksplisit gh-pages dan branch itu tidak ada:
+    // jangan sajikan /docs sebagai pengganti diam-diam.
+    return reply.code(404).type("text/plain").send("This repository has no Pages site yet (publish a gh-pages branch)");
   } else {
     try {
       baseRef = await resolveRef(barePath, repo.default_branch, repo.default_branch);

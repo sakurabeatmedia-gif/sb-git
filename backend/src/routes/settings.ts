@@ -26,6 +26,8 @@ import {
   requireRepoRoleOr404, resolveRepo, getUserByUsername,
   encryptSecret, decryptSecret, hmacSign, auditLog, repoBarePath,
 } from "../collab-shared";
+import { getPagesSettings, setPagesSettings, type PagesSource } from "../pages-settings";
+import { toUiStatus } from "./domains";
 
 const ROLES = ["Read", "Triage", "Write", "Maintain", "Admin"];
 
@@ -81,6 +83,66 @@ export function registerSettingsRoutes(app: FastifyInstance): void {
       has_wiki: rows[0].has_wiki,
       has_discussions: rows[0].has_discussions,
     };
+  });
+
+  // ---- pages ----
+  // GET /api/v1/repos/:owner/:repo/settings/pages
+  // GAP-1 (audit domain 2026-12-03): endpoint ini TIDAK ADA padahal
+  // dashboard PagesSection (RepoSettings.tsx) memanggilnya — panel Pages
+  // di live menampilkan ErrorBox. Bentuk respons = kontrak yang dibaca
+  // UI: { pages: { enabled, source, custom_domains[] } }.
+  // - enabled/source dari tabel repo_pages (migrasi 014); tanpa baris,
+  //   default enabled=true + source gh-pages (perilaku live sekarang).
+  // - custom_domains = fallback daftar domain dashboard bila endpoint
+  //   daftar domain gagal; bentuknya sama seperti GET .../settings/domains
+  //   (status kosakata dashboard via toUiStatus + reason).
+  // Access mengikuti aturan file ini: Admin-only via requireRepoRoleOr404.
+  app.get("/api/v1/repos/:owner/:repo/settings/pages", async (req) => {
+    const p = req.params as { owner: string; repo: string };
+    const { repo } = await requireRepoRoleOr404(req, p.owner, p.repo, "Admin");
+    const settings = await getPagesSettings(repo.id);
+    const { rows } = await pool.query(
+      `SELECT hostname, status, error_message, created_at FROM custom_domains
+        WHERE repo_id=$1 ORDER BY created_at`,
+      [repo.id],
+    ).catch(() => ({ rows: [] as Array<{ hostname: string; status: string; error_message: string | null; created_at: string }> }));
+    return {
+      pages: {
+        enabled: settings.enabled,
+        source: settings.source,
+        custom_domains: rows.map((r) => ({
+          domain: r.hostname,
+          status: toUiStatus(r.status),
+          reason: r.error_message || undefined,
+          created_at: r.created_at,
+        })),
+      },
+    };
+  });
+
+  // POST /api/v1/repos/:owner/:repo/settings/pages { enabled, source }
+  // Dashboard save() memanggil api(`${base}/pages`, { body }) tanpa
+  // method eksplisit — api() memakai POST bila ada body (lihat
+  // dashboard/src/lib/api.ts). PATCH tidak dipakai UI, jadi hanya POST.
+  app.post("/api/v1/repos/:owner/:repo/settings/pages", async (req) => {
+    const p = req.params as { owner: string; repo: string };
+    const { repo, user } = await requireRepoRole(req, p.owner, p.repo, "Admin");
+    const b = (req.body || {}) as { enabled?: unknown; source?: unknown };
+    if (b.enabled !== undefined && typeof b.enabled !== "boolean") {
+      throw badRequest("enabled must be a boolean");
+    }
+    if (b.source !== undefined && b.source !== "gh-pages" && b.source !== "docs") {
+      throw badRequest("source must be one of: gh-pages, docs");
+    }
+    const current = await getPagesSettings(repo.id);
+    const next = await setPagesSettings(
+      repo.id,
+      b.enabled !== undefined ? (b.enabled as boolean) : current.enabled,
+      (b.source as PagesSource) || current.source,
+    );
+    await auditLog(user.id, "repo.pages_settings", "repo", repo.id,
+      { repo: `${repo.owner_name}/${repo.name}`, enabled: next.enabled, source: next.source }, null, repo.id);
+    return { pages: { enabled: next.enabled, source: next.source } };
   });
 
   // ---- collaborators ----

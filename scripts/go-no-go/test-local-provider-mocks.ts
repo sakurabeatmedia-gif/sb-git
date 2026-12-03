@@ -34,7 +34,8 @@ process.env.DATABASE_URL = "postgres://gonogo:gonogo-test-pw@127.0.0.1:5432/sbgi
 import * as railway from "../../backend/src/domains/railway";
 import * as cloudflare from "../../backend/src/domains/cloudflare";
 import { mapRailwayStatus, mapCloudflareStatus, startDomainSync } from "../../backend/src/domains/domain-sync";
-import { parsePagesSubdomain, isAppHost, siteNotFoundHtml } from "../../backend/src/domains/host";
+import { isAppHost, siteNotFoundHtml } from "../../backend/src/domains/host";
+import { isApex } from "../../backend/src/routes/domains";
 
 /* ---------------- mock fetch ---------------- */
 type MockResp = { status: number; headers?: Record<string, string>; json: unknown };
@@ -231,8 +232,12 @@ async function main() {
     (e) => e instanceof cloudflare.CloudflareApiError && e.status === 401 && e.message.includes("Invalid access token"));
 
   // Host helpers (pendukung #1/#3).
-  ok("H1 parsePagesSubdomain slug strip-ganda (lastIndexOf, helper display)", JSON.stringify(parsePagesSubdomain("fikri-sbmedia-sbmedia-website.pages.sbmedia.my.id")) === JSON.stringify({ owner: "fikri-sbmedia-sbmedia", repo: "website" }));
-  ok("H2 parsePagesSubdomain tolak multi-level (a.b.pages...)", parsePagesSubdomain("a.b.pages.sbmedia.my.id") === null);
+  // H1/H2 dulu menguji parsePagesSubdomain — helper itu DIHAPUS (D4 di
+  // host.ts: slug <owner>-<repo> tidak bisa dipecah kembali, pemecahan
+  // strip ambigu). Diganti cek isApex PSL (GAP-9, Fase 0 domain): apex
+  // dikenali lewat Public Suffix List, bukan daftar suffix hardcode.
+  ok("H1 isApex PSL: sbmedia.my.id + toko.web.id + toko-x.com = apex", isApex("sbmedia.my.id") && isApex("toko.web.id") && isApex("toko-x.com"));
+  ok("H2 isApex PSL: www.toko-x.com + a.b.co.uk + blog.sbmedia.my.id bukan apex", !isApex("www.toko-x.com") && !isApex("a.b.co.uk") && !isApex("blog.sbmedia.my.id"));
   ok("H3 isAppHost: origin + git + localhost = app", isAppHost("pages-origin.sbmedia.my.id") && isAppHost("git.sbmedia.my.id") && isAppHost("localhost"));
   ok("H4 isAppHost: custom/wildcard bukan app", !isAppHost("uji-domain.sbmedia.my.id") && !isAppHost("fikri-sbmedia-repo2.pages.sbmedia.my.id"));
   ok("H5 siteNotFoundHtml escape XSS (<script> -> &lt;)", siteNotFoundHtml("<script>alert(1)</script>").includes("&lt;script&gt;") && !siteNotFoundHtml("<script>").includes("<script>alert"));

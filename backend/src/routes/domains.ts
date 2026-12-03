@@ -49,6 +49,7 @@
  *   bukan user biasa.
  */
 import { domainToASCII } from "url";
+import * as psl from "psl";
 import type { FastifyInstance } from "fastify";
 import { pool } from "../db";
 import {
@@ -64,6 +65,8 @@ import { requireRepoRoleOr404 } from "../collab-shared";
 import * as railway from "../domains/railway";
 import * as cloudflare from "../domains/cloudflare";
 import { resolvePagesRepo } from "../domains/host";
+import { getDomainSyncStatus } from "../domains/domain-sync";
+import { getPagesSettings } from "../pages-settings";
 
 /* ------------------------------------------------------------------ */
 /* Konfigurasi (env server-side; nilai default = instalasi SB Git)     */
@@ -71,8 +74,20 @@ import { resolvePagesRepo } from "../domains/host";
 
 const PAGES_SUFFIX = (process.env.SB_GIT_PAGES_SUFFIX || "pages.sbmedia.my.id").toLowerCase();
 const APP_HOST = (process.env.SB_GIT_APP_HOST || "git.sbmedia.my.id").toLowerCase();
-/** Batas domain custom per service Railway: Pro 20, Hobby 2 (riset §2). */
+/** Batas domain custom per service Railway: Pro 20, Hobby 2 (riset §2).
+ *  GAP-8 (audit domain 2026-12-03): angka ini BELUM dikonfirmasi untuk
+ *  proyek gleaming-reprieve — default 20 mengasumsikan Pro. Bila proyek
+ *  masih Hobby, set RAILWAY_DOMAIN_LIMIT=2 di env service aplikasi.
+ *  `railway_domain_limit_source` ("env" vs "default") diekspos di
+ *  respons daftar + /usage supaya operator tahu angka ini dari mana,
+ *  dan startDomainSync() memperingatkan di log bila env belum diset. */
 const RAILWAY_DOMAIN_LIMIT = Number(process.env.RAILWAY_DOMAIN_LIMIT || 20);
+const RAILWAY_DOMAIN_LIMIT_SOURCE: "env" | "default" =
+  process.env.RAILWAY_DOMAIN_LIMIT ? "env" : "default";
+/** GAP-10: batas domain custom per repo (pagar kuota provider). */
+const MAX_DOMAINS_PER_REPO = Number(process.env.SB_GIT_MAX_DOMAINS_PER_REPO || 5);
+/** GAP-10: rate limit pendaftaran domain (per repo, per jam). */
+const DOMAIN_POSTS_PER_HOUR = Number(process.env.SB_GIT_DOMAIN_POSTS_PER_HOUR || 10);
 /** Alarm riset §7.5: slot tersisa <= ini -> jalur C dinonaktifkan. */
 const RAILWAY_SLOT_ALARM = 5;
 /** Domain platform yang pengecualiannya didokumentasikan (riset §7.4). */
@@ -92,17 +107,6 @@ const BASES = [
 /* ------------------------------------------------------------------ */
 /* Normalisasi + validasi hostname                                     */
 /* ------------------------------------------------------------------ */
-
-/** Public suffix dua label yang umum (supaya apex terdeteksi benar).
- *  Daftar ini TIDAK lengkap (bukan PSL penuh) — cukup untuk kasus yang
- *  ditemui: .co.id / .my.id / .co.uk / .com.au dst. Bila ragu, hostname
- *  diperlakukan sebagai non-apex (jalur B) dan Railway tidak dipakai. */
-const TWO_LABEL_SUFFIXES = new Set([
-  "co.id", "my.id", "web.id", "or.id", "go.id", "ac.id", "sch.id",
-  "co.uk", "org.uk", "ac.uk", "gov.uk",
-  "com.au", "net.au", "org.au",
-  "co.nz", "co.jp", "co.kr", "com.br", "com.mx", "co.za",
-]);
 
 /**
  * Normalisasi hostname input user: trim, lowercase, punycode (IDN ->
@@ -141,16 +145,20 @@ export function normalizeHostname(input: string): string | null {
   return h;
 }
 
-/** true bila hostname adalah apex (tanpa subdomain) dari domain terdaftarnya. */
+/**
+ * true bila hostname adalah apex (tanpa subdomain) dari domain terdaftarnya.
+ * GAP-9 (audit domain 2026-12-03): daftar suffix hardcode diganti Public
+ * Suffix List lewat pustaka `psl` — hostname dihitung apex bila sama
+ * dengan domain terdaftarnya (mis. sbmedia.my.id, toko.web.id,
+ * toko-x.com). Bila PSL tidak mengenali hostname (parse gagal), jawab
+ * false: hostname diperlakukan sebagai non-apex (jalur B) dan Railway
+ * tidak dipakai — arah yang aman, seperti sebelumnya.
+ */
 export function isApex(hostname: string): boolean {
-  const labels = hostname.split(".");
-  const lastTwo = labels.slice(-2).join(".");
-  if (TWO_LABEL_SUFFIXES.has(lastTwo)) {
-    // Mis. sbmedia.my.id -> suffix "my.id", sisa ["sbmedia"] = apex.
-    return labels.length === 3;
-  }
-  // TLD satu label: apex = tepat 2 label (toko-x.com).
-  return labels.length === 2;
+  const parsed = psl.parse(hostname);
+  if ("error" in parsed) return false;
+  if (!parsed.domain) return false;
+  return parsed.domain === hostname;
 }
 
 /* ------------------------------------------------------------------ */
@@ -354,6 +362,21 @@ export function registerDomainRoutes(app: FastifyInstance): void {
   for (const base of BASES) {
     registerOnBase(app, base);
   }
+
+  // ---- Kesehatan domain-sync (GAP-7) ----
+  // GET /api/v1/admin/domain-sync/status — site admin saja (is_admin;
+  // pola yang sama seperti SMTP di routes/users.ts). Rincian yang sama
+  // juga ada di GET /health (field domain_sync, tanpa login) supaya
+  // operator/pengecek deploy bisa melihatnya tanpa kredensial — isinya
+  // hanya boolean + timestamp, tanpa nilai token.
+  app.get("/api/v1/admin/domain-sync/status", async (req, reply) => {
+    const user = await requireAuth(req, reply);
+    if (!user) return;
+    if (!user.is_admin) {
+      return reply.code(403).send({ error: "only site admins can view domain sync status" });
+    }
+    return getDomainSyncStatus();
+  });
 }
 
 function registerOnBase(app: FastifyInstance, base: string): void {
@@ -375,6 +398,9 @@ function registerOnBase(app: FastifyInstance, base: string): void {
       // Info kuota untuk UI (tampilkan peringatan bila slot menipis).
       railway_slots_remaining: railwayRemaining,
       railway_domain_limit: RAILWAY_DOMAIN_LIMIT,
+      // GAP-8: dari mana angka limit berasal ("env" = diset operator,
+      // "default" = asumsi Pro 20 — belum dikonfirmasi untuk proyek ini).
+      railway_domain_limit_source: RAILWAY_DOMAIN_LIMIT_SOURCE,
       // Pemakaian hostname Cloudflare gratis (dashboard menampilkan
       // "N/100 hostname gratis terpakai" dari field ini).
       cloudflare_usage: cfUsed === null ? null : cloudflareUsageJson(cfUsed),
@@ -421,6 +447,7 @@ function registerOnBase(app: FastifyInstance, base: string): void {
           : {
             used: railwayUsed,
             limit: RAILWAY_DOMAIN_LIMIT,
+            limit_source: RAILWAY_DOMAIN_LIMIT_SOURCE,
             remaining: Math.max(0, RAILWAY_DOMAIN_LIMIT - railwayUsed),
           },
     };
@@ -464,6 +491,40 @@ function registerOnBase(app: FastifyInstance, base: string): void {
       }
       return reply.code(409).send({
         error: `Domain ${hostname} sudah dipakai oleh repo lain di SB Git. Bila ini domain Anda, hapus dulu pendaftarannya dari repo tersebut.`,
+      });
+    }
+
+    // GAP-1 (lanjutan): jangan daftarkan domain ke repo yang Pages-nya
+    // dimatikan admin — domain itu tidak akan pernah tersaji.
+    // (Repo tanpa baris repo_pages dianggap Pages aktif — perilaku live.)
+    const pagesSettings = await getPagesSettings(repo.id).catch(() => null);
+    if (pagesSettings && !pagesSettings.enabled) {
+      return reply.code(409).send({
+        error: `Pages is disabled for this repository — enable Pages in Settings → Pages & Domain Custom first.`,
+      });
+    }
+
+    // GAP-10: batas domain per repo + rate limit pendaftaran, supaya
+    // spam pendaftaran tidak menghabiskan kuota provider (100 CF /
+    // slot Railway). Dihitung dari baris DB (status gagal tidak dihitung
+    // ke batas per repo; rate limit menghitung semua percobaan tersimpan
+    // 1 jam terakhir).
+    const perRepo = await pool.query<{ n: number }>(
+      "SELECT COUNT(*)::int AS n FROM custom_domains WHERE repo_id=$1 AND status <> 'gagal'",
+      [repo.id],
+    );
+    if ((perRepo.rows[0]?.n || 0) >= MAX_DOMAINS_PER_REPO) {
+      return reply.code(409).send({
+        error: `Batas domain custom per repo tercapai (${MAX_DOMAINS_PER_REPO}). Hapus domain yang tidak dipakai untuk menambah yang baru.`,
+      });
+    }
+    const recent = await pool.query<{ n: number }>(
+      "SELECT COUNT(*)::int AS n FROM custom_domains WHERE repo_id=$1 AND created_at >= NOW() - INTERVAL '1 hour'",
+      [repo.id],
+    );
+    if ((recent.rows[0]?.n || 0) >= DOMAIN_POSTS_PER_HOUR) {
+      return reply.code(429).send({
+        error: `Terlalu banyak pendaftaran domain untuk repo ini (maks ${DOMAIN_POSTS_PER_HOUR}/jam). Coba lagi nanti.`,
       });
     }
 

@@ -61,6 +61,12 @@ check("toko-x.com apex", routes.isApex("toko-x.com"), true);
 check("www.toko-x.com bukan apex", routes.isApex("www.toko-x.com"), false);
 check("a.b.co.id bukan apex", routes.isApex("a.b.co.id"), false);
 check("b.co.id apex", routes.isApex("b.co.id"), true);
+// GAP-9 (Fase 0): PSL penuh, bukan daftar hardcode — "com.sg" TIDAK
+// ada di daftar lama, jadi implementasi lama menjawab false (salah)
+// untuk toko.com.sg. PSL menjawab benar.
+check("toko.com.sg apex (PSL, bukan di daftar lama)", routes.isApex("toko.com.sg"), true);
+check("a.toko.com.sg bukan apex", routes.isApex("a.toko.com.sg"), false);
+check("toko.web.id apex", routes.isApex("toko.web.id"), true);
 
 // parsePagesSubdomain DIHAPUS (lihat D4 di src/domains/host.ts): slug
 // "<owner>-<repo>" tidak bisa dipecah kembali menjadi owner/repo —
