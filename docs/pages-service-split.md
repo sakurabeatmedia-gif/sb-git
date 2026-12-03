@@ -1,9 +1,17 @@
 # Pisah Service Pages — Jalur A Wildcard `*.pages.sbmedia.my.id` (Railway Hobby, $0)
 
-> **Status:** kode + konfigurasi selesai (lihat "Yang sudah dibuat" di bawah).
-> Langkah dashboard di dokumen ini **belum dieksekusi** — dieksekusi parent
-> via browser. Jangan naik ke Railway Pro dan jangan pakai layanan berbayar
-> apa pun: seluruh jalur ini muat di kuota Hobby.
+> **Status (diperbarui 2026-12-03 23:33 WIB, Tim SB Git Domain):** kode +
+> konfigurasi selesai DAN **langkah dashboard SUDAH dieksekusi** —
+> service `sb-git-pages` **LIVE** (deployment ACTIVE,
+> `sb-git-copy-production.up.railway.app`); `pages.sbmedia.my.id`
+> terdaftar di Railway (Available, menunggu DNS); DNS via API Cloudflare
+> (DNS-only): CNAME `pages` → `3606hrh4.up.railway.app`,
+> TXT `_railway-verify.pages` → `railway-verify=5980…`.
+> Catatan lama "langkah dashboard belum dieksekusi" di bawah sudah
+> kedaluwarsa — dibiarkan sebagai jejak, yang berlaku adalah status di
+> atas + §10 (Fase 2).
+> Jangan naik ke Railway Pro dan jangan pakai layanan berbayar apa pun:
+> seluruh jalur ini muat di kuota Hobby.
 
 ## 1. Kenapa pisah service
 
@@ -69,11 +77,30 @@ aplikasi. Verifikasi lokal Pages memakai header `Host`, bukan path.
 - [ ] Kode di bawah ini sudah di-push ke `main` (commit ada di §7).
 - [ ] Project Railway `gleaming-reprieve` masih paket **Hobby** (cek
       Settings project — bila sudah Pro, anggaran slot di §1 tetap benar,
-      tapi laporkan karena asumsi biaya berubah).
+      tapi laporkan karena asumsi biaya berubah). **Fakta 2026-12-03
+      23:30 WIB: proyek masih TRIAL (29 hari / $4.76 tersisa),
+      `RAILWAY_DOMAIN_LIMIT=2` sudah diset di service aplikasi.**
 - [ ] Service aplikasi `sb-git` masih live di `https://git.sbmedia.my.id`
       dengan **1 slot** domain terpakai (`git.sbmedia.my.id`).
 - [ ] Akses dashboard Railway akun `sakurabeatmedia@gmail.com` + akses
-      DNS `sbmedia.my.id` di murah.co.id (untuk langkah 5).
+      DNS `sbmedia.my.id` (**via API Cloudflare** — nameserver sudah
+      pindah ke Cloudflare 2026-12-03 08:52 WIB; bukan lagi panel
+      murah.co.id — untuk langkah 5).
+
+> **PELAJARAN GitHub App (2026-12-03 23:30 WIB, Tim SB Git Domain):**
+> GitHub App Railway (ID **188044543**) terpasang di akun **personal
+> DewiKarina** ("All repositories"), BUKAN di organisasi
+> `sakurabeatmedia-gif`. DewiKarina tidak punya akses pengaturan org
+> (404), sehingga **"New Service → GitHub Repo" di Railway TIDAK bisa
+> memilih repo `sakurabeatmedia-gif/sb-git`**. Langkah 1 di §4 di bawah
+> ("New Service → GitHub Repo → pilih repo") **tidak bisa dieksekusi**
+> untuk repo org dengan instalasi App saat ini. **Jalan keluar yang
+> terbukti dipakai untuk service `sb-git-pages`: duplikasi service**
+> `sb-git` yang sudah ada. Bila butuh service baru dari repo org,
+> duplikasi service yang sudah ada, atau pasang GitHub App Railway di
+> organisasi oleh pemilik org (di luar tugas ini; JANGAN minta
+> kredensial GitHub lewat kartu aman). Detail lengkap:
+> `docs/domain-fase-0-1-gate.md` §7.7.
 
 ## 4. Langkah dashboard — buat service Pages
 
@@ -84,6 +111,11 @@ Lakukan di [railway.com](https://railway.com) → project
    `sakurabeatmedia-gif/sb-git` (repo yang **sama** dengan service
    aplikasi) → branch `main`, root directory sama (kosongkan / samakan
    dengan service aplikasi). Beri nama service **`sb-git-pages`**.
+   ⚠️ **Tidak berlaku untuk repo org dengan instalasi App saat ini**
+   (lihat kotak pelajaran GitHub App di §3): picker GitHub Repo tidak
+   bisa memilih repo org. **Jalan keluar yang dipakai 2026-12-03:
+   duplikasi service `sb-git`** (service Pages dibuat dari duplikat,
+   bukan dari picker).
 2. Tunggu deploy pertama selesai (build sama dengan service aplikasi;
    service akan start sebagai Pages-only setelah langkah 3 — sebelum
    itu ia jalan sebagai aplikasi penuh; tidak masalah, belum ada domain
@@ -114,11 +146,13 @@ Lakukan di [railway.com](https://railway.com) → project
    - **JANGAN** tambahkan `git.sbmedia.my.id` (atau domain aplikasi
      lain) ke service Pages — host itu ditangani redirect 308 oleh kode,
      bukan oleh domain terdaftar.
-5. **DNS di murah.co.id** (zona `sbmedia.my.id`): pasang semua record
-   dari langkah 4 **tanpa proxy** (record CNAME `_acme-challenge` wajib
-   tidak di-proxy — dipakai penerbitan sertifikat). Tunggu verifikasi
-   Railway (centang hijau) + sertifikat Let's Encrypt terbit (umumnya
-   <1 jam setelah DNS benar; Railway mencoba hingga 72 jam).
+5. **DNS via API Cloudflare** (zona `sbmedia.my.id` — nameserver kini
+   Cloudflare; BUKAN panel murah.co.id, BUKAN login dashboard
+   Cloudflare): pasang semua record dari langkah 4 **tanpa proxy**
+   (record CNAME `_acme-challenge` wajib tidak di-proxy — dipakai
+   penerbitan sertifikat). Tunggu verifikasi Railway (centang hijau) +
+   sertifikat Let's Encrypt terbit (umumnya <1 jam setelah DNS benar;
+   Railway mencoba hingga 72 jam).
 6. **Redeploy** service `sb-git-pages` sekali setelah semua variable
    terisi (bila deploy pertama sudah jalan sebelum variable diisi).
 
@@ -216,7 +250,7 @@ mengandung `pagesService`, panduan ini ada di remote.
   Aplikasi (`git.sbmedia.my.id`) dan semua URL `/pages/...` berbasis
   path tetap hidup seperti sebelum pemisahan.
 - **DNS:** hapus record `pages` / `*.pages` / `_acme-challenge` di
-  murah.co.id bila rollback permanen.
+  zona Cloudflare via API bila rollback permanen.
 
 ## 9. Yang masih butuh parent (browser)
 
@@ -224,10 +258,63 @@ mengandung `pagesService`, panduan ini ada di remote.
    pasang DNS, verifikasi live). Perkiraan slot setelah selesai:
    service aplikasi **1/2**, service Pages **2/2** — sesuaikan dengan
    hasil verifikasi resmi bila berbeda (lihat §1).
+   **Status 2026-12-03 23:30 WIB: SELESAI — service `sb-git-pages`
+   live, counter persis 1/2 (aplikasi) dan 2/2 (Pages) seperti
+   perkiraan.**
 2. Konfirmasi hasil uji wildcard §1 (slot + Hobby) ke koordinator.
+   **Status 2026-12-03 23:30 WIB: wildcard `*.pages.sbmedia.my.id`
+   terdaftar di Railway (1 slot) — verifikasi live §5 masih menunggu
+   DNS + sertifikat.**
 3. Bila langkah 4 butuh `pages-origin.sbmedia.my.id` sebagai domain
    Railway (jalur B Cloudflare): itu **bukan** bagian tugas ini —
    domain origin didaftarkan worker jalur B (butuh 1 slot; di Hobby
    harus menumpang service aplikasi atau menunggu keputusan slot).
    Jangan tambahkan ke service Pages tanpa arahan koordinator (kuota
    Pages sudah 2/2 penuh).
+   **Pembaruan Fase 2 (2026-12-03 23:33 WIB):** slot bebas tinggal 1
+   (service `sb-git`) dan slot itu hak apex `sbmedia.my.id` (jalur C
+   wajib). Rencana jalur B yang hemat slot: Worker rewrite Host
+   langsung ke domain Railway-generated service Pages
+   (`sb-git-copy-production.up.railway.app`, 0 slot), bukan ke
+   `pages-origin`. Bila tim jalur B bersikeras memakai
+   `pages-origin`, apex vs origin berebut 1 slot — apex menang.
+   Detail: `docs/domain-fase-0-1-gate.md` §7.4 Cabang A.
+
+## 10. Fase 2 — status + anggaran slot + rencana apex (2026-12-03 23:33 WIB)
+
+Rencana lengkap ada di `docs/domain-fase-0-1-gate.md` §7. Ringkasan
+yang menyangkut dokumen ini:
+
+- **Anggaran slot (fakta):** service `sb-git` 1/2 terpakai
+  (`git.sbmedia.my.id`) → 1 bebas; service Pages 2/2 terpakai
+  (`pages.sbmedia.my.id` + `*.pages.sbmedia.my.id`) → 0 bebas.
+  **Total bebas: 1 slot.** Kebutuhan Fase 2 bila semua lewat Railway:
+  novel (1) + apex (1) + `pages-origin` (1) = 3 → TIDAK MUAT.
+- **Urutan:** `novel.sbmedia.my.id` dulu (saat ini NXDOMAIN — mati),
+  apex `sbmedia.my.id` terakhir. Worker `sb-site-proxy` yang melayani
+  apex hari ini HANYA dimatikan setelah jalur baru 200 stabil.
+  Urutan bukti wajib tiap domain: daftar di provider → `curl
+  --resolve <domain>:443:<IP-edge>` 200 + isi repo benar → baru ubah
+  DNS publik → verifikasi tanpa `--resolve` + DoH.
+- **Cabang A** (uji #1 Worker rewrite LULUS + token CF baru):
+  novel → jalur B (0 slot, origin langsung `.up.railway.app`);
+  apex → jalur C di service `sb-git` (slot bebas terakhir). MUAT.
+- **Cabang B** (uji #1 GAGAL): novel + apex butuh 2 slot, tersedia 1.
+  Default B1: novel dulu di `sb-git`, apex tetap di Worker. Opsi B3
+  (hapus `pages.sbmedia.my.id` dari Pages — hari ini hanya 404 —
+  untuk membebaskan 1 slot) dan B4 (service ketiga) perlu keputusan
+  koordinator + verifikasi dulu, BUKAN eksekusi sepihak.
+- **Token Railway API DIBUTUHKAN** untuk otomasi Fase 2 (workspace
+  token, `railway.com/account/tokens`, simpan sebagai
+  `RAILWAY_API_TOKEN` di service `sb-git` + `RAILWAY_PROJECT_ID` /
+  `RAILWAY_ENVIRONMENT_ID` / `RAILWAY_SERVICE_ID`). **KOREKSI:**
+  `RAILWAY_SERVICE_ID` Fase 2 = ID service **`sb-git`**, bukan Pages
+  (Pages 2/2 penuh) — komentar `RAILWAY_SERVICE_ID` di
+  `backend/.env.example` dan `test-2-railway-api.sh` sudah kedaluwarsa.
+- **Kartu panel Pages "0/100 hostname gratis · Slot Railway: 2/2
+  tersisa" MENYESATKAN** (analisis lengkap di gate doc §7.6): angka
+  dihitung dari tabel `custom_domains` lokal (0 baris), bukan dari
+  Railway — tidak menghitung 3 domain manual, dan menggabung dua
+  anggaran per-service menjadi satu angka global. Service Pages
+  (target API yang didokumentasikan) sebenarnya 0 slot bebas.
+  Jangan pakai angka panel sebagai dasar keputusan slot.
