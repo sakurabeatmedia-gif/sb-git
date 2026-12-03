@@ -72,6 +72,50 @@ Yang **sengaja tidak** dilayani service Pages: `/api/...` dan
 `/pages/:owner/:repo/*` berbasis path (404) — itu tetap tugas service
 aplikasi. Verifikasi lokal Pages memakai header `Host`, bukan path.
 
+## 2b. Replikasi isi repo — volume Pages TIDAK berbagi disk (Fase 2)
+
+Volume Railway itu per-service dan **tidak bisa dibagi antar-service**.
+Service Pages punya volume sendiri (`bountiful-volume`, `/data/repos`)
+yang mulai **kosong**, sementara `servePagesRepo` hanya membaca bare
+repo dari disk lokal (`git --git-dir <barePath> cat-file/show`) — tidak
+pernah clone/fetch atau memanggil service aplikasi. Tanpa replikasi,
+Pages **tidak pernah** bisa menyajikan repo apa pun: `resolvePagesRepo`
+menemukan repo di Postgres (DATABASE_URL dipakai bersama), lalu
+`servePagesRepo` 404 karena `barePath` tidak ada. Verifikasi live Fase 2
+(2026-12-03 23:34 WIB): `pages.sbmedia.my.id` menjawab 404 bermerek,
+dan uji `--resolve` membuktikan edge Railway menutup koneksi untuk Host
+yang belum terdaftar — dua blocker yang berbeda, jangan dicampur.
+
+Perbaikan (kode, sudah di `main` — lihat `ensurePagesMirrorRepo` di
+`backend/src/git.ts`, dipanggil di awal `servePagesRepo`):
+
+- Bila bare repo belum ada di disk lokal **dan** proses ini jalan
+  sebagai service Pages-only (`PAGES_SERVICE=1`), clone `--mirror` dari
+  service aplikasi lewat git HTTP publik (tanpa auth — terbukti live:
+  `git ls-remote https://git.sbmedia.my.id/fikri-sbmedia/nara-novel.git
+  HEAD` -> `30390344…`). Clone `--mirror` mengambil semua ref.
+- Bila mirror sudah ada, `fetch --prune origin` berkala (refspec mirror
+  `+refs/*:refs/*` memperbarui branch lokal `gh-pages`, jadi push baru
+  tersaji setelah TTL habis). Gagal fetch tidak menggagalkan request —
+  mirror lama tetap disajikan.
+- Di luar mode Pages-only fungsi ini tidak clone apa pun (service
+  aplikasi adalah pemilik repo; bare yang hilang di sana berarti repo
+  memang tidak ada). Lock direktori mencegah dua clone bersamaan;
+  kegagalan clone menjawab 404 Pages yang lama.
+
+Variable baru di service Pages (opsional, default sudah benar):
+
+| Variable | Default | Keterangan |
+|---|---|---|
+| `SBGIT_PAGES_UPSTREAM` | `https://git.sbmedia.my.id` | Host git HTTP service aplikasi |
+| `SBGIT_PAGES_MIRROR_TTL_MINUTES` | `15` | Interval refresh mirror |
+
+Catatan operasional: request pertama untuk satu repo lambat satu kali
+(clone mirror); setelah itu tersaji dari disk volume Pages dan bertahan
+antar-deploy. Bila service aplikasi sedang mati, repo yang belum pernah
+di-mirror menjawab 404 sampai aplikasi hidup lagi — repo yang sudah
+di-mirror tetap tersaji (paling lama setua TTL terakhir yang berhasil).
+
 ## 3. Prasyarat sebelum mulai
 
 - [ ] Kode di bawah ini sudah di-push ke `main` (commit ada di §7).

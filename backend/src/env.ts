@@ -76,6 +76,15 @@ export const config = {
   pagesService:
     process.env.PAGES_SERVICE === "1" ||
     (process.env.PAGES_SERVICE || "").toLowerCase() === "true",
+  // Upstream git HTTP untuk mirror malas Pages (Fase 2, lihat
+  // ensurePagesMirrorRepo di git.ts): service Pages-only TIDAK punya
+  // repo di volumenya sendiri (volume Railway per-service, tidak bisa
+  // dibagi), jadi ia clone --mirror dari service aplikasi (publik,
+  // tanpa auth) saat repo belum ada di disk lokal, lalu fetch berkala.
+  // Default = host live SB Git.
+  pagesUpstream: (process.env.SBGIT_PAGES_UPSTREAM || "https://git.sbmedia.my.id").replace(/\/+$/, ""),
+  // Interval refresh mirror (menit) di mode Pages-only.
+  pagesMirrorTtlMinutes: Number(process.env.SBGIT_PAGES_MIRROR_TTL_MINUTES || 15),
   rateLimitAuth: Number(process.env.RATE_LIMIT_AUTH || 100),
   rateLimitGlobal: Number(process.env.RATE_LIMIT_GLOBAL || 300),
   // Git-over-SSH transport (src/ssh.ts, ronde 6 G-1). Default port

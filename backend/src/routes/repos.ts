@@ -18,6 +18,7 @@ import {
   createBareRepo,
   deleteBareRepo,
   detectLicense,
+  ensurePagesMirrorRepo,
   headSha,
   initialCommit,
   installPreReceiveHook,
@@ -1524,6 +1525,12 @@ export async function servePagesRepo(
 ): Promise<void> {
   const sub = ((req.params as { "*": string })["*"] || "").replace(/^\/+/, "");
   const barePath = repoDiskPath(repo.owner_username!, repo.name, !!repo.org_id);
+  // Service Pages-only punya volume sendiri yang mulai kosong (Fase 2):
+  // mirror malas dari service aplikasi bila bare repo belum ada di disk.
+  // Di service aplikasi ini no-op untuk repo yang sudah ada, dan tetap
+  // false (404 di bawah) untuk repo yang memang tidak ada. Kegagalan
+  // mirror tidak pernah menggagalkan request — 404 lama tetap dijawab.
+  await ensurePagesMirrorRepo(repo.owner_username!, repo.name, !!repo.org_id).catch(() => false);
   if (!fs.existsSync(barePath)) {
     return reply.code(404).type("text/plain").send("This repository has no Pages site yet (publish a gh-pages branch or a /docs folder on the default branch)");
   }

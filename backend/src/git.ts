@@ -86,6 +86,157 @@ export function repoExistsOnDisk(owner: string, repo: string, isOrg = false): bo
   return fs.existsSync(resolveRepoDiskPath(owner, repo, isOrg));
 }
 
+/* ------------------------------------------------------------------ */
+/* Mirror malas repo untuk service Pages-only (Fase 2, Tim SB Git      */
+/* Domain).                                                             */
+/*                                                                      */
+/* AKAR MASALAH: volume Railway itu per-service dan TIDAK bisa dibagi.  */
+/* Service sb-git-pages punya volume sendiri (/data/repos) yang mulai   */
+/* KOSONG, sementara servePagesRepo (routes/repos.ts) hanya membaca     */
+/* bare repo dari disk lokal (git --git-dir <barePath> cat-file/show) — */
+/* tidak pernah clone, fetch, atau memanggil service aplikasi. Akibatnya */
+/* Pages TIDAK PERNAH bisa menyajikan repo apa pun, seberapa benar pun  */
+/* routing wildcard-nya: resolvePagesRepo menemukan repo di Postgres    */
+/* (DATABASE_URL dipakai bersama), lalu servePagesRepo 404 karena        */
+/* barePath tidak ada. Smoke test lokal tidak menangkap ini karena di    */
+/* dev kedua mode berbagi SATU REPOS_DIR yang sama.                     */
+/*                                                                      */
+/* PERBAIKAN: saat bare repo belum ada di disk lokal DAN proses ini     */
+/* jalan sebagai service Pages-only (PAGES_SERVICE=1), clone --mirror   */
+/* dari service aplikasi lewat git HTTP publik (tanpa auth, sudah        */
+/* terbukti live: git ls-remote                                        */
+/* https://git.sbmedia.my.id/fikri-sbmedia/nara-novel.git HEAD ->       */
+/* 30390344...). Clone --mirror mengambil SEMUA ref, dan fetch berkala  */
+/* (refspec mirror +refs/*:refs/*) memperbarui branch lokal gh-pages    */
+/* sehingga push baru tersaji setelah TTL habis (default 15 menit).     */
+/* Di luar mode Pages-only fungsi ini TIDAK clone apa pun: service      */
+/* aplikasi adalah pemilik repo — bare yang hilang di sana berarti repo  */
+/* memang tidak ada, dan clone dari dirinya sendiri hanya mengulang     */
+/* 404. Kegagalan clone/fetch TIDAK PERNAH menggagalkan request:        */
+/* pemanggil tetap menjawab 404 Pages yang lama (atau menyajikan mirror */
+/* lama bila fetch gagal).                                              */
+/* ------------------------------------------------------------------ */
+
+const PAGES_MIRROR_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function pagesMirrorSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function pagesMirrorRmrf(p: string): void {
+  try {
+    fs.rmSync(p, { recursive: true, force: true });
+  } catch {
+    /* best-effort */
+  }
+}
+
+/**
+ * Pastikan bare repo ada di disk lokal (mirror dari service aplikasi
+ * bila perlu). true = barePath ada dan siap dibaca; false = tidak ada
+ * (pemanggil menjawab 404 seperti sebelumnya).
+ */
+export async function ensurePagesMirrorRepo(owner: string, repo: string, isOrg = false): Promise<boolean> {
+  const barePath = repoDiskPath(owner, repo, isOrg);
+  if (fs.existsSync(barePath)) {
+    // Sudah ada di disk lokal. Di mode Pages-only, segarkan secara malas
+    // bila TTL habis; di service aplikasi jangan sentuh apa pun.
+    if (!config.pagesService) return true;
+    const marker = `${barePath}.pages-fetch`;
+    const ttlMs = Math.max(1, config.pagesMirrorTtlMinutes) * 60 * 1000;
+    try {
+      if (Date.now() - fs.statSync(marker).mtimeMs < ttlMs) return true;
+    } catch {
+      /* marker belum ada -> fetch sekali di bawah */
+    }
+    const fetched = await runOk("git", ["--git-dir", barePath, "fetch", "--quiet", "--prune", "origin"]);
+    // Throttle percobaan berikutnya apa pun hasilnya, supaya upstream
+    // yang mati tidak di-fetch setiap request.
+    try {
+      fs.writeFileSync(marker, String(Date.now()));
+    } catch {
+      /* abaikan */
+    }
+    if (fetched.code !== 0) {
+      // eslint-disable-next-line no-console
+      console.error(`[pages-mirror] fetch gagal ${owner}/${repo}: ${fetched.stderr.split("\n")[0]}`);
+    }
+    return true;
+  }
+  // Belum ada di disk lokal, dan proses ini bukan service Pages-only:
+  // jangan clone (lihat header di atas).
+  if (!config.pagesService) return false;
+  if (!PAGES_MIRROR_NAME_RE.test(owner) || !PAGES_MIRROR_NAME_RE.test(repo)) return false;
+  const lockDir = `${barePath}.lock`;
+  const tmpPath = `${barePath}.tmp-${process.pid}`;
+  // Induk harus ada SEBELUM mkdir lock — mkdir tanpa recursive gagal
+  // ENOENT bila direktori owner belum ada (volume Pages yang kosong).
+  try {
+    fs.mkdirSync(path.dirname(barePath), { recursive: true });
+  } catch {
+    return false;
+  }
+  let haveLock = false;
+  try {
+    fs.mkdirSync(lockDir);
+    haveLock = true;
+  } catch {
+    haveLock = false;
+  }
+  if (!haveLock) {
+    // Sudah dikunci proses lain: tunggu hasil clone-nya (maks ~30 dtk).
+    // Kunci yang lebih tua dari 5 menit dianggap basi (proses mati).
+    let lockAge = 0;
+    try {
+      lockAge = Date.now() - fs.statSync(lockDir).mtimeMs;
+    } catch {
+      lockAge = 0;
+    }
+    if (lockAge > 5 * 60 * 1000) {
+      pagesMirrorRmrf(lockDir);
+      try {
+        fs.mkdirSync(lockDir);
+        haveLock = true;
+      } catch {
+        haveLock = false;
+      }
+    }
+    if (!haveLock) {
+      for (let i = 0; i < 120; i++) {
+        await pagesMirrorSleep(250);
+        if (fs.existsSync(barePath)) return true;
+      }
+      return fs.existsSync(barePath);
+    }
+  }
+  try {
+    if (fs.existsSync(barePath)) return true; // dibuat saat menunggu lock
+    fs.mkdirSync(path.dirname(barePath), { recursive: true });
+    pagesMirrorRmrf(tmpPath);
+    const url = `${config.pagesUpstream}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git`;
+    const clone = await runOk("git", ["clone", "--mirror", "--quiet", url, tmpPath], {
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    });
+    if (clone.code !== 0) {
+      // eslint-disable-next-line no-console
+      console.error(
+        `[pages-mirror] clone gagal ${owner}/${repo} dari ${config.pagesUpstream}: ${(clone.stderr || "clone failed").split("\n")[0]}`,
+      );
+      pagesMirrorRmrf(tmpPath);
+      return false;
+    }
+    fs.renameSync(tmpPath, barePath);
+    try {
+      fs.writeFileSync(`${barePath}.pages-fetch`, String(Date.now()));
+    } catch {
+      /* abaikan */
+    }
+    return true;
+  } finally {
+    pagesMirrorRmrf(lockDir);
+  }
+}
+
 /** Absolute path of the compiled (or source) hook runner <name>.js/.ts. */
 function hookRunnerPaths(name: string): { js: string | null; tsx: string | null } {
   const distJs = path.join(__dirname, `${name}.js`);
